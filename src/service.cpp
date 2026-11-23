@@ -31,6 +31,7 @@ struct activity_record {
 	uint64_t sequence;
 	uint64_t revision;
 	uint64_t fields;
+	cv_custom_presence custom;
 };
 
 /* Results belong to one active revision. Strings are copied before a core
@@ -72,6 +73,9 @@ struct service_state {
 	uint64_t failed;
 	activity_record history[ACTIVITY_HISTORY];
 	output_snapshot outputs;
+	size_t custom_field_count;
+	char custom_field_paths[CV_CUSTOM_FIELD_LIMIT]
+			       [CV_CUSTOM_FIELD_PATH_CAPACITY];
 	bool valid;
 	bool json_log;
 	bool ready;
@@ -113,6 +117,18 @@ static bool configure_outputs(output_snapshot *snapshot, const char *data,
 	}
 	yyjson_doc_free(doc);
 	return true;
+}
+
+/* During activation, metadata and engine are held. The activity stream can
+ * resolve active-revision slots under metadata without borrowing the engine.
+ */
+static void configure_custom_fields(service_state *state)
+{
+	state->custom_field_count = cv_custom_field_count(state->active);
+	for (size_t i = 0; i < state->custom_field_count; ++i)
+		std::snprintf(state->custom_field_paths[i],
+			      sizeof(state->custom_field_paths[i]), "%s",
+			      cv_custom_field_path(state->active, i));
 }
 
 static void collect_feedback(void *user, const cv_output_feedback *feedback)
@@ -362,6 +378,7 @@ static draft_result replace_draft(service_state *state, const char *data,
 	if (valid) {
 		state->active_revision = revision;
 		state->outputs = outputs;
+		configure_custom_fields(state);
 	}
 	std::snprintf(state->error, sizeof(state->error), "%s",
 		      valid ? "" : error.message);
@@ -414,22 +431,35 @@ static yyjson_mut_val *activity_document(service_state *state,
 {
 	yyjson_mut_val *root = yyjson_mut_obj(doc);
 	yyjson_mut_val *fields = yyjson_mut_arr(doc);
+	yyjson_mut_val *custom_fields = yyjson_mut_arr(doc);
 	yyjson_mut_val *outputs = output_document(state, doc);
 	uint64_t present = 0;
+	cv_custom_presence custom = {};
 	uint64_t revision = state->active_revision;
 
-	if (!root || !fields || !outputs)
+	if (!root || !fields || !custom_fields || !outputs ||
+	    !yyjson_mut_obj_add_val(doc, root, "custom_fields", custom_fields))
 		return nullptr;
 	for (size_t i = 0; i < ACTIVITY_HISTORY; ++i) {
 		const activity_record *record = &state->history[i];
 
 		if (record->sequence && record->revision == revision &&
-		    (since == UINT64_MAX || record->sequence > since))
+		    (since == UINT64_MAX || record->sequence > since)) {
 			present |= record->fields;
+			for (size_t word = 0;
+			     word < sizeof(custom.bits) / sizeof(*custom.bits);
+			     ++word)
+				custom.bits[word] |= record->custom.bits[word];
+		}
 	}
 	for (unsigned id = 1; id <= 64; ++id)
 		if (present & (UINT64_C(1) << (id - 1)))
 			yyjson_mut_arr_add_uint(doc, fields, id);
+	for (size_t i = 0; i < state->custom_field_count; ++i)
+		if ((custom.bits[i / 64] & (UINT64_C(1) << (i % 64))) &&
+		    !yyjson_mut_arr_add_strcpy(doc, custom_fields,
+					     state->custom_field_paths[i]))
+			return nullptr;
 	yyjson_mut_obj_add_uint(doc, root, "sequence", state->sequence);
 	yyjson_mut_obj_add_uint(doc, root, "active_revision", revision);
 	yyjson_mut_obj_add_uint(doc, root, "draft_revision",
@@ -735,6 +765,7 @@ static bool initialize(service_state *state, const service_options *options,
 			      "Cannot prepare output feedback");
 		return false;
 	}
+	configure_custom_fields(state);
 	restored = workspace_restore(&state->store, "draft", &state->draft,
 				     &state->draft_size,
 				     &state->draft_revision);
@@ -789,6 +820,7 @@ static bool reload_active(service_state *state)
 		pthread_mutex_lock(&state->metadata);
 		state->active_revision = revision;
 		state->outputs = outputs;
+		configure_custom_fields(state);
 		if (state->valid && state->draft_revision != revision) {
 			state->valid = false;
 			std::snprintf(state->error, sizeof(state->error),
@@ -924,6 +956,7 @@ int service_run(const service_options *options)
 			break;
 		}
 		cv_activity event = {};
+		cv_custom_presence custom = {};
 		cv_error error = {};
 		output_snapshot pending;
 
@@ -933,7 +966,7 @@ int service_run(const service_options *options)
 		if (count > 0 && static_cast<size_t>(count) <= sizeof(bytes))
 			cv_process_with_feedback(state.active, bytes, count,
 					 publish, &state, &event, &error,
-					 collect_feedback, &pending);
+					 collect_feedback, &pending, &custom);
 		pthread_mutex_lock(&state.metadata);
 		++state.received;
 		state.decoded += event.decoded;
@@ -946,7 +979,7 @@ int service_run(const service_options *options)
 			&state.history[state.sequence % ACTIVITY_HISTORY];
 
 		*record = {state.sequence, state.active_revision,
-			   event.present_fields};
+			   event.present_fields, custom};
 		pthread_mutex_unlock(&state.metadata);
 		pthread_mutex_unlock(&state.engine);
 		if (state.json_log)

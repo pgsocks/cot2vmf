@@ -43,6 +43,8 @@ int bridge_lookup_compare(const bridge_value *a, const bridge_value *b)
 		return a->kind < b->kind ? -1 : 1;
 	if (a->kind == BRIDGE_UINT)
 		return (a->u > b->u) - (a->u < b->u);
+	if (a->kind == BRIDGE_INT)
+		return (a->i > b->i) - (a->i < b->i);
 	if (a->kind == BRIDGE_REAL)
 		return (a->real > b->real) - (a->real < b->real);
 	size_t common = a->size < b->size ? a->size : b->size;

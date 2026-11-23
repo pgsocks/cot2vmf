@@ -1,5 +1,4 @@
 #include "bridge.h"
-#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -107,47 +106,6 @@ static bool normalize_xml_timestamps(bridge_context *ctx,
 	*normalized = copy;
 	*length = target + size - source;
 	return true;
-}
-
-bool bridge_source_value_valid(bridge_context *ctx, int id,
-			       const bridge_value *value)
-{
-	const cot_field_info *info =
-	    cot_field_get_info(static_cast<cot_field_id>(id));
-
-	if (!info || info->type == COT_VALUE_EXTENSIONS)
-		return bridge_fail(ctx, "unsupported CoT source field");
-	if (info->type == COT_VALUE_TEXT)
-		return value->kind == BRIDGE_TEXT ||
-		       bridge_fail(ctx, "lookup source requires text");
-	if (info->type == COT_VALUE_UINT64 || info->type == COT_VALUE_UINT32) {
-		if (value->kind != BRIDGE_UINT &&
-		    (value->kind != BRIDGE_INT || value->i < 0))
-			return bridge_fail(ctx,
-					   "lookup source requires an integer");
-		uint64_t number = value->kind == BRIDGE_UINT
-				      ? value->u
-				      : static_cast<uint64_t>(value->i);
-
-		return info->type != COT_VALUE_UINT32 || number <= UINT32_MAX ||
-		       bridge_fail(ctx, "lookup source exceeds uint32");
-	}
-	bridge_value converted = {};
-
-	converted.kind = BRIDGE_REAL;
-	if (value->kind == BRIDGE_REAL)
-		converted.real = value->real;
-	else if (value->kind == BRIDGE_UINT)
-		converted.real = static_cast<double>(value->u);
-	else if (value->kind == BRIDGE_INT)
-		converted.real = static_cast<double>(value->i);
-	else
-		return bridge_fail(ctx, "lookup source requires a number");
-	return std::isfinite(converted.real) &&
-		       bridge_value_equal(value, &converted)
-		   ? true
-		   : bridge_fail(ctx,
-				 "lookup source is not exactly representable");
 }
 
 bool bridge_cot_load(bridge_context *ctx, cot_format format,

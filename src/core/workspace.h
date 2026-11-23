@@ -24,8 +24,8 @@ struct cv_workspace {
 };
 
 cv_status cv_fail(cv_error *error, cv_status status, const char *message);
-/* Validates workspace framing and ids, without interpreting embedded schemas
- * or draft mappings. The source context owns the parsed document/allocations.
+/* Validates workspace framing, ids, and custom CoT definitions. Embedded
+ * schemas and mappings are opaque here. source owns the document and arena.
  */
 bool cv_workspace_parse(bridge_context *source, const uint8_t *data,
 			size_t size);

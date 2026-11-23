@@ -84,8 +84,9 @@ receive-only.
 
 ## Intake and publication
 
-Each datagram is one complete UTF-8 XML CoT event, without a prefix, suffix,
-TAK magic, or protobuf framing. Datagram size is at most 65,507 bytes.
+Each datagram is one complete UTF-8 XML CoT event or a supported CoT Protobuf
+event. Datagram size is at most 65,507 bytes. Custom fields read XML detail
+content and are unavailable for Protobuf input.
 Malformed, empty, truncated, and unsupported events increment invalid intake
 counts and do not terminate the receive loop. Gateway can preserve XML shapes
 that the CoT library does not support; these remain decoding failures here.
@@ -120,7 +121,9 @@ Field metadata exposes generated index addresses for inspection and required
 application keys for mapping. `length_from` contains its source field's key,
 or an empty string for fixed/literal fields. Generated indicators are marked
 unmappable. Compatibility is checked using only the selected message.
-Header previews and
+The `cot` array includes custom fields with canonical `path`, source `type`,
+`xml_path`, and effective `index`. Numeric catalog IDs and the native
+`present_fields` mask describe built-in CoT fields. Header previews and
 identities are read-only metadata, not mapping inputs. Its allocated JSON
 buffer is released with `cv_buffer_destroy`. All public functions report
 status values; none throws. The header specifies nullable arguments, size
@@ -138,8 +141,10 @@ for an operator-controlled network. Assets require no outside resources.
 - `POST /api/state`: `{revision, workspace}` replaces a draft using optimistic
   revision checks. Accepted invalid drafts return 200 with `valid:false`;
   malformed envelopes return 400, stale edits 409, persistence failures 500.
-- `GET /api/events`: server-sent `activity` events containing field ids,
-  counters, sequence, and configuration revisions.
+- `GET /api/events`: server-sent `activity` events containing built-in field
+  ids in `fields`, available custom source paths in `custom_fields`, counters,
+  sequence, and configuration revisions. Presence belongs to the active
+  revision.
 
 Every accepted edit increments the draft revision. A complete valid candidate
 is persisted before activation between processing jobs. Failed validation or

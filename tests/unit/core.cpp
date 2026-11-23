@@ -53,11 +53,12 @@ std::string output(const std::string &id, const std::string &config,
 	       ",\"mapping\":" + config + "}";
 }
 
-std::string workspace(const std::string &definition, const std::string &outputs)
+std::string workspace(const std::string &definition, const std::string &outputs,
+		      const std::string &sources = "")
 {
 	return "{\"format\":\"cot-vmf-workspace/1\",\"schemas\":[{"
 	       "\"id\":\"s\",\"document\":" +
-	       definition + "}],\"outputs\":[" + outputs + "]}";
+	       definition + "}],\"outputs\":[" + outputs + "]" + sources + "}";
 }
 
 struct packet {
@@ -653,6 +654,187 @@ TEST(Core, OptionalSourceCannotLeakAcrossEvents)
 	EXPECT_TRUE(decode(definition, target.packets[1]).text.empty());
 	EXPECT_FALSE(activity.present_fields &
 		     (UINT64_C(1) << (COT_FIELD_CONTACT_CALLSIGN - 1)));
+}
+
+TEST(Core, CustomCotSelectsAnIndexedAttributeAndLeafText)
+{
+	const auto definition = schema(
+		R"({"optional":{"key":"name","type":"literal",)"
+		R"("number_of_bits":35}},)"
+		R"({"key":"value","number_of_bits":8})");
+	const auto config = mapping(
+		R"({"cot":"custom.name","vmf":{"key":"name"}},)"
+		R"({"cot":"custom.reading","vmf":{"key":"value"},)"
+		R"("factor":0.5})");
+	const char sources[] =
+		R"(,"cot_fields":[{"id":"name","type":"text","index":1,)"
+		R"("path":"data/item/@tag"},{"id":"reading","type":"double",)"
+		R"("path":"data/reading"}])";
+	owner loaded;
+
+	ASSERT_EQ(CV_OK, loaded.load(workspace(
+		  definition, output("custom", config), sources)))
+		<< loaded.error.message;
+	sink target;
+	cv_activity activity = {};
+
+	ASSERT_EQ(CV_OK, process(&loaded, event(
+		  "<detail><other><item tag='ignored'/></other>"
+		  "<data><item tag='first'/><item/><item tag='A&amp;B'/>"
+		  "<reading><![CDATA[ 2.5 ]]></reading></data></detail>"),
+		  &target, &activity)) << loaded.error.message;
+	ASSERT_EQ(CV_OK, process(&loaded, event(
+		  "<detail><data><item tag='only'/><reading>1</reading>"
+		  "</data></detail>"), &target, &activity))
+		<< loaded.error.message;
+	ASSERT_EQ(2u, target.packets.size());
+	auto first = decode(definition, target.packets[0]);
+
+	EXPECT_EQ("A&B", first.text);
+	EXPECT_EQ((std::vector<uint64_t>{5}), first.values);
+	EXPECT_TRUE(decode(definition, target.packets[1]).text.empty());
+}
+
+TEST(Core, CustomCotIntegersAreExactAndInvalidValuesAreIsolated)
+{
+	const auto definition = schema(
+		R"({"key":"unsigned","number_of_bits":64},)"
+		R"({"key":"signed","number_of_bits":64,)"
+		R"("type":"twos_complement"})");
+	const char numeric[] =
+		R"({"cot":"custom.unsigned","vmf":{"key":"unsigned"}},)"
+		R"({"cot":"custom.signed","vmf":{"key":"signed"}})";
+	const char standard[] =
+		R"({"cot":"point.latitude","vmf":{"key":"unsigned"}},)"
+		R"({"cot":"point.longitude","vmf":{"key":"signed"}})";
+	const char sources[] =
+		R"(,"cot_fields":[{"id":"unsigned","type":"uint64",)"
+		R"("path":"u"},)"
+		R"({"id":"signed","type":"int64","path":"s/@value"}])";
+	owner loaded;
+
+	ASSERT_EQ(CV_OK, loaded.load(workspace(
+		  definition, output("custom", mapping(numeric)) + "," +
+		  output("standard", mapping(standard)), sources)))
+		<< loaded.error.message;
+	sink target;
+	cv_activity activity = {};
+
+	ASSERT_EQ(CV_OK, process(&loaded, event(
+		  "<detail><u>18446744073709551615</u>"
+		  "<s value='-9223372036854775808'/></detail>"),
+		  &target, &activity)) << loaded.error.message;
+	ASSERT_EQ(2u, target.packets.size());
+	EXPECT_EQ((std::vector<uint64_t>{UINT64_MAX, UINT64_C(1) << 63}),
+		  decode(definition, target.packets[0]).values);
+	target.packets.clear();
+	ASSERT_EQ(CV_OUTPUT_ERROR, process(&loaded, event(
+		  "<detail><u>18446744073709551616</u>"
+		  "<s value='0'/></detail>"), &target, &activity));
+	EXPECT_TRUE(activity.decoded);
+	EXPECT_EQ(1u, activity.outputs_failed);
+	ASSERT_EQ(1u, target.packets.size());
+	EXPECT_EQ("standard", target.packets[0].id);
+	EXPECT_EQ(nullptr, std::strstr(loaded.error.message,
+				      "18446744073709551616"));
+}
+
+TEST(Core, CustomCotDefinitionsAndBindingsAreValidated)
+{
+	const auto definition = schema(field);
+	for (const char *sources : {
+		     R"(,"cot_fields":null)",
+		     R"(,"cot_fields":[{"id":"a","path":"vmf","type":"bool"}])",
+		     R"(,"cot_fields":[{"id":"a","path":"a//b",)"
+		     R"("type":"text"}])",
+		     R"(,"cot_fields":[{"id":"a","path":"a","type":"text",)"
+		     R"("index":4294967296}])",
+		     R"(,"cot_fields":[{"id":"a","path":"a","type":"text",)"
+		     R"("index":-1}])",
+		     R"(,"cot_fields":[{"id":"a","path":"a","type":"text"},)"
+		     R"({"id":"a","path":"b","type":"text"}])",
+	     }) {
+		owner loaded;
+
+		EXPECT_EQ(CV_INVALID_CONFIG,
+			  loaded.load(workspace(definition, "", sources)))
+			<< sources;
+	}
+	owner loaded;
+	const auto config = mapping(
+		R"({"cot":"custom.unknown","vmf":{"key":"value"}})");
+
+	EXPECT_EQ(CV_INVALID_CONFIG,
+		  loaded.load(workspace(definition, output("out", config))));
+}
+
+TEST(Core, CustomCotSignedLookupMatchesBothSigns)
+{
+	const auto definition = schema(field);
+	const auto config = mapping(
+		R"({"cot":"custom.reading","vmf":{"key":"value"},"values":[)"
+		R"({"cot":12,"vmf":5},{"cot":-12,"vmf":9}]})");
+	const char sources[] =
+		R"(,"cot_fields":[{"id":"reading","path":"r","type":"int64"}])";
+	owner loaded;
+
+	ASSERT_EQ(CV_OK, loaded.load(workspace(
+		  definition, output("custom", config), sources)))
+		<< loaded.error.message;
+	sink target;
+	cv_activity activity = {};
+
+	ASSERT_EQ(CV_OK, process(&loaded, event("<detail><r>-12</r></detail>"),
+				 &target, &activity));
+	ASSERT_EQ(CV_OK, process(&loaded, event("<detail><r>12</r></detail>"),
+				 &target, &activity));
+	ASSERT_EQ(2u, target.packets.size());
+	EXPECT_EQ((std::vector<uint64_t>{9}),
+		  decode(definition, target.packets[0]).values);
+	EXPECT_EQ((std::vector<uint64_t>{5}),
+		  decode(definition, target.packets[1]).values);
+}
+
+TEST(Core, CustomCotIsUnavailableForProtobuf)
+{
+	const auto definition = schema(
+		R"({"optional":{"key":"value","type":"literal",)"
+		R"("number_of_bits":14}})");
+	const auto config = mapping(
+		R"({"cot":"custom.sample","vmf":{"key":"value"}})");
+	const char sources[] =
+		R"(,"cot_fields":[{"id":"sample","path":"sample",)"
+		R"("type":"text"}])";
+	owner loaded;
+
+	ASSERT_EQ(CV_OK, loaded.load(workspace(
+		  definition, output("custom", config), sources)))
+		<< loaded.error.message;
+	sink target;
+	cv_activity activity = {};
+	const auto xml = event("<detail><sample>AB</sample></detail>");
+
+	ASSERT_EQ(CV_OK, process(&loaded, xml, &target, &activity));
+	cot_decoded_event *native = nullptr;
+	cot_buffer protobuf = {};
+
+	ASSERT_EQ(COT_STATUS_OK, cot_decode(
+		  COT_FORMAT_XML, reinterpret_cast<const uint8_t *>(xml.data()),
+		  xml.size(), &native));
+	cot_status encoded = cot_encode(
+		COT_FORMAT_PROTOBUF, cot_decoded_event_get(native), &protobuf);
+
+	cot_decoded_event_destroy(native);
+	ASSERT_EQ(COT_STATUS_OK, encoded);
+	cv_status status = cv_process(
+		loaded.value, protobuf.data, protobuf.size, publish, &target,
+		&activity, &loaded.error);
+
+	cot_buffer_destroy(&protobuf);
+	ASSERT_EQ(CV_OK, status) << loaded.error.message;
+	ASSERT_EQ(2u, target.packets.size());
+	EXPECT_EQ("AB", decode(definition, target.packets[0]).text);
+	EXPECT_TRUE(decode(definition, target.packets[1]).text.empty());
 }
 
 TEST(Core, FailedConversionDoesNotBlockOtherOutputs)

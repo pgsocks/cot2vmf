@@ -288,7 +288,7 @@ const mappingPropertyHelp = {
   schema: "The workspace schema ID containing this output's message definition. It is not a filesystem path.",
   message: "The zero-based ordinal of the selected message in the schema document. Message 0 is the first definition.",
   envelope: "The envelope explicitly selected for this output. Its header identity is derived from the selected payload definition.",
-  cot: "The canonical CoT source path. Only standard individually mappable catalog fields can supply a connection.",
+  cot: "The source path of a standard or custom CoT field.",
   vmf: "The target VMF field, selected by its unique key within this output's exact message.",
   key: "The unique application key of the target field. Select either key or index for a target reference.",
   index: "The target's numeric field address, such as 3.1, or the zero-based occurrence index inside an occurrence selector.",
@@ -361,6 +361,7 @@ function propertyHelp(key, path = "") {
     format: "The workspace format identifier: cot-vmf-workspace/1.",
     schemas: "The workspace's library of user-supplied native payload definitions.",
     outputs: "The independently enabled output mappings stored in this workspace.",
+    cot_fields: "Custom sources extracted by path from XML inside CoT detail.",
   }[key];
   if (/^workspace\/schemas\/\d+$/.test(path)) return {
     id: "The unique workspace schema ID used by output mappings.",
@@ -390,7 +391,7 @@ function propertyHelp(key, path = "") {
 
 function attachStaticHelp() {
   const items = [
-    [".source-column .column-title h2", "CoT sources", "Canonical CoT fields appear here. Connect only the data your VMF message needs. A dashed pending wire follows the pointer until you choose a target or press Escape."],
+    [".source-column .column-title h2", "CoT sources", "Standard and custom CoT fields appear here. Define new XML sources in CoT fields. A dashed pending wire follows the pointer until you choose a target or press Escape."],
     [".target-column .column-title h2", "VMF payloads", "Targets come from your valid native schema definitions. Structural indicators are controlled by presence and repeat settings rather than ordinary connections."],
     [".outputs-panel h2", "Outputs", "Each enabled output is attempted for every incoming CoT event. Turning Send off retains its mapping without attempting transmission."],
     [".test-results h2", "Last test result", "The most recent attempt for each output. When the edited draft is invalid, results describe the previous active configuration; the revision shown identifies the tested version."],
@@ -431,7 +432,9 @@ const targetSpec = object({key: text}, ["key"]);
 const bindingSpec = object({cot: text, vmf: targetSpec, factor: {...number, initial: 1}, offset: number, values: array(object({cot: scalar, vmf: integer}, ["cot", "vmf"])), encoding: enumeration("hex"), bit_count: integer, occurrences: array(occurrenceSpec)}, ["cot", "vmf"]);
 const constantSpec = object({vmf: targetSpec, value: scalar, encoding: enumeration("hex"), bit_count: integer, occurrences: array(occurrenceSpec)}, ["vmf", "value"]);
 const addressSpec = object({urn: integer, name: text});
-const workspaceSpec = object({format: enumeration("cot-vmf-workspace/1"), schemas: array(object({id: text, document: schemaSpec}, ["id", "document"])), outputs: array(object({id: text, enabled: boolean, mapping: object({})}, ["id", "enabled", "mapping"]))}, ["format", "schemas", "outputs"]);
+const cotFieldTypes = {text: "Text", int64: "Signed integer (64-bit)", uint64: "Unsigned integer (64-bit)", double: "Decimal number"};
+const cotFieldSpec = object({id: text, path: text, type: enumeration(...Object.keys(cotFieldTypes)), index: integer}, ["id", "path", "type"]);
+const workspaceSpec = object({format: enumeration("cot-vmf-workspace/1"), schemas: array(object({id: text, document: schemaSpec}, ["id", "document"])), outputs: array(object({id: text, enabled: boolean, mapping: object({})}, ["id", "enabled", "mapping"])), cot_fields: array(cotFieldSpec)}, ["format", "schemas", "outputs"]);
 const dtgSpec = object({year: integer, month: {...integer, initial: 1}, day: {...integer, initial: 1}, hour: integer, minute: integer, second: integer, extension: integer}, ["year", "month", "day", "hour", "minute", "second"]);
 function headerSpec(profile) {
   const reference = object({originator: addressSpec, dtg: dtgSpec, ...(profile === "B" ? {functional_area: integer, message_number: integer} : {})}, ["originator", "dtg"]);
@@ -463,12 +466,13 @@ function infer(value) {
 let state = {draft: {format: "cot-vmf-workspace/1", schemas: [], outputs: []}, catalog: {cot: [], schemas: []}};
 let workspace = state.draft, generation = 0, savedGeneration = 0, saving = false, saveTimer;
 let selectedSchema = null, selectedMessage = null, selectedIndex = null, selectedWire = null, selectedOutput = null;
+let selectedCotField = null;
 let pendingMessage = null;
 let importingMapping = false;
 const envelopeProfiles = ["B", "C", "D", "D1"];
 let armedSource = null, dragging = null, pointerPosition = null, activeFields = new Set(), liveTimer, wireFrame;
 let pointerGesture = null, suppressPointerClick = false;
-let latestActivity = null;
+let latestActivity = null, recentCustomActivity = null;
 const expandedProperties = new Set();
 const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const isRevision = value => (typeof value === "bigint" || Number.isSafeInteger(value)) && value >= 0;
@@ -485,6 +489,7 @@ function changed() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(save, 180);
   renderFeedback();
+  renderLiveSources();
 }
 function connectionFailure(message) {
   const error = new Error(message);
@@ -1542,7 +1547,9 @@ function checkWorkspaceImport(document) {
     if (!isObject(value)) fail(path + " must be an object.");
     if (Object.keys(value).some(key => !keys.includes(key))) fail(path + " contains an unknown property.");
   };
-  properties(document, ["format", "schemas", "outputs"], "workspace");
+  properties(document, ["format", "schemas", "outputs", "cot_fields"], "workspace");
+  const cotFieldsError = cotFieldsProblem(document);
+  if (cotFieldsError) fail(cotFieldsError);
   for (const collection of ["schemas", "outputs"]) {
     const entries = document[collection], ids = new Set();
     if (!Array.isArray(entries) || entries.length > 128) fail(collection + " must be an array with at most 128 entries.");
@@ -1590,6 +1597,7 @@ async function guidedImportMapping(event) {
     cancelPendingConnection();
     selectedWire = pendingMessage = null;
     if (wholeWorkspace) {
+      closeCotFieldForm();
       selectedSchema = selectedMessage = selectedIndex = null;
       selectedOutput = workspace.outputs[0]?.id ?? null;
       resetSchemaHistory();
@@ -1615,6 +1623,136 @@ function guidedDeleteSchema() {
     workspace.schemas = workspace.schemas.filter(item => item.id !== selectedSchema);
     selectedSchema = selectedMessage = selectedIndex = selectedWire = selectedOutput = null;
   });
+}
+
+function cotFieldProblem(field) {
+  if (!isObject(field) || Object.keys(field).some(key => !guidedOwn(cotFieldSpec.properties, key)))
+    return "Expected a field object with id, path, type, and optional index.";
+  if (typeof field.id !== "string" || field.id.length > 128 || /\s/.test(field.id)
+      || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(field.id))
+    return "Enter a field ID of 1 to 128 letters, digits, underscores, or hyphens, starting with a letter or underscore.";
+  const parts = typeof field.path === "string" ? field.path.split("/") : [];
+  const xmlName = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+  if (!parts.length || parts.length > 64 || field.path.length > 512 || /\s/.test(field.path)
+      || parts.some((part, i) => !xmlName.test(i > 0 && i === parts.length - 1 ? part.replace(/^@/, "") : part)))
+    return "Enter up to 64 XML names in a path of at most 512 characters. Start with an element and use @ only for a final attribute.";
+  if (typeof field.type !== "string" || !guidedOwn(cotFieldTypes, field.type))
+    return "Choose a supported value type.";
+  if (guidedOwn(field, "index") && (!Number.isInteger(field.index) || field.index < 0 || field.index > 4294967295))
+    return "Enter a match index from 0 to 4294967295.";
+  return "";
+}
+
+function cotFieldsProblem(document) {
+  if (!guidedOwn(document, "cot_fields")) return "";
+  const fields = document.cot_fields;
+  if (!Array.isArray(fields) || fields.length > 128)
+    return "cot_fields must be an array with at most 128 entries.";
+  const ids = new Set();
+  for (const [index, field] of fields.entries()) {
+    const error = cotFieldProblem(field);
+    if (error) return "cot_fields/" + index + ". " + error;
+    if (ids.has(field.id)) return "The CoT field ID " + field.id + " is already defined.";
+    ids.add(field.id);
+  }
+  return "";
+}
+
+const cotSourcePath = id => "custom." + id;
+function cotFieldUses(id) {
+  return draftOutputs().filter(output => Array.isArray(output.mapping?.fields)
+    && output.mapping.fields.some(binding => binding?.cot === cotSourcePath(id)));
+}
+
+function describeCotField(path, index) {
+  return path + (index ? " · match " + index : "");
+}
+
+function renderCotFields() {
+  const fields = workspace.cot_fields || [], list = $("cot-field-list");
+  const focused = document.activeElement?.dataset.cotField;
+  list.replaceChildren();
+  $("add-cot-field").disabled = fields.length >= 128;
+  if (!fields.length) list.append(el("p", "empty-hint", "No custom CoT fields yet."));
+  for (const field of fields) {
+    const row = button("", () => startCotFieldForm(field), "schema-card cot-field-card");
+    row.dataset.cotField = field.id;
+    row.setAttribute("aria-label", "Edit " + cotSourcePath(field.id));
+    row.setAttribute("aria-current", String(field.id === selectedCotField));
+    row.append(el("strong", "", cotSourcePath(field.id)),
+      el("small", "", cotFieldTypes[field.type] + " · " + describeCotField(field.path, field.index)));
+    list.append(row);
+    if (field.id === focused) row.focus({preventScroll: true});
+  }
+  const uses = selectedCotField ? cotFieldUses(selectedCotField) : [];
+  const note = $("cot-field-uses"), remove = $("remove-cot-field");
+  remove.hidden = selectedCotField === null;
+  remove.disabled = uses.length > 0;
+  note.hidden = !uses.length;
+  note.textContent = uses.length ? "Disconnect this field from these outputs to remove it. " + uses.map(outputLabel).join(", ") : "";
+}
+
+function cotFieldFormError(error) {
+  const target = $("cot-field-error");
+  target.hidden = !error;
+  target.textContent = error;
+}
+
+function startCotFieldForm(field) {
+  selectedCotField = field?.id ?? null;
+  $("cot-field-form-title").textContent = field ? "Edit CoT field" : "Add CoT field";
+  $("cot-field-id").value = field?.id ?? "";
+  $("cot-field-id").readOnly = !!field;
+  $("cot-field-path").value = field?.path ?? "";
+  $("cot-field-type").value = field?.type ?? "text";
+  $("cot-field-index").value = field?.index ?? "";
+  cotFieldFormError("");
+  $("cot-field-form").hidden = false;
+  renderCotFields();
+  $(field ? "cot-field-path" : "cot-field-id").focus();
+}
+
+function closeCotFieldForm() {
+  selectedCotField = null;
+  $("cot-field-form").hidden = true;
+}
+
+function saveCotField(event) {
+  event.preventDefault();
+  const fields = workspace.cot_fields || [], indexText = $("cot-field-index").value;
+  const field = {id: selectedCotField ?? $("cot-field-id").value,
+    path: $("cot-field-path").value, type: $("cot-field-type").value};
+  if (indexText) field.index = /^\d+$/.test(indexText) ? Number(indexText) : NaN;
+  const error = cotFieldProblem(field);
+  if (error) { cotFieldFormError(error); return; }
+  const index = fields.findIndex(item => item.id === field.id);
+  if (selectedCotField === null) {
+    if (index >= 0) { cotFieldFormError("That CoT field ID is already in use."); return; }
+    if (fields.length >= 128) { cotFieldFormError("A workspace can contain at most 128 custom CoT fields."); return; }
+    workspace.cot_fields = [...fields, field];
+  } else {
+    if (index < 0) { cotFieldFormError("This CoT field was removed. Reopen the editor to continue."); return; }
+    if (!state.catalog || json(fields[index]) !== json(field)) fields[index] = field;
+    else { finishCotFieldEdit(field.id); return; }
+  }
+  changed();
+  finishCotFieldEdit(field.id);
+}
+
+function finishCotFieldEdit(id) {
+  closeCotFieldForm();
+  renderCotFields();
+  const row = id && [...$("cot-field-list").children].find(item => item.dataset.cotField === id);
+  (row || $("add-cot-field")).focus();
+}
+
+function removeCotField() {
+  if (selectedCotField === null || cotFieldUses(selectedCotField).length) return;
+  const fields = workspace.cot_fields.filter(field => field.id !== selectedCotField);
+  if (fields.length) workspace.cot_fields = fields;
+  else delete workspace.cot_fields;
+  changed();
+  finishCotFieldEdit();
 }
 
 function canonical(value) {
@@ -1877,13 +2015,22 @@ function renderMapping() {
   if (workspaceNeedsRepair()) { render(true); return; }
   renderOutputs();
   const sources = $("source-fields"), targets = $("target-fields"), filter = $("source-search").value.toLowerCase(); sources.replaceChildren(); targets.replaceChildren();
+  const custom = new Map((workspace.cot_fields || []).map(field => [cotSourcePath(field.id), field]));
   let group;
   for (const source of state.catalog?.cot || []) {
-    if (filter && ![source.path, source.type, source.unit, source.group].join(" ").toLowerCase().includes(filter)) continue;
+    const definition = custom.get(source.path);
+    if (source.xml_path !== undefined && (definition?.path !== source.xml_path
+        || definition.type !== source.type || (definition.index ?? 0) !== source.index)) continue;
+    if (filter && ![source.path, source.type, source.unit, source.group, source.xml_path].join(" ").toLowerCase().includes(filter)) continue;
     if (source.group !== group) { group = source.group; sources.append(el("div", "source-group", group || "Event")); }
-    const port = button("", event => { if (source.mappable) selectSource(source, event); }, "source-port" + (activeFields.has(Number(source.id)) ? " live" : ""));
-    port.dataset.sourceId = source.id; port.dataset.sourcePath = source.path; port.classList.toggle("armed", armedSource === source.path);
-    const copy = el("span", "port-copy"); copy.append(el("span", "field-path", source.path), el("span", "field-meta", source.type + (source.unit && source.unit !== "none" ? " · " + source.unit : "") + (source.mappable ? "" : " · presence only")));
+    const port = button("", event => { if (source.mappable) selectSource(source, event); }, "source-port");
+    if (source.id !== undefined) port.dataset.sourceId = source.id;
+    port.dataset.sourcePath = source.path;
+    port.classList.toggle("armed", armedSource === source.path);
+    port.classList.toggle("live", sourcePortIsLive(port));
+    const meta = definition ? source.type + " · " + describeCotField(source.xml_path, source.index)
+      : source.type + (source.unit && source.unit !== "none" ? " · " + source.unit : "") + (source.mappable ? "" : " · presence only");
+    const copy = el("span", "port-copy"); copy.append(el("span", "field-path", source.path), el("span", "field-meta", meta));
     port.append(copy, el("span", "port-dot"));
     port.addEventListener("pointerdown", event => {
       if (!source.mappable || event.button !== 0) return;
@@ -1893,7 +2040,7 @@ function renderMapping() {
       scheduleWires();
     });
     const row = el("div", "source-field-row");
-    const help = helpButton(source.path, cotFieldHelp[source.path]);
+    const help = helpButton(source.path, definition ? "A custom CoT source. Edit its XML path or type in CoT fields." : cotFieldHelp[source.path]);
     help.dataset.sourceHelp = source.path;
     row.append(port, help); sources.append(row);
   }
@@ -1939,6 +2086,7 @@ function scheduleWires() { if (!wireFrame) wireFrame = requestAnimationFrame(() 
 function drawWires() {
   const canvas = $("mapping-canvas"), svg = $("wires"), rect = canvas.getBoundingClientRect();
   const existing = new Map([...svg.querySelectorAll(".wire")].map(node => [node.dataset.wireId, node]));
+  document.querySelectorAll(".target-port.live").forEach(node => node.classList.remove("live"));
   svg.querySelector(".drag-wire")?.remove();
   svg.setAttribute("width", canvas.scrollWidth); svg.setAttribute("height", canvas.scrollHeight);
   const endpoint = node => { const dot = node?.querySelector(".port-dot")?.getBoundingClientRect(); return dot ? {x: dot.x + dot.width / 2 - rect.x, y: dot.y + dot.height / 2 - rect.y} : null; };
@@ -2044,6 +2192,7 @@ function renderMappingEditor() {
 function workspaceNeedsRepair() {
   return workspace.format !== "cot-vmf-workspace/1"
     || !Array.isArray(workspace.schemas) || !Array.isArray(workspace.outputs)
+    || !!cotFieldsProblem(workspace)
     || workspace.schemas.some(item => !isObject(item) || !isObject(item.document)
       || typeof item.id !== "string" || !item.id)
     || workspace.outputs.some(item => !isObject(item)
@@ -2053,13 +2202,21 @@ function renderEditors() {
   if (workspaceNeedsRepair() || !$("workspace-repair").hidden) { render(); return; }
   renderSchemaEditor(); renderMappingEditor(); scheduleWires();
 }
+const consolePages = {
+  mapping: ["Connect the fields.", "Connect the data your message needs. Saved edits are tested with incoming CoT."],
+  "cot-fields": ["Define CoT fields.", "Add custom XML sources to the field map."],
+  schemas: ["Define your payloads.", "Build your payload in wire order. Nest optional and repeating fields or groups."],
+};
+function showConsolePage(name, repair) {
+  for (const page of Object.keys(consolePages)) $(page + "-page").hidden = repair || page !== name;
+}
 function render(preserveFocus = false) {
   const focus = document.activeElement, repair = workspaceNeedsRepair();
   $("workspace-repair").hidden = !repair;
   const page = document.querySelector("[data-tab].selected")?.dataset.tab || "mapping";
-  $("mapping-page").hidden = repair || page !== "mapping";
-  $("schemas-page").hidden = repair || page !== "schemas";
+  showConsolePage(page, repair);
   if (repair) {
+    closeCotFieldForm();
     const target = $("workspace-editor");
     if (!preserveFocus || !target.contains(focus)) {
       target.replaceChildren(editor(workspace, workspaceSpec, next => { workspace = next; }, "", "workspace"));
@@ -2068,6 +2225,7 @@ function render(preserveFocus = false) {
   }
   $("workspace-editor").replaceChildren();
   renderSchemas();
+  renderCotFields();
   if (!preserveFocus || !$("schema-editor").contains(focus)) renderSchemaEditor();
   renderMapping();
   if (!preserveFocus || !$("mapping-editor").contains(focus)) renderMappingEditor();
@@ -2075,27 +2233,42 @@ function render(preserveFocus = false) {
 function tab(name) {
   if (name !== "mapping") cancelPendingConnection();
   document.querySelectorAll("[data-tab]").forEach(node => node.classList.toggle("selected", node.dataset.tab === name));
-  $("mapping-page").hidden = workspaceNeedsRepair() || name !== "mapping"; $("schemas-page").hidden = workspaceNeedsRepair() || name !== "schemas";
-  $("page-title").textContent = name === "mapping" ? "Connect the fields." : "Define your payloads.";
-  $("page-description").textContent = name === "mapping" ? "Connect the data your message needs. Saved edits are tested with incoming CoT." : "Build your payload in wire order. Nest optional and repeating fields or groups.";
+  showConsolePage(name, workspaceNeedsRepair());
+  const [title, description] = consolePages[name];
+  $("page-title").textContent = title;
+  $("page-description").textContent = description;
   scheduleWires();
 }
 function download(name, value) {
   const url = URL.createObjectURL(new Blob([json(value, true) + "\n"], {type: "application/json"})), link = el("a");
   link.href = url; link.download = name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+function sourcePortIsLive(port) {
+  if (port.dataset.sourceId !== undefined) return activeFields.has(Number(port.dataset.sourceId));
+  return !!recentCustomActivity && generation === savedGeneration && state.valid === true
+    && isRevision(state.draft_revision) && state.draft_revision === state.active_revision
+    && recentCustomActivity.draftRevision === state.draft_revision
+    && recentCustomActivity.activeRevision === state.active_revision
+    && recentCustomActivity.paths.has(port.dataset.sourcePath);
+}
+
+function renderLiveSources() {
+  document.querySelectorAll(".source-port").forEach(node => node.classList.toggle("live", sourcePortIsLive(node)));
+  scheduleWires();
+}
+
 function activity(event) {
   const data = parseJSON(event.data);
   if (latestActivity && data.sequence < latestActivity.sequence) return;
   rememberActivity(data); renderFeedback();
   if (data.received !== undefined) $("activity-note").textContent = data.received ? "Received CoT · event " + data.received : "Waiting for CoT from TAK Gateway";
-  // A draft may differ from active; presence still lights every attached wire.
+  // Built-in field identities are shared across revisions. Custom selectors can change.
   activeFields = new Set((data.fields || []).map(Number));
-  document.querySelectorAll(".source-port").forEach(node => node.classList.toggle("live", activeFields.has(Number(node.dataset.sourceId))));
-  document.querySelectorAll(".target-port").forEach(node => node.classList.remove("live"));
-  scheduleWires(); clearTimeout(liveTimer);
+  recentCustomActivity = {activeRevision: data.active_revision, draftRevision: data.draft_revision,
+    paths: new Set(data.custom_fields || [])};
+  renderLiveSources(); clearTimeout(liveTimer);
   liveTimer = setTimeout(() => {
-    activeFields.clear(); document.querySelectorAll(".live").forEach(node => node.classList.remove("live"));
+    activeFields.clear(); recentCustomActivity = null; renderLiveSources();
   }, 1600);
 }
 
@@ -2151,6 +2324,11 @@ document.addEventListener("keydown", event => {
   if (removeSelectedConnection()) event.preventDefault();
 });
 $("add-schema").addEventListener("click", guidedAddSchema);
+for (const [type, label] of Object.entries(cotFieldTypes)) $("cot-field-type").add(new Option(label, type));
+$("add-cot-field").addEventListener("click", () => startCotFieldForm());
+$("cot-field-form").addEventListener("submit", saveCotField);
+$("cancel-cot-field").addEventListener("click", () => finishCotFieldEdit(selectedCotField));
+$("remove-cot-field").addEventListener("click", removeCotField);
 $("add-message").addEventListener("click", guidedAddMessage);
 $("add-index").addEventListener("click", guidedAddIndex);
 $("add-group").addEventListener("click", () => guidedAddElement("group"));
@@ -2161,7 +2339,12 @@ $("export-schema").addEventListener("click", () => { const schema = schemaById(s
 $("delete-schema").addEventListener("click", guidedDeleteSchema);
 $("reload").addEventListener("click", async () => {
   if (saving) return;
-  try { clearTimeout(saveTimer); state = await request("/api/state"); workspace = state.draft; resetSchemaHistory(); generation = savedGeneration = 0; selectedWire = selectedOutput = pendingMessage = null; message(""); status(); render(); } catch (error) { message(error.message, true); }
+  try {
+    clearTimeout(saveTimer); state = await request("/api/state"); workspace = state.draft;
+    resetSchemaHistory(); closeCotFieldForm(); recentCustomActivity = null;
+    generation = savedGeneration = 0; selectedWire = selectedOutput = pendingMessage = null;
+    message(""); status(); render();
+  } catch (error) { message(error.message, true); }
 });
 attachStaticHelp();
 document.querySelector(".mapping-toolbar strong").after(helpButton(
@@ -2178,7 +2361,8 @@ document.querySelector(".mapping-toolbar strong").after(helpButton(
       // Every connection starts with a fresh snapshot. A restarted service
       // can have a lower sequence than the process we previously observed.
       latestActivity = null;
-      renderFeedback();
+      recentCustomActivity = null;
+      renderFeedback(); renderLiveSources();
     });
     stream.addEventListener("activity", activity);
     stream.addEventListener("error", () => { $("connection-status").textContent = "Reconnecting…"; $("connection-light").classList.remove("connected"); });

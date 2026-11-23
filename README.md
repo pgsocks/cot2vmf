@@ -145,6 +145,11 @@ use **Header & controls** for constants, presence controls, explicit recurrence
 counts, and occurrence selections. Incoming CoT drives **Last test result**;
 **Waiting for traffic** means no event has tested that configuration yet.
 
+Use **CoT fields** to define additional XML sources under `<detail>` and
+select their value type and occurrence. Their ports appear under
+**Custom fields** in **Field mapping**. The same definitions can be supplied
+in workspace JSON. See [custom CoT sources](docs/mapping.md#custom-cot-sources).
+
 Connections use field keys. Renaming a key in the editor updates its schema
 references and connections; reordering fields does not change their targets.
 Edits that remove required repeat/group context disable affected outputs and
@@ -178,7 +183,7 @@ retained.
 [design](docs/design.md) define behavior and ownership.
 [CONTRIBUTING.md](CONTRIBUTING.md) governs implementation and review.
 
-Only standard fields exposed by the CoT inspection catalog are individually
-mappable. Arbitrary detail XML and opaque extensions have presence indicators.
+Built-in catalog fields and user-defined detail values can be mapped.
+Residual detail XML and opaque extensions have presence indicators.
 UDP delivery is best effort. Schema correctness and synthetic tests do not
 establish operational semantic equivalence for a user-provided definition.

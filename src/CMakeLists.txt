@@ -1,12 +1,13 @@
 find_package(Threads REQUIRED)
 add_library(cot2vmf STATIC core/core.cpp core/config.cpp core/values.cpp
-	core/walker.cpp core/support.cpp core/cot_adapter.cpp core/catalog.cpp)
+	core/walker.cpp core/support.cpp core/cot_adapter.cpp core/catalog.cpp
+	core/custom_cot.cpp)
 add_library(cot2vmf::cot2vmf ALIAS cot2vmf)
 target_include_directories(cot2vmf PUBLIC
 	"$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
 	"$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 target_link_libraries(cot2vmf PUBLIC cot::cot vmf::vmf vmf::schema_json
-	vmf::header_json yyjson)
+	vmf::header_json yyjson PRIVATE expat::expat)
 
 add_executable(cot-to-vmf main.cpp service.cpp workspace_store.cpp
 	workspace_cli.cpp)

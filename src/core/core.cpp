@@ -1,9 +1,12 @@
 #include "workspace.h"
+#include "custom_cot.h"
 #include "feedback.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+
+static_assert(CUSTOM_COT_MAX_FIELDS == CV_CUSTOM_FIELD_LIMIT);
 
 cv_status cv_fail(cv_error *error, cv_status status, const char *message)
 {
@@ -80,14 +83,18 @@ bool cv_workspace_parse(bridge_context *source, const uint8_t *data,
 	if (!bridge_mapping_config_parse(source, data, size))
 		return false;
 	yyjson_val *root = yyjson_doc_get_root(source->config);
-	static const char *const allowed[] = {"format", "schemas", "outputs"};
+	static const char *const allowed[] = {
+		"format", "schemas", "outputs", "cot_fields"};
 
-	return properties(source, root, allowed, 3) &&
+	return properties(source, root, allowed, 4) &&
 	       (yyjson_equals_str(yyjson_obj_get(root, "format"),
 				  "cot-vmf-workspace/1") ||
 		bridge_fail(source, "expected format cot-vmf-workspace/1")) &&
 	       entries(source, yyjson_obj_get(root, "schemas"), true) &&
-	       entries(source, yyjson_obj_get(root, "outputs"), false);
+	       entries(source, yyjson_obj_get(root, "outputs"), false) &&
+	       custom_cot_parse(source, yyjson_obj_get(root, "cot_fields"),
+				&source->custom_fields,
+				&source->custom_field_count);
 }
 
 bool cv_schema_load(yyjson_val *document, vmf_schema_json_document **owner,
@@ -218,6 +225,8 @@ cv_status cv_workspace_load(const uint8_t *data, size_t size,
 		size_t length = 0;
 		char *json = yyjson_val_write(mapping, 0, &length);
 
+		output->mapping.custom_fields = source->custom_fields;
+		output->mapping.custom_field_count = source->custom_field_count;
 		valid = json && bridge_load_memory(
 					&output->mapping,
 					reinterpret_cast<const uint8_t *>(json),
@@ -249,6 +258,17 @@ void cv_workspace_destroy(cv_workspace *workspace)
 		vmf_schema_json_destroy(workspace->schemas[i].owner);
 	bridge_destroy(&workspace->source);
 	std::free(workspace);
+}
+
+size_t cv_custom_field_count(const cv_workspace *workspace)
+{
+	return workspace ? workspace->source.custom_field_count : 0;
+}
+
+const char *cv_custom_field_path(const cv_workspace *workspace, size_t slot)
+{
+	return slot < cv_custom_field_count(workspace)
+		? workspace->source.custom_fields[slot].source_path : nullptr;
 }
 
 /* A configured originator DTG is the template; CoT event time supplies
@@ -310,6 +330,7 @@ static bool job_begin(const bridge_context *compiled,
 	job->binding_count = compiled->binding_count;
 	job->control_count = compiled->control_count;
 	job->cot_owner = received->cot_owner;
+	job->custom_values = received->custom_values;
 	std::memcpy(job->cot, received->cot, sizeof(job->cot));
 	job->bindings = static_cast<bridge_binding *>(bridge_alloc(
 		job, (job->binding_count + 1) * sizeof(bridge_binding)));
@@ -395,11 +416,14 @@ cv_status cv_process_with_feedback(const cv_workspace *workspace,
 				   cv_output_callback callback, void *context,
 				   cv_activity *activity, cv_error *error,
 				   cv_feedback_callback feedback,
-				   void *feedback_context)
+				   void *feedback_context,
+				   cv_custom_presence *custom_presence)
 {
 	cv_fail(error, CV_OK, "");
 	if (activity)
 		*activity = {};
+	if (custom_presence)
+		*custom_presence = {};
 	if (!activity || !data || !size || size > 65507)
 		return cv_fail(error, CV_INVALID_ARGUMENT,
 			       "CoT input must contain 1..65507 bytes");
@@ -422,6 +446,26 @@ cv_status cv_process_with_feedback(const cv_workspace *workspace,
 		return CV_INVALID_COT;
 	}
 	activity->decoded = true;
+	if (format == COT_FORMAT_XML && cv_custom_field_count(workspace) &&
+	    !custom_cot_extract(&received, workspace->source.custom_fields,
+				workspace->source.custom_field_count,
+				data, size, &received.custom_values)) {
+		cv_status status = received.error_code &&
+			!std::strcmp(received.error_code, "allocation")
+			? CV_OUT_OF_MEMORY : CV_INVALID_COT;
+
+		activity->decoded = status != CV_INVALID_COT;
+		cv_fail(error, status, received.error);
+		bridge_destroy(&received);
+		return status;
+	}
+	if (custom_presence && received.custom_values)
+		for (size_t i = 0; i < cv_custom_field_count(workspace); ++i)
+			if (received.custom_values[i].value.kind !=
+				    BRIDGE_MISSING &&
+			    !received.custom_values[i].invalid)
+				custom_presence->bits[i / 64] |=
+					UINT64_C(1) << (i % 64);
 	const cot_event *event = cot_decoded_event_get(received.cot_owner);
 
 	for (size_t id = 1; id <= cot_field_count(); ++id) {

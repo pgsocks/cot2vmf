@@ -12,11 +12,12 @@ illustrates syntax with two synthetic message definitions and outputs.
 }
 ```
 
-Only `format`, `schemas`, and `outputs` are workspace properties. Network
-endpoints, GUI selection, and logging belong to the `run` command; a `service`
-object is rejected. Schemas and outputs are required arrays, each bounded to
-128 entries. Each id is a unique, nonempty string of at most 128 UTF-8 bytes
-without embedded NUL. Unknown properties and duplicate JSON keys fail.
+`format`, `schemas`, and `outputs` are required workspace properties.
+`cot_fields` is optional. Network endpoints, GUI selection, and logging
+belong to the `run` command; a `service` object is rejected. Each array is
+bounded to 128 entries. Schema and output ids are unique, nonempty strings
+of at most 128 UTF-8 bytes without embedded NUL. Unknown properties and
+duplicate JSON keys fail.
 Documents are bounded to 16 MiB; native loaders and job storage have additional
 bounded budgets. The GUI retains exact integer values above JavaScript's
 ordinary number range.
@@ -78,9 +79,45 @@ the service generates it from the selected message and envelope. Header options
 follow VMF's [header JSON contract][header]. The author API derives lengths;
 authentication generation and compression are unsupported.
 
+## Custom CoT sources
+
+Add definitions to `cot_fields` in workspace JSON or use the **CoT fields**
+tab. For example, this definition makes the second `code` attribute on a
+matching `sample` element available as `custom.example_code`:
+
+```json
+{
+  "id": "example_code",
+  "path": "sensor/sample/@code",
+  "type": "uint64",
+  "index": 1
+}
+```
+
+The id is unique within `cot_fields`, at most 128 characters, starts with an
+ASCII letter or underscore, and can also contain digits and hyphens. Use the
+stable `custom.<id>` in a mapping's `cot` property. The **Field mapping** tab
+lists these ports under **Custom fields**.
+
+Paths start inside the unqualified `<event><detail>` element. Use one or more
+case-sensitive, slash-separated child names and append `/@attribute` to select
+an attribute. Each name starts with an ASCII letter or underscore and can also
+contain digits, periods, and hyphens. Paths are bounded to 512 bytes and 64
+components, including the attribute if present. An element path reads leaf text.
+`index` defaults to zero and selects a match in document order. Attribute
+paths count matching attributes, and element paths count matching elements.
+The index is a nonnegative integer up to 4,294,967,295.
+
+Types are `text`, `int64`, `uint64`, and `double`. Text retains its decoded
+XML characters. Numeric types trim surrounding XML whitespace and read a
+base-10 integer or finite decimal number with an optional exponent for
+`double`. Empty values and absent matches are unavailable. A malformed numeric
+value or a selected text element containing child elements fails each output
+that uses it. Protobuf datagrams supply the built-in CoT sources only.
+
 ## Bindings and values
 
-`fields` entries name canonical CoT catalog paths. A VMF target is
+`fields` entries name built-in or custom CoT catalog paths. A VMF target is
 `{"key":"application-key"}`. The key must resolve within the selected
 message; numeric index destinations are rejected. Generated index addresses
 are inspection metadata and can change when schema elements move. Key-based
@@ -90,9 +127,8 @@ Indicators are structural controls rather than ordinary data targets.
 
 Optional empty text is unavailable, while required empty text and numeric
 zero retain native availability semantics. No missing CoT value is fabricated.
-Only standard catalog fields are individually mappable. Residual `detail.xml`
-and opaque extensions have visibility/presence metadata; they do not introduce
-an arbitrary XML-path mapping engine.
+Residual `detail.xml` and opaque extensions have visibility and presence
+metadata. Declare individual XML values as custom fields to bind them.
 
 Native schema constraints determine wire widths, representation, and encoding.
 For numeric bindings, optional `factor` and `offset` obey:

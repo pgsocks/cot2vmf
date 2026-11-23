@@ -34,6 +34,11 @@ Feature: Continuous CoT translation through UDP
     When the "portable-envelopes" service workflow is exercised
     Then all service assertions succeed
 
+  @web
+  Scenario: Translate an indexed custom CoT field and report its presence
+    When the "custom-cot-fields" service workflow is exercised
+    Then all service assertions succeed
+
   Scenario: Reject a configuration that cannot fit in restorable saved state
     When the "persistence-size" service workflow is exercised
     Then all service assertions succeed

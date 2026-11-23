@@ -41,11 +41,12 @@ async function drag(page, source, target) {
   await page.mouse.up();
 }
 
-function receiveEvent() {
+function receiveEvent(extraDetail = '') {
   const xml = '<event version="2.0" uid="browser-synthetic" type="a-f-G" ' +
     'how="m-g" time="2026-10-23T08:00:00Z" start="2026-10-23T08:00:00Z" ' +
     'stale="2026-10-23T09:00:00Z"><point lat="1" lon="2" hae="3" ' +
-    'ce="4" le="5"/><detail><status battery="95"/></detail></event>';
+    'ce="4" le="5"/><detail><status battery="95"/>' + extraDetail +
+    '</detail></event>';
   return new Promise((resolve, reject) => {
     const socket = dgram.createSocket('udp4');
     socket.send(Buffer.from(xml), Number(process.env.COT_PORT || 9001),
@@ -429,6 +430,67 @@ test('wire fields by dragging, persist edits, and highlight live traffic',
     await page.setViewportSize({ width: 820, height: 1000 });
     await expect(page.locator('path.wire')).toHaveCount(2);
     expect(errors).toEqual([]);
+  });
+
+test('author, wire, and edit a custom CoT field without changing its identity',
+  async ({ page, request }) => {
+    await draft(request, []);
+    await page.goto('/'); await saved(page);
+    const fieldsTab = page.getByRole('button', {name: 'CoT fields'});
+    const mappingTab = page.getByRole('button', {name: 'Field mapping'});
+    const source = page.locator('.source-port[data-source-path="custom.reading_code"]');
+    const target = page.locator('.target-port[data-target-key="sent"]');
+    const edit = page.getByRole('button', {name: 'Edit custom.reading_code'});
+    const formPath = page.getByLabel('XML path', {exact: true});
+    const submit = page.getByRole('button', {name: 'Save CoT field'});
+
+    await fieldsTab.click();
+    await page.getByRole('button', {name: 'Add CoT field'}).click();
+    await page.getByLabel('Field ID', {exact: true}).fill('reading_code');
+    await formPath.fill('reading/@code/child');
+    await submit.click();
+    await expect(page.locator('#cot-field-error')).toBeVisible();
+    await formPath.fill('reading/@code');
+    await page.getByLabel('Value type').selectOption('uint64');
+    await page.getByLabel('Match index', {exact: true}).fill('1');
+    await submit.click(); await saved(page);
+    expect((await state(request)).draft.cot_fields).toEqual([
+      {id: 'reading_code', path: 'reading/@code', type: 'uint64', index: 1},
+    ]);
+
+    await mappingTab.click();
+    await page.getByRole('searchbox', {name: 'Filter CoT fields'}).fill('reading/@code');
+    await expect(page.locator('.source-port')).toHaveCount(1);
+    await source.click(); await target.click(); await saved(page);
+    const wire = page.getByRole('button', {name: 'custom.reading_code to sent'});
+    expect((await state(request)).draft.outputs[0].mapping.fields[0].cot)
+      .toBe('custom.reading_code');
+    await expect(wire).toBeVisible();
+    await expect(page.getByLabel(/Enable output/)).not.toBeChecked();
+
+    await fieldsTab.click(); await edit.click();
+    await expect(page.getByLabel('Field ID', {exact: true}))
+      .toHaveAttribute('readonly', '');
+    await expect(page.getByRole('button', {name: 'Remove CoT field'})).toBeDisabled();
+    await expect(page.locator('#cot-field-uses')).toContainText('Disconnect this field');
+    await formPath.fill('sensor/reading/@code');
+    await submit.click(); await saved(page);
+    await page.reload(); await saved(page);
+    await expect(source).toContainText('sensor/reading/@code');
+    await source.scrollIntoViewIfNeeded();
+    await expect(wire).toBeVisible();
+    await receiveEvent('<sensor><reading code="5"/><reading code="12"/></sensor>');
+    await expect(source).toHaveClass(/\blive\b/);
+    await expect(wire).toHaveAttribute('class', /\blive\b/);
+
+    await wire.focus(); await page.keyboard.press('Enter');
+    await page.getByRole('button', {name: 'Remove connection', exact: true}).click();
+    await saved(page);
+    await fieldsTab.click(); await edit.click();
+    await page.getByRole('button', {name: 'Remove CoT field'}).click();
+    await saved(page);
+    expect((await state(request)).draft.cot_fields).toBeUndefined();
+    await mappingTab.click(); await expect(source).toHaveCount(0);
   });
 
 test('source fanout supports visual conversion properties and wire removal',
@@ -1891,6 +1953,52 @@ async function importMapping(page, request, document) {
   await expect(page.locator('#import-mapping')).toHaveValue('');
   return (await state(request)).draft;
 }
+
+test('workspace import preserves custom CoT definitions and malformed drafts can be repaired',
+  async ({page, request}) => {
+    await page.goto('/'); await saved(page);
+    const cot_fields = [{id: 'label', path: 'sample/label', type: 'text'}];
+    const document = {...empty, cot_fields, schemas: [{id: 'repair', document: schema}]};
+    expect((await importMapping(page, request, document)).cot_fields).toEqual(cot_fields);
+    const source = page.locator('.source-port[data-source-path="custom.label"]');
+    await expect(source).toHaveCount(1);
+    const mapping = output('only-mapping').mapping;
+    expect((await importMapping(page, request, mapping)).cot_fields).toEqual(cot_fields);
+    let active = await state(request);
+    const decimalIndex = {...active.draft, cot_fields: [{...cot_fields[0], index: 1}]};
+    const badIndex = await request.post('/api/state', {
+      headers: {'Content-Type': 'application/json'},
+      data: JSON.stringify({revision: active.draft_revision, workspace: decimalIndex})
+        .replace('"index":1', '"index":1.0'),
+    });
+    expect((await badIndex.json()).valid).toBe(false);
+    await page.reload();
+    await page.getByRole('button', {name: 'CoT fields'}).click();
+    await page.getByRole('button', {name: 'Edit custom.label'}).click();
+    await page.getByRole('button', {name: 'Save CoT field'}).click();
+    await expect.poll(async () => (await state(request)).valid).toBe(true);
+    await page.getByRole('button', {name: 'Field mapping'}).click();
+    active = await state(request);
+    const invalid = {...active.draft, cot_fields: null};
+    await page.locator('#import-mapping').setInputFiles(mappingFile(invalid));
+    await expect(page.locator('#toast')).toContainText('cot_fields must be an array');
+    expect((await state(request)).draft_revision).toBe(active.draft_revision);
+
+    const result = await request.post('/api/state', {data: {
+      revision: active.draft_revision, workspace: invalid,
+    }});
+    const malformed = await result.json();
+    expect(malformed.valid).toBe(false);
+    expect(malformed.active_revision).toBe(active.active_revision);
+    await page.reload();
+    const repair = page.getByRole('region', {name: 'Repair workspace'});
+    await expect(repair).toBeVisible();
+    await repair.locator('[data-property-name="cot_fields"] > .property-label > .remove-property').click();
+    await expect(repair).toBeHidden();
+    await saved(page);
+    expect((await state(request)).draft.cot_fields).toBeUndefined();
+    await expect(source).toHaveCount(0);
+  });
 
 test('mapping imports replace the selected output and preserve other definitions',
   async ({page, request}) => {

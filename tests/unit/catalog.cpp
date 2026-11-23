@@ -99,6 +99,32 @@ void expect_unavailable(yyjson_val *message, const char *profile)
 	EXPECT_TRUE(yyjson_is_null(yyjson_obj_get(value, "header")));
 }
 
+TEST(Catalog, CustomCotFieldsUseStablePaths)
+{
+	const char source[] =
+		R"({"format":"cot-vmf-workspace/1","schemas":[],"outputs":[],)"
+		R"("cot_fields":[{"id":"code","path":"sample/@code",)"
+		R"("type":"uint64"}]})";
+	catalog_owner owner;
+
+	ASSERT_EQ(CV_OK, owner.load(source)) << owner.error.message;
+	auto *cot = yyjson_obj_get(yyjson_doc_get_root(owner.document), "cot");
+
+	ASSERT_GT(yyjson_arr_size(cot), 1u);
+	EXPECT_TRUE(yyjson_is_uint(yyjson_obj_get(yyjson_arr_get_first(cot),
+						 "id")));
+	auto *custom = yyjson_arr_get_last(cot);
+
+	EXPECT_STREQ("custom.code", yyjson_get_str(yyjson_obj_get(custom,
+								"path")));
+	EXPECT_STREQ("sample/@code", yyjson_get_str(yyjson_obj_get(custom,
+							 "xml_path")));
+	EXPECT_STREQ("uint64", yyjson_get_str(yyjson_obj_get(custom, "type")));
+	EXPECT_EQ(0u, yyjson_get_uint(yyjson_obj_get(custom, "index")));
+	EXPECT_TRUE(yyjson_is_true(yyjson_obj_get(custom, "mappable")));
+	EXPECT_EQ(nullptr, yyjson_obj_get(custom, "id"));
+}
+
 TEST(Catalog, LengthSourcesUseStableFieldKeys)
 {
 	std::string source = workspace(

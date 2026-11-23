@@ -1,4 +1,5 @@
 #include "bridge.h"
+#include "custom_cot.h"
 #include <cstdio>
 
 bool bridge_vmf_encode(bridge_context *ctx)
@@ -13,15 +14,29 @@ bool bridge_vmf_encode(bridge_context *ctx)
 	if (!fields || !controls)
 		return false;
 	size_t count = 0;
+	const bridge_value missing = {};
 
 	ctx->error_code = "mapped_value";
 	for (size_t i = 0; i < ctx->binding_count; ++i) {
 		bridge_binding *binding = &ctx->bindings[i];
 		bridge_location(ctx, binding->config_path, binding->cot_id,
 				binding->index, &binding->selector);
-		const bridge_value *value = binding->cot_id < 0
-						? &binding->constant
-						: &ctx->cot[binding->cot_id];
+		const bridge_value *value = &binding->constant;
+
+		if (binding->cot_id >= BRIDGE_COT_FIELDS) {
+			value = &missing;
+			if (ctx->custom_values) {
+				const auto &custom = ctx->custom_values[
+					binding->cot_id - BRIDGE_COT_FIELDS];
+
+				if (custom.invalid)
+					return bridge_fail(ctx,
+						"invalid custom CoT value");
+				value = &custom.value;
+			}
+		} else if (binding->cot_id > 0) {
+			value = &ctx->cot[binding->cot_id];
+		}
 
 		if (value->kind == BRIDGE_MISSING) {
 			bridge_note(ctx, "missing_source", false,

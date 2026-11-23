@@ -1248,3 +1248,35 @@ footer {
 
 .pending-input { display: block; margin-top: 6px; color: var(--orange, #edab71); font-size: 11px; line-height: 1.4; }
 .pending-input[hidden] { display: none; }
+
+.cot-fields-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+  align-items: start;
+  gap: 12px;
+}
+.cot-fields-layout > .inspector {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+.cot-field-card[aria-current="true"] {
+  background: #172b2c;
+  border-color: #254543;
+}
+.cot-field-form { display: grid; gap: 8px; }
+.cot-field-form h3 { margin: 0 0 8px; }
+.cot-field-form p { margin: 0 0 5px; }
+.cot-field-form input,.cot-field-form select {
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #0c141d;
+  color: inherit;
+}
+.cot-field-form input[readonly] { color: var(--muted); }
+.cot-field-form .button-row { flex-wrap: wrap; margin-top: 6px; }
+@media(max-width:850px) {
+  .cot-fields-layout { grid-template-columns: minmax(0, 1fr); }
+  .rail { flex-wrap: wrap; }
+}

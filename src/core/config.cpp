@@ -1,4 +1,5 @@
 #include "bridge.h"
+#include "custom_cot.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -167,8 +168,109 @@ static void lookup_sift(bridge_lookup_entry *entries, size_t count,
 	}
 }
 
+static int source_resolve(const bridge_context *ctx, const char *path)
+{
+	cot_field_id native = cot_field_resolve(path);
+
+	if (native)
+		return native;
+	for (size_t i = 0; i < ctx->custom_field_count; ++i)
+		if (!std::strcmp(ctx->custom_fields[i].source_path, path))
+			return static_cast<int>(BRIDGE_COT_FIELDS + i);
+	return 0;
+}
+
+static bridge_kind source_kind(const bridge_context *ctx, int id)
+{
+	if (id >= BRIDGE_COT_FIELDS) {
+		switch (ctx->custom_fields[id - BRIDGE_COT_FIELDS].type) {
+		case custom_cot_type::text:
+			return BRIDGE_TEXT;
+		case custom_cot_type::int64:
+			return BRIDGE_INT;
+		case custom_cot_type::uint64:
+			return BRIDGE_UINT;
+		case custom_cot_type::real:
+			return BRIDGE_REAL;
+		}
+	}
+	const auto *info = cot_field_get_info(static_cast<cot_field_id>(id));
+
+	if (!info || info->id == COT_FIELD_DETAIL_XML)
+		return BRIDGE_MISSING;
+	switch (info->type) {
+	case COT_VALUE_TEXT:
+		return BRIDGE_TEXT;
+	case COT_VALUE_UINT32:
+	case COT_VALUE_UINT64:
+		return BRIDGE_UINT;
+	case COT_VALUE_DOUBLE:
+		return BRIDGE_REAL;
+	case COT_VALUE_EXTENSIONS:
+		return BRIDGE_MISSING;
+	}
+	return BRIDGE_MISSING;
+}
+
+static bool normalize_lookup_key(bridge_context *ctx, int id, bridge_kind kind,
+				 bridge_value *key)
+{
+	switch (kind) {
+	case BRIDGE_TEXT:
+		return key->kind == BRIDGE_TEXT ||
+		       bridge_fail(ctx, "lookup source requires text");
+	case BRIDGE_INT:
+		if (key->kind == BRIDGE_INT)
+			return true;
+		if (key->kind != BRIDGE_UINT || key->u > INT64_MAX)
+			return bridge_fail(ctx,
+					   "lookup source requires an int64");
+		key->i = static_cast<int64_t>(key->u);
+		break;
+	case BRIDGE_UINT: {
+		if (key->kind == BRIDGE_INT && key->i >= 0)
+			key->u = static_cast<uint64_t>(key->i);
+		else if (key->kind != BRIDGE_UINT)
+			return bridge_fail(ctx,
+					   "lookup source requires an integer");
+		const auto *info = id < BRIDGE_COT_FIELDS
+			? cot_field_get_info(static_cast<cot_field_id>(id))
+			: nullptr;
+
+		if (info && info->type == COT_VALUE_UINT32 &&
+		    key->u > UINT32_MAX)
+			return bridge_fail(ctx, "lookup source exceeds uint32");
+		break;
+	}
+	case BRIDGE_REAL: {
+		bridge_value converted = {};
+
+		converted.kind = BRIDGE_REAL;
+		if (key->kind == BRIDGE_REAL)
+			converted.real = key->real;
+		else if (key->kind == BRIDGE_UINT)
+			converted.real = static_cast<double>(key->u);
+		else if (key->kind == BRIDGE_INT)
+			converted.real = static_cast<double>(key->i);
+		else
+			return bridge_fail(ctx,
+					   "lookup source requires a number");
+		if (!std::isfinite(converted.real) ||
+		    !bridge_value_equal(key, &converted))
+			return bridge_fail(ctx,
+				 "lookup source is not exactly representable");
+		*key = converted;
+		return true;
+	}
+	default:
+		return bridge_fail(ctx, "unsupported CoT source field");
+	}
+	key->kind = kind;
+	return true;
+}
+
 static bool lookup_compile(bridge_context *ctx, bridge_binding *binding,
-			   yyjson_val *table)
+			   bridge_kind kind, yyjson_val *table)
 {
 	/* Compile validated rows to native keys and raw codes once,
 	 * heapsort them in the mapping arena, and reject adjacent duplicates.
@@ -184,8 +286,6 @@ static bool lookup_compile(bridge_context *ctx, bridge_binding *binding,
 	if (!entries)
 		return false;
 	static const char *const names[] = {"cot", "vmf"};
-	const cot_field_info *source = cot_field_get_info(
-	    static_cast<cot_field_id>(binding->cot_id));
 	yyjson_arr_iter iter = yyjson_arr_iter_with(table);
 	yyjson_val *row;
 	size_t i = 0;
@@ -197,29 +297,14 @@ static bool lookup_compile(bridge_context *ctx, bridge_binding *binding,
 		if (!keys(ctx, row, names, 2) ||
 		    !bridge_json_value(ctx, yyjson_obj_get(row, "cot"),
 				       &entry->key) ||
-		    !bridge_source_value_valid(ctx, binding->cot_id,
-					       &entry->key) ||
+		    !normalize_lookup_key(ctx, binding->cot_id, kind,
+					  &entry->key) ||
 		    !uint_value(yyjson_obj_get(row, "vmf"), &entry->code))
 			return bridge_fail(ctx, "invalid lookup row %zu", i);
 		if (!bridge_code_encode(ctx, &binding->info, entry->code,
 					&raw) ||
 		    !validate_raw(ctx, binding, &raw))
 			return false;
-		if (source->type == COT_VALUE_DOUBLE) {
-			if (entry->key.kind == BRIDGE_UINT)
-				entry->key.real =
-				    static_cast<double>(entry->key.u);
-			else if (entry->key.kind == BRIDGE_INT)
-				entry->key.real =
-				    static_cast<double>(entry->key.i);
-			entry->key.kind = BRIDGE_REAL;
-		} else if (source->type == COT_VALUE_UINT32 ||
-			   source->type == COT_VALUE_UINT64) {
-			if (entry->key.kind == BRIDGE_INT)
-				entry->key.u =
-				    static_cast<uint64_t>(entry->key.i);
-			entry->key.kind = BRIDGE_UINT;
-		}
 		++i;
 	}
 	for (size_t root = count / 2; root; --root)
@@ -246,6 +331,7 @@ static bool binding_options(bridge_context *ctx, bridge_binding *binding)
 	vmf_field_kind kind = binding->info.kind;
 	bool binary = kind == VMF_FIELD_BITS || kind == VMF_FIELD_OCTETS;
 	bool text = kind == VMF_FIELD_TEXT;
+	bridge_kind source = BRIDGE_MISSING;
 	const char *transforms[] = {"factor", "offset", "values"};
 
 	for (size_t i = 0; i < 3; ++i)
@@ -253,20 +339,17 @@ static bool binding_options(bridge_context *ctx, bridge_binding *binding)
 			return bridge_fail(
 			    ctx, "numeric transform on text or binary field");
 	if (binding->cot_id > 0) {
-		const cot_field_info *source = cot_field_get_info(
-		    static_cast<cot_field_id>(binding->cot_id));
-
-		if (source->type == COT_VALUE_EXTENSIONS ||
-		    source->id == COT_FIELD_DETAIL_XML)
+		source = source_kind(ctx, binding->cot_id);
+		if (source == BRIDGE_MISSING)
 			return bridge_fail(
 			    ctx, "residual XML and extensions "
 			    "are presence-only");
-		if ((binary || text) && source->type != COT_VALUE_TEXT)
+		if ((binary || text) && source != BRIDGE_TEXT)
 			return bridge_fail(
 			    ctx, "text or binary target requires a CoT string");
 		yyjson_val *table = yyjson_obj_get(value, "values");
 
-		if (!binary && !text && source->type == COT_VALUE_TEXT &&
+		if (!binary && !text && source == BRIDGE_TEXT &&
 		    (!yyjson_is_arr(table) || !yyjson_arr_size(table)))
 			return bridge_fail(
 			    ctx,
@@ -303,7 +386,7 @@ static bool binding_options(bridge_context *ctx, bridge_binding *binding)
 	if (binding->cot_id > 0 && kind == VMF_FIELD_SCALED &&
 	    !binding->info.scale->factor.numerator && !yyjson_arr_size(table))
 		return bridge_fail(ctx, "VMF scale is not invertible");
-	return lookup_compile(ctx, binding, table);
+	return lookup_compile(ctx, binding, source, table);
 }
 
 static bool bindings(bridge_context *ctx, yyjson_val *array, bool constants)
@@ -342,7 +425,7 @@ static bool bindings(bridge_context *ctx, yyjson_val *array, bool constants)
 
 			if (!string(cot) ||
 			    !(binding.cot_id =
-				  cot_field_resolve(yyjson_get_str(cot))))
+				  source_resolve(ctx, yyjson_get_str(cot))))
 				return bridge_fail(ctx,
 						   "unknown CoT source path");
 		}

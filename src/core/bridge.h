@@ -10,6 +10,9 @@
 #define BRIDGE_MAX_DEPTH 64
 #define BRIDGE_COT_FIELDS 64
 
+struct custom_cot_field;
+struct custom_cot_value;
+
 enum bridge_kind {
 	BRIDGE_MISSING,
 	BRIDGE_BOOL,
@@ -44,6 +47,7 @@ struct bridge_binding {
 	vmf_index_info info;
 	char config_path[768];
 	bridge_selector selector;
+	/* Native ID, BRIDGE_COT_FIELDS + custom slot, or -1 for constant. */
 	int cot_id;
 	yyjson_val *options;
 	const bridge_lookup_entry *lookup;
@@ -101,6 +105,9 @@ struct bridge_context {
 	bridge_control *controls;
 	size_t control_count;
 	bridge_value cot[BRIDGE_COT_FIELDS];
+	const custom_cot_field *custom_fields;
+	size_t custom_field_count;
+	const custom_cot_value *custom_values;
 	cot_decoded_event *cot_owner;
 	cot_diagnostic cot_error;
 	vmf_author_result *result;
@@ -142,8 +149,8 @@ void bridge_location(bridge_context *ctx, const char *path, int cot_id,
 bool bridge_mapping_config_parse(bridge_context *ctx, const uint8_t *data,
 			  size_t size);
 /* Validate a complete mapping config with borrowed, validated schemas.
- * Does not resolve or open its schema path. Schemas must survive ctx,
- * and a fresh context is required for each call.
+ * A fresh context may also borrow validated custom source definitions.
+ * The schemas and definitions must outlive the context.
  */
 bool bridge_load_memory(bridge_context *ctx, const uint8_t *data, size_t size,
 			const vmf_schema_set *schemas);
@@ -153,8 +160,6 @@ bool bridge_json_value(bridge_context *ctx, yyjson_val *json,
 bool bridge_value_equal(const bridge_value *a, const bridge_value *b);
 /* Compare normalized native source keys; real keys must be finite. */
 int bridge_lookup_compare(const bridge_value *a, const bridge_value *b);
-bool bridge_source_value_valid(bridge_context *ctx, int id,
-			       const bridge_value *value);
 bool bridge_code_encode(bridge_context *ctx, const vmf_index_info *info,
 			uint64_t code, vmf_field_event *event);
 bool bridge_field_encode(bridge_context *ctx, const bridge_binding *binding,

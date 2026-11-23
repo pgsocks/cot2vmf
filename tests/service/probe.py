@@ -1212,6 +1212,55 @@ def feedback_stream(service):
     raise AssertionError("SSE did not provide a feedback snapshot")
 
 
+def custom_cot_fields(binary, root):
+    document = fixture()
+    document["cot_fields"] = [
+        {"id": "sample_urn", "path": "vmf/@urn", "type": "text", "index": 1},
+        {"id": "absent", "path": "extension/value", "type": "uint64"},
+    ]
+    document["schemas"][0]["document"]["messages"] = [{
+        "message_number": "K01.1", "elements": [{
+            "key": "sample", "number_of_bits": 64, "type": "text",
+            "text_encoding": "ascii_8"}]}]
+    document["outputs"] = document["outputs"][:1]
+    document["outputs"][0]["mapping"]["fields"] = [
+        {"cot": "custom.sample_urn", "vmf": {"key": "sample"}}]
+
+    event = EVENT.replace(
+        b"</detail>", b'<vmf urn="demo0001"/><vmf urn="demo0002"/></detail>')
+    config = root.parent / "custom-fields.json"
+    config.write_text(json.dumps(document))
+    configure(binary, root, "--config", config)
+    assert exported(binary, root) == document
+
+    service = Service(binary, root, web=True)
+    try:
+        service.send(event)
+        assert service.output.recv(65535).endswith(b"demo0002")
+        state = feedback_state(service, 1)
+        stream = feedback_stream(service)
+        assert stream["active_revision"] == state["active_revision"]
+        assert stream["custom_fields"] == ["custom.sample_urn"]
+        assert state["activity"]["custom_fields"] == stream["custom_fields"]
+        assert "demo0002" not in json.dumps(stream)
+
+        document["cot_fields"][0].pop("index")
+        document["cot_fields"].reverse()
+        edited = service.request("POST", "/api/state", {
+            "revision": state["draft_revision"], "workspace": document})
+        assert edited["valid"], edited.get("error")
+        assert edited["active_revision"] > state["active_revision"]
+        assert edited["activity"]["custom_fields"] == []
+
+        service.send(event)
+        assert service.output.recv(65535).endswith(b"demo0001")
+        state = feedback_state(service, 2)
+        assert state["activity"]["custom_fields"] == ["custom.sample_urn"]
+        assert exported(binary, root, active=True) == document
+    finally:
+        service.close()
+
+
 def feedback(binary, root):
     service = Service(binary, root, web=True)
     try:
@@ -1638,6 +1687,7 @@ if __name__ == "__main__":
         {"monitor": monitor, "translation": translation, "multicast": multicast,
          "send-failure": send_failure,
          "portable-envelopes": portable_envelopes,
+         "custom-cot-fields": custom_cot_fields,
          "configuration": configuration,
          "entrypoint-arguments": entrypoint_arguments,
          "entrypoint": entrypoint_service,

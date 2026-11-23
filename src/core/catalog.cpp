@@ -1,4 +1,5 @@
 #include "workspace.h"
+#include "custom_cot.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -319,7 +320,8 @@ static bool messages(yyjson_mut_doc *doc, yyjson_mut_val *array,
 	return true;
 }
 
-static bool cot_catalog(yyjson_mut_doc *doc, yyjson_mut_val *array)
+static bool cot_catalog(yyjson_mut_doc *doc, yyjson_mut_val *array,
+			const bridge_context *source)
 {
 	for (size_t id = 1; id <= cot_field_count(); ++id) {
 		const cot_field_info *info =
@@ -339,6 +341,23 @@ static bool cot_catalog(yyjson_mut_doc *doc, yyjson_mut_val *array)
 		    !yyjson_mut_obj_add_bool(doc, item, "mappable",
 			info->type != COT_VALUE_EXTENSIONS &&
 			info->id != COT_FIELD_DETAIL_XML))
+			return false;
+	}
+	for (size_t i = 0; i < source->custom_field_count; ++i) {
+		const custom_cot_field *field = &source->custom_fields[i];
+		yyjson_mut_val *item = yyjson_mut_arr_add_obj(doc, array);
+
+		if (!item || !yyjson_mut_obj_add_strcpy(doc, item, "path",
+						       field->source_path) ||
+		    !yyjson_mut_obj_add_str(doc, item, "type",
+					   custom_cot_type_name(field->type)) ||
+		    !yyjson_mut_obj_add_str(doc, item, "unit", "none") ||
+		    !yyjson_mut_obj_add_str(doc, item, "group",
+					   "Custom fields") ||
+		    !yyjson_mut_obj_add_bool(doc, item, "mappable", true) ||
+		    !yyjson_mut_obj_add_strcpy(doc, item, "xml_path",
+					       field->path) ||
+		    !yyjson_mut_obj_add_uint(doc, item, "index", field->index))
 			return false;
 	}
 	return true;
@@ -377,7 +396,7 @@ cv_status cv_catalog(const uint8_t *data, size_t size, cv_buffer *result,
 					    "cot-vmf-catalog/1") &&
 		     yyjson_mut_obj_add_val(doc, root, "cot", cot) &&
 		     yyjson_mut_obj_add_val(doc, root, "schemas", schemas) &&
-		     cot_catalog(doc, cot);
+		     cot_catalog(doc, cot, &source);
 	yyjson_val *input =
 		yyjson_obj_get(yyjson_doc_get_root(source.config), "schemas");
 

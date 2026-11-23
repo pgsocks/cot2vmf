@@ -10,8 +10,10 @@ uses a fresh job for values, encoded results, and diagnostics. This prevents
 stale optional values, cumulative job allocation, and dangling schema
 references during live replacement.
 
-The native CoT inspection catalog supplies source metadata and semantic
-availability. VMF's [schema][schema] and [authoring][author] APIs own field
+The native CoT inspection catalog supplies built-in source metadata and
+semantic availability. Workspace-defined sources select individual values
+from XML detail content once per event and share them across output jobs.
+VMF's [schema][schema] and [authoring][author] APIs own field
 structure and encoding; this project does not implement a second payload
 codec. Physical-to-raw numeric conversion remains the translator's task.
 Exact arithmetic and range checks preserve the source and target domains.
@@ -50,7 +52,8 @@ only the executable and user workspace. CivetWeb's C API, pinned through CPM,
 keeps HTTP parsing out of application code. Assets use ordinary DOM/SVG and no
 runtime frontend packages.
 
-The workspace stores schemas and output mappings. Transport endpoints, GUI
+The workspace stores schemas, custom CoT fields, and output mappings.
+Transport endpoints, GUI
 selection, and logging belong to each service invocation. Offline CLI commands
 and live browser edits share native validation and persistence; the CLI does
 not require HTTP or the GUI. A workspace lock excludes offline writers while

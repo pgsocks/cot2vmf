@@ -17,6 +17,7 @@
   <div class="shell">
     <nav class="rail" aria-label="Console pages">
       <button class="nav-item selected" data-tab="mapping"><span>⌘</span> Field mapping</button>
+      <button class="nav-item" data-tab="cot-fields"><span>≡</span> CoT fields</button>
       <button class="nav-item" data-tab="schemas"><span>▤</span> Payload schemas</button>
       <div class="rail-note">CoT IN / VMF OUT<br>One-way translation<br><span>User-defined payloads</span></div>
     </nav>
@@ -48,6 +49,37 @@
             </div>
           </div>
           <aside class="inspector mapping-inspector"><section class="outputs-panel" aria-label="Outputs"><h2>Outputs</h2><div id="output-list"></div></section><section class="test-results" aria-label="Live test results"><h2>Last test result</h2><div id="output-results"></div><span id="test-announcement" class="sr-only" role="status"></span></section><div class="inspector-heading"><p class="eyebrow">PROPERTIES</p><h2 id="mapping-inspector-title">Make a connection</h2></div><div id="mapping-editor"><p class="empty-hint">Select a wire to edit conversion rules. Add an output, choose its envelope, then enable it when ready.</p><div class="mini-flow"><span>CoT field</span><b>→</b><span>VMF field</span></div></div></aside>
+        </div>
+      </section>
+
+      <section id="cot-fields-page" class="page" aria-label="CoT fields" hidden>
+        <div class="section-toolbar">
+          <div><h2>Custom CoT fields</h2><p>Choose an XML element or attribute inside CoT detail to use as a mapping source.</p></div>
+          <button id="add-cot-field" class="button primary" type="button">Add CoT field</button>
+        </div>
+        <div class="cot-fields-layout">
+          <div id="cot-field-list" class="inspector" aria-label="Custom field list"></div>
+          <form id="cot-field-form" class="inspector cot-field-form" aria-labelledby="cot-field-form-title" hidden>
+            <h3 id="cot-field-form-title">Add CoT field</h3>
+            <label for="cot-field-id">Field ID</label>
+            <input id="cot-field-id" type="text" maxlength="128" spellcheck="false" required aria-describedby="cot-field-id-help">
+            <p id="cot-field-id-help" class="muted">Used as custom.&lt;id&gt; in mappings. Start with a letter or underscore. Use letters, numbers, underscores, or hyphens.</p>
+            <label for="cot-field-path">XML path</label>
+            <input id="cot-field-path" type="text" maxlength="512" placeholder="reading/@code" spellcheck="false" required aria-describedby="cot-field-path-help">
+            <p id="cot-field-path-help" class="muted">Start inside &lt;detail&gt;. Use / between elements and a final @name for an attribute.</p>
+            <label for="cot-field-type">Value type</label>
+            <select id="cot-field-type"></select>
+            <label for="cot-field-index">Match index</label>
+            <input id="cot-field-index" type="text" inputmode="numeric" placeholder="0" aria-describedby="cot-field-index-help">
+            <p id="cot-field-index-help" class="muted">Matches are counted from zero in document order.</p>
+            <p id="cot-field-error" class="schema-invalid" role="alert" hidden></p>
+            <p id="cot-field-uses" class="muted" hidden></p>
+            <div class="button-row">
+              <button class="button primary" type="submit">Save CoT field</button>
+              <button id="cancel-cot-field" class="button secondary" type="button">Cancel</button>
+              <button id="remove-cot-field" class="text-button danger" type="button" aria-describedby="cot-field-uses" hidden>Remove CoT field</button>
+            </div>
+          </form>
         </div>
       </section>
 
