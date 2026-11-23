@@ -3,6 +3,61 @@
 #include <cstring>
 #include <ctime>
 
+static uint32_t uid_serial(cot_text uid)
+{
+	uint32_t hash = UINT32_C(2166136261);
+
+	for (size_t i = 0; i < uid.size; ++i) {
+		hash ^= static_cast<uint8_t>(uid.data[i]);
+		hash *= UINT32_C(16777619);
+	}
+	return hash ? hash : 1;
+}
+
+static uint64_t type_identity_vmf(cot_text type)
+{
+	if (type.size >= 3 && type.data[0] == 'a' &&
+		type.data[1] == '-') {
+		switch (type.data[2]) {
+		case 'f': return 3;
+		case 'n': return 4;
+		case 'h': return 6;
+		default: break;
+		}
+	}
+	return 1;
+}
+
+static uint64_t type_serial(cot_text type, cot_text uid)
+{
+	if (type.size >= 3 && type.data[0] == 'a' &&
+		type.data[1] == '-') {
+		switch (type.data[2]) {
+		case 'h': return 118784;
+		case 'n': return 118785;
+		case 'u': return 118786;
+		case 'f': return 118787;
+		default: break;
+		}
+	}
+	return uid_serial(uid);
+}
+
+static uint64_t type_environment(cot_text type)
+{
+	if (type.size >= 5 && type.data[0] == 'a' && type.data[1] == '-' &&
+		type.data[3] == '-') {
+		switch (type.data[4]) {
+		case 'A': return 3;
+		case 'G': return 2;
+		case 'S': return 0;
+		case 'U': return 1;
+		default: break;
+		}
+	}
+	return 2;
+}
+
 static bool xml_name_char(uint8_t value)
 {
 	return (value >= 'a' && value <= 'z') ||
@@ -183,6 +238,20 @@ bool bridge_cot_load(bridge_context *ctx, cot_format format,
 		if (!((year >= 2000 && year <= 2094) ||
 		      (year >= 1995 && year <= 1999)))
 			valid_time = false;
+	}
+	if (event->uid.size)
+		ctx->cot[BRIDGE_COT_UID_SERIAL] = bridge_value{
+			BRIDGE_UINT, false, uid_serial(event->uid), 0, 0, nullptr, 0};
+	if (event->type.size) {
+		ctx->cot[BRIDGE_COT_TYPE_IDENTITY_VMF] = bridge_value{
+			BRIDGE_UINT, false, type_identity_vmf(event->type), 0, 0,
+			nullptr, 0};
+		ctx->cot[BRIDGE_COT_TYPE_ENVIRONMENT] = bridge_value{
+			BRIDGE_UINT, false, type_environment(event->type), 0, 0,
+			nullptr, 0};
+		ctx->cot[BRIDGE_COT_TYPE_SERIAL] = bridge_value{
+			BRIDGE_UINT, false, type_serial(event->type, event->uid), 0, 0,
+			nullptr, 0};
 	}
 	if (valid_time) {
 		ctx->cot[BRIDGE_COT_SEND_YEAR] = bridge_value{

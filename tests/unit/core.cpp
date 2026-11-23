@@ -399,6 +399,34 @@ TEST(Core, DerivedSendTimeComponentsAreMappable)
 		  decode(definition, target.packets[0]).values);
 }
 
+TEST(Core, DerivedEntitySourcesAreMappable)
+{
+	const auto definition = schema(
+		R"({"key":"serial","number_of_bits":32},)"
+		R"({"key":"jre_serial","number_of_bits":32},)"
+		R"({"key":"identity","number_of_bits":4},)"
+		R"({"key":"environment","number_of_bits":2})");
+	const char fields[] =
+		R"({"cot":"uid_serial","vmf":{"key":"serial"}},)"
+		R"({"cot":"type_serial","vmf":{"key":"jre_serial"}},)"
+		R"({"cot":"type_identity_vmf","vmf":{"key":"identity"}},)"
+		R"({"cot":"type_environment","vmf":{"key":"environment"}})";
+	owner loaded;
+
+	ASSERT_EQ(CV_OK,
+		  loaded.load(workspace(definition,
+					 output("entity", mapping(fields)))))
+		<< loaded.error.message;
+	sink target;
+	cv_activity activity = {};
+
+	ASSERT_EQ(CV_OK, process(&loaded, event(), &target, &activity))
+		<< loaded.error.message;
+	ASSERT_EQ(1u, target.packets.size());
+	EXPECT_EQ((std::vector<uint64_t>{1182844664, 118787, 3, 2}),
+		  decode(definition, target.packets[0]).values);
+}
+
 TEST(Core, SubsetFeedbackReportsSuccessfulIntendedOutput)
 {
 	std::string definition = schema(std::string(field) +
@@ -768,6 +796,38 @@ TEST(Core, CustomCotIntegersAreExactAndInvalidValuesAreIsolated)
 	EXPECT_EQ("standard", target.packets[0].id);
 	EXPECT_EQ(nullptr, std::strstr(loaded.error.message,
 				      "18446744073709551616"));
+}
+
+TEST(Core, MissingMandatoryCustomSourceSkipsThatOutput)
+{
+	const auto definition = schema(
+		R"({"key":"value","number_of_bits":24})");
+	const auto config = mapping(
+		R"({"cot":"custom.vmf_urn","vmf":{"key":"value"}})");
+	const char sources[] =
+		R"(,"cot_fields":[{"id":"vmf_urn","path":"vmf/@urn",)"
+		R"("type":"uint64"}])";
+	owner loaded;
+
+	ASSERT_EQ(CV_OK, loaded.load(
+		workspace(definition, output("position", config), sources)))
+		<< loaded.error.message;
+	sink target;
+	cv_activity activity = {};
+
+	EXPECT_EQ(CV_OK, process(&loaded, event(), &target, &activity));
+	EXPECT_TRUE(target.packets.empty());
+	EXPECT_EQ(0u, activity.outputs_succeeded);
+	EXPECT_EQ(0u, activity.outputs_failed);
+
+	EXPECT_EQ(CV_OK, process(&loaded,
+		 event("<detail><vmf urn='123456'/></detail>"),
+		 &target, &activity));
+	ASSERT_EQ(1u, target.packets.size());
+	EXPECT_EQ((std::vector<uint64_t>{123456}),
+		 decode(definition, target.packets[0]).values);
+	EXPECT_EQ(1u, activity.outputs_succeeded);
+	EXPECT_EQ(0u, activity.outputs_failed);
 }
 
 TEST(Core, CustomCotDefinitionsAndBindingsAreValidated)

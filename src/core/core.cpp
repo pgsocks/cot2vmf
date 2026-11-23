@@ -271,6 +271,64 @@ const char *cv_custom_field_path(const cv_workspace *workspace, size_t slot)
 		? workspace->source.custom_fields[slot].source_path : nullptr;
 }
 
+/* A custom source is an explicit event discriminator when it feeds a
+ * mandatory VMF field.  Do not turn an event that lacks that discriminator
+ * into a malformed PDU: optional VMF destinations may still be omitted, but
+ * a missing mandatory custom value means this output does not apply to the
+ * event.  Native missing values retain the existing encode diagnostics. */
+static bool same_index_number(vmf_index_number a, vmf_index_number b)
+{
+	if (a.count != b.count)
+		return false;
+	for (size_t i = 0; i < a.count; ++i)
+		if (a.parts[i] != b.parts[i])
+			return false;
+	return true;
+}
+
+static bool optional_field(const bridge_context *mapping,
+			   const vmf_index_schema *index)
+{
+	if (index->group_code.count || !mapping->message)
+		return true;
+	for (size_t i = 0; i < mapping->message->index_count; ++i) {
+		const vmf_index_schema *controller = &mapping->message->indexes[i];
+
+		if (controller->indicator == VMF_INDICATOR_FPI &&
+			controller->target.kind == VMF_TARGET_INDEX &&
+			same_index_number(controller->target.as.index,
+					  index->index_number))
+			return true;
+	}
+	return false;
+}
+
+static bool missing_required_custom(const bridge_context *mapping,
+				    const bridge_context *received)
+{
+	if (!mapping || !received || !received->custom_values)
+		return false;
+	for (size_t i = 0; i < mapping->binding_count; ++i) {
+		const bridge_binding *binding = &mapping->bindings[i];
+
+		if (binding->cot_id < BRIDGE_COT_FIELDS)
+			continue;
+		size_t slot = static_cast<size_t>(binding->cot_id -
+			BRIDGE_COT_FIELDS);
+
+		if (slot >= mapping->custom_field_count ||
+			received->custom_values[slot].invalid ||
+			received->custom_values[slot].value.kind != BRIDGE_MISSING)
+			continue;
+		/* A nonempty group path is optional by construction.  Its absent
+		 * custom value is handled by the authoring presence inference. */
+		if (!optional_field(mapping, binding->index) &&
+			!binding->info.when)
+			return true;
+	}
+	return false;
+}
+
 /* A configured originator DTG is the template; CoT event time supplies
  * the per-event value without mutating the immutable compiled header.
  */
@@ -487,9 +545,18 @@ cv_status cv_process_with_feedback(const cv_workspace *workspace,
 		if (!output->enabled)
 			continue;
 		bridge_context job = {};
-		bool valid = job_begin(&output->mapping, &received, &job) &&
-			     bridge_vmf_encode(&job);
+		bool valid = job_begin(&output->mapping, &received, &job);
 		bool publication_failed = false;
+
+		if (valid && missing_required_custom(&output->mapping, &received)) {
+			/* This output is not applicable to this event.  It is not an
+			 * encoding failure and therefore produces no UDP packet or error
+			 * feedback. */
+			bridge_arena_destroy(&job.arena);
+			continue;
+		}
+		if (valid)
+			valid = bridge_vmf_encode(&job);
 
 		if (valid && vmf_author_result_size(job.result) > 65507) {
 			valid = false;

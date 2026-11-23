@@ -176,7 +176,9 @@ static int source_resolve(const bridge_context *ctx, const char *path)
 		return native;
 	static const char *const derived[] = {
 		"send_time_year", "send_time_month", "send_time_day",
-		"send_time_hour", "send_time_minute", "send_time_second"};
+		"send_time_hour", "send_time_minute", "send_time_second",
+		"uid_serial", "type_identity_vmf", "type_environment",
+		"type_serial"};
 
 	for (size_t i = 0; i < sizeof(derived) / sizeof(derived[0]); ++i)
 		if (!std::strcmp(path, derived[i]))
@@ -189,7 +191,7 @@ static int source_resolve(const bridge_context *ctx, const char *path)
 
 static bridge_kind source_kind(const bridge_context *ctx, int id)
 {
-	if (id >= BRIDGE_COT_SEND_YEAR && id <= BRIDGE_COT_SEND_SECOND)
+	if (id >= BRIDGE_COT_SEND_YEAR && id <= BRIDGE_COT_TYPE_SERIAL)
 		return BRIDGE_UINT;
 	if (id >= BRIDGE_COT_FIELDS) {
 		switch (ctx->custom_fields[id - BRIDGE_COT_FIELDS].type) {
