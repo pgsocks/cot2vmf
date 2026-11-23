@@ -446,10 +446,16 @@ cv_status cv_process_with_feedback(const cv_workspace *workspace,
 		return CV_INVALID_COT;
 	}
 	activity->decoded = true;
-	if (format == COT_FORMAT_XML && cv_custom_field_count(workspace) &&
-	    !custom_cot_extract(&received, workspace->source.custom_fields,
+	const cot_event *event = cot_decoded_event_get(received.cot_owner);
+	if (cv_custom_field_count(workspace) &&
+	    !(format == COT_FORMAT_XML
+	      ? custom_cot_extract(&received, workspace->source.custom_fields,
 				workspace->source.custom_field_count,
-				data, size, &received.custom_values)) {
+				data, size, &received.custom_values)
+	      : custom_cot_extract_detail(
+				&received, workspace->source.custom_fields,
+				workspace->source.custom_field_count,
+				event->detail, &received.custom_values))) {
 		cv_status status = received.error_code &&
 			!std::strcmp(received.error_code, "allocation")
 			? CV_OUT_OF_MEMORY : CV_INVALID_COT;
@@ -466,8 +472,6 @@ cv_status cv_process_with_feedback(const cv_workspace *workspace,
 			    !received.custom_values[i].invalid)
 				custom_presence->bits[i / 64] |=
 					UINT64_C(1) << (i % 64);
-	const cot_event *event = cot_decoded_event_get(received.cot_owner);
-
 	for (size_t id = 1; id <= cot_field_count(); ++id) {
 		cot_field_value field = {};
 

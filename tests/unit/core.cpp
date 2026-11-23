@@ -368,6 +368,37 @@ TEST(Core, HeaderOriginatorDtgTracksCoTSendTime)
 	EXPECT_NE(first.packets[0].bytes, second.packets[0].bytes);
 }
 
+TEST(Core, DerivedSendTimeComponentsAreMappable)
+{
+	const auto definition = schema(
+		R"({"key":"year","number_of_bits":8},)"
+		R"({"key":"month","number_of_bits":8},)"
+		R"({"key":"day","number_of_bits":8},)"
+		R"({"key":"hour","number_of_bits":8},)"
+		R"({"key":"minute","number_of_bits":8},)"
+		R"({"key":"second","number_of_bits":8})");
+	const char fields[] =
+		R"({"cot":"send_time_year","vmf":{"key":"year"},"offset":2000},)"
+		R"({"cot":"send_time_month","vmf":{"key":"month"}},)"
+		R"({"cot":"send_time_day","vmf":{"key":"day"}},)"
+		R"({"cot":"send_time_hour","vmf":{"key":"hour"}},)"
+		R"({"cot":"send_time_minute","vmf":{"key":"minute"}},)"
+		R"({"cot":"send_time_second","vmf":{"key":"second"}})";
+	owner loaded;
+
+	ASSERT_EQ(CV_OK,
+		  loaded.load(workspace(definition, output("time", mapping(fields)))))
+		<< loaded.error.message;
+	sink target;
+	cv_activity activity = {};
+
+	ASSERT_EQ(CV_OK, process(&loaded, event(), &target, &activity))
+		<< loaded.error.message;
+	ASSERT_EQ(1u, target.packets.size());
+	EXPECT_EQ((std::vector<uint64_t>{24, 1, 1, 0, 0, 0}),
+		  decode(definition, target.packets[0]).values);
+}
+
 TEST(Core, SubsetFeedbackReportsSuccessfulIntendedOutput)
 {
 	std::string definition = schema(std::string(field) +
@@ -795,16 +826,15 @@ TEST(Core, CustomCotSignedLookupMatchesBothSigns)
 		  decode(definition, target.packets[1]).values);
 }
 
-TEST(Core, CustomCotIsUnavailableForProtobuf)
+TEST(Core, CustomCotSurvivesProtobufRoundTrip)
 {
 	const auto definition = schema(
-		R"({"optional":{"key":"value","type":"literal",)"
-		R"("number_of_bits":14}})");
+		R"({"key":"value","number_of_bits":24})");
 	const auto config = mapping(
-		R"({"cot":"custom.sample","vmf":{"key":"value"}})");
+		R"({"cot":"custom.vmf_urn","vmf":{"key":"value"}})");
 	const char sources[] =
-		R"(,"cot_fields":[{"id":"sample","path":"sample",)"
-		R"("type":"text"}])";
+		R"(,"cot_fields":[{"id":"vmf_urn","path":"vmf/@urn",)"
+		R"("type":"uint64"}])";
 	owner loaded;
 
 	ASSERT_EQ(CV_OK, loaded.load(workspace(
@@ -812,7 +842,7 @@ TEST(Core, CustomCotIsUnavailableForProtobuf)
 		<< loaded.error.message;
 	sink target;
 	cv_activity activity = {};
-	const auto xml = event("<detail><sample>AB</sample></detail>");
+	const auto xml = event("<detail><vmf urn='123456'/></detail>");
 
 	ASSERT_EQ(CV_OK, process(&loaded, xml, &target, &activity));
 	cot_decoded_event *native = nullptr;
@@ -833,8 +863,10 @@ TEST(Core, CustomCotIsUnavailableForProtobuf)
 	cot_buffer_destroy(&protobuf);
 	ASSERT_EQ(CV_OK, status) << loaded.error.message;
 	ASSERT_EQ(2u, target.packets.size());
-	EXPECT_EQ("AB", decode(definition, target.packets[0]).text);
-	EXPECT_TRUE(decode(definition, target.packets[1]).text.empty());
+	EXPECT_EQ((std::vector<uint64_t>{123456}),
+		  decode(definition, target.packets[0]).values);
+	EXPECT_EQ((std::vector<uint64_t>{123456}),
+		  decode(definition, target.packets[1]).values);
 }
 
 TEST(Core, FailedConversionDoesNotBlockOtherOutputs)

@@ -44,4 +44,9 @@ bool custom_cot_extract(bridge_context *ctx, const custom_cot_field *fields,
 			size_t count, const uint8_t *data, size_t size,
 			const custom_cot_value **values);
 
+/* Extracts the same fields from a protobuf event's residual detail XML. */
+bool custom_cot_extract_detail(bridge_context *ctx,
+			const custom_cot_field *fields, size_t count,
+			const cot_detail *detail, const custom_cot_value **values);
+
 #endif

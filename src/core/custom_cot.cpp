@@ -454,3 +454,35 @@ bool custom_cot_extract(bridge_context *ctx, const custom_cot_field *fields,
 	*values = xml.values;
 	return true;
 }
+
+bool custom_cot_extract_detail(bridge_context *ctx,
+			const custom_cot_field *fields, size_t count,
+			const cot_detail *detail, const custom_cot_value **values)
+{
+	static constexpr char prefix[] = "<event><detail>";
+	static constexpr char suffix[] = "</detail></event>";
+	constexpr size_t overhead = sizeof(prefix) + sizeof(suffix) - 2;
+	size_t detail_size = detail ? detail->xml.size : 0;
+
+	if (detail_size > SIZE_MAX - overhead ||
+		detail_size > 65507 - overhead) {
+		ctx->error_code = "cot_decode";
+		return bridge_fail(ctx, "custom CoT extraction exceeds limits");
+	}
+	size_t size = detail_size + overhead;
+	auto *data = static_cast<uint8_t *>(bridge_alloc(ctx, size));
+
+	if (!data) {
+		ctx->error_code = "allocation";
+		return false;
+	}
+	size_t offset = 0;
+	std::memcpy(data + offset, prefix, sizeof(prefix) - 1);
+	offset += sizeof(prefix) - 1;
+	if (detail_size) {
+		std::memcpy(data + offset, detail->xml.data, detail_size);
+		offset += detail_size;
+	}
+	std::memcpy(data + offset, suffix, sizeof(suffix) - 1);
+	return custom_cot_extract(ctx, fields, count, data, size, values);
+}

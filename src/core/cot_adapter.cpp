@@ -1,6 +1,7 @@
 #include "bridge.h"
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 
 static bool xml_name_char(uint8_t value)
 {
@@ -170,6 +171,37 @@ bool bridge_cot_load(bridge_context *ctx, cot_format format,
 		case COT_VALUE_EXTENSIONS:
 			break;
 		}
+	}
+	uint64_t whole_seconds = event->send_time_ms / 1000;
+	time_t seconds = static_cast<time_t>(whole_seconds);
+	tm utc = {};
+	unsigned year = 0;
+	bool valid_time = static_cast<uint64_t>(seconds) == whole_seconds;
+
+	if (valid_time && gmtime_r(&seconds, &utc)) {
+		year = static_cast<unsigned>(utc.tm_year + 1900);
+		if (!((year >= 2000 && year <= 2094) ||
+		      (year >= 1995 && year <= 1999)))
+			valid_time = false;
+	}
+	if (valid_time) {
+		ctx->cot[BRIDGE_COT_SEND_YEAR] = bridge_value{
+			BRIDGE_UINT, false, year, 0, 0, nullptr, 0};
+		ctx->cot[BRIDGE_COT_SEND_MONTH] = bridge_value{
+			BRIDGE_UINT, false, static_cast<uint64_t>(utc.tm_mon + 1),
+			0, 0, nullptr, 0};
+		ctx->cot[BRIDGE_COT_SEND_DAY] = bridge_value{
+			BRIDGE_UINT, false, static_cast<uint64_t>(utc.tm_mday),
+			0, 0, nullptr, 0};
+		ctx->cot[BRIDGE_COT_SEND_HOUR] = bridge_value{
+			BRIDGE_UINT, false, static_cast<uint64_t>(utc.tm_hour),
+			0, 0, nullptr, 0};
+		ctx->cot[BRIDGE_COT_SEND_MINUTE] = bridge_value{
+			BRIDGE_UINT, false, static_cast<uint64_t>(utc.tm_min),
+			0, 0, nullptr, 0};
+		ctx->cot[BRIDGE_COT_SEND_SECOND] = bridge_value{
+			BRIDGE_UINT, false, static_cast<uint64_t>(utc.tm_sec),
+			0, 0, nullptr, 0};
 	}
 	if (error.unknown_protobuf_fields)
 		bridge_note(

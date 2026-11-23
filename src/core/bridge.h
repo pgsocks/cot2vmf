@@ -10,6 +10,19 @@
 #define BRIDGE_MAX_DEPTH 64
 #define BRIDGE_COT_FIELDS 64
 
+/* Derived UTC components of send_time_ms. Keep these below the native CoT
+ * catalog and above the custom-field range so mappings can address them
+ * without changing the dependency's public field IDs.
+ */
+enum bridge_derived_cot_field {
+	BRIDGE_COT_SEND_YEAR = 33,
+	BRIDGE_COT_SEND_MONTH,
+	BRIDGE_COT_SEND_DAY,
+	BRIDGE_COT_SEND_HOUR,
+	BRIDGE_COT_SEND_MINUTE,
+	BRIDGE_COT_SEND_SECOND,
+};
+
 struct custom_cot_field;
 struct custom_cot_value;
 
