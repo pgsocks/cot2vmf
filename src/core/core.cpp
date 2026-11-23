@@ -408,8 +408,15 @@ cv_status cv_process_with_feedback(const cv_workspace *workspace,
 			return cv_fail(error, CV_INVALID_ARGUMENT,
 				       "enabled outputs require a callback");
 	bridge_context received = {};
+	size_t first = 0;
 
-	if (!bridge_cot_load(&received, COT_FORMAT_XML, data, size)) {
+	while (first < size && (data[first] == ' ' || data[first] == '\t' ||
+		       data[first] == '\r' || data[first] == '\n'))
+		++first;
+	cot_format format = first < size && data[first] == '<'
+			     ? COT_FORMAT_XML : COT_FORMAT_PROTOBUF;
+
+	if (!bridge_cot_load(&received, format, data, size)) {
 		cv_fail(error, CV_INVALID_COT, received.error);
 		bridge_destroy(&received);
 		return CV_INVALID_COT;

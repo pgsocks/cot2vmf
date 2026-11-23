@@ -56,6 +56,23 @@ static bool timestamp_trim(const uint8_t *data, size_t size, size_t at,
 	return false;
 }
 
+static void normalize_protobuf(const uint8_t *data, size_t size,
+			       const uint8_t **normalized, size_t *length)
+{
+	/* WinTAK prepends a three-byte transport marker and an empty
+	 * TakControl envelope. The CoT library accepts the event-only
+	 * TakMessage that follows it.
+	 */
+	if (size >= 5 && data[0] == 0xbf && data[1] == 0x01 &&
+	    data[2] == 0xbf && data[3] == 0x0a && data[4] == 0x00) {
+		*normalized = data + 5;
+		*length = size - 5;
+		return;
+	}
+	*normalized = data;
+	*length = size;
+}
+
 static bool normalize_xml_timestamps(bridge_context *ctx,
 				     const uint8_t *data, size_t size,
 				     const uint8_t **normalized, size_t *length)
@@ -145,6 +162,8 @@ bool bridge_cot_load(bridge_context *ctx, cot_format format,
 	    !normalize_xml_timestamps(ctx, data, size, &normalized,
 				       &normalized_size))
 		return false;
+	if (format == COT_FORMAT_PROTOBUF)
+		normalize_protobuf(data, size, &normalized, &normalized_size);
 	status = cot_decode_ex(format, normalized, normalized_size,
 		&ctx->cot_owner, &error);
 

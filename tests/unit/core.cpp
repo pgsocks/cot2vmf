@@ -315,6 +315,34 @@ TEST(Core, XmlTimestampsTruncateToMillisecondPrecision)
 	EXPECT_EQ(CV_OK, error.status);
 }
 
+TEST(Core, DetectsXmlAndWinTakProtobufCoT)
+{
+	cot_decoded_event *decoded = nullptr;
+	cot_buffer encoded = {};
+	std::string xml = event();
+	std::vector<uint8_t> packet = {0xbf, 0x01, 0xbf, 0x0a, 0x00};
+	cv_activity activity = {};
+	cv_error error = {};
+
+	ASSERT_EQ(COT_STATUS_OK, cot_decode(
+		COT_FORMAT_XML,
+		reinterpret_cast<const uint8_t *>(xml.data()), xml.size(),
+		&decoded));
+	ASSERT_NE(nullptr, decoded);
+	ASSERT_EQ(COT_STATUS_OK, cot_encode(
+		COT_FORMAT_PROTOBUF, cot_decoded_event_get(decoded), &encoded));
+	packet.insert(packet.end(), encoded.data, encoded.data + encoded.size);
+	cot_buffer_destroy(&encoded);
+	cot_decoded_event_destroy(decoded);
+
+	EXPECT_EQ(CV_OK, cv_process(nullptr, packet.data(), packet.size(),
+		 nullptr, nullptr, &activity, &error));
+	EXPECT_TRUE(activity.decoded);
+	EXPECT_TRUE(activity.present_fields &
+		    (UINT64_C(1) << (COT_FIELD_UID - 1)));
+	EXPECT_EQ(CV_OK, error.status);
+}
+
 TEST(Core, HeaderOriginatorDtgTracksCoTSendTime)
 {
 	const std::string header =
