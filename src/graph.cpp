@@ -27,6 +27,7 @@ struct binding {
 struct node {
 	const sp_action *action;
 	const char *id;
+	const char *label;
 	yyjson_val *settings;
 	yyjson_val *inputs;
 	binding in[SP_PORT_LIMIT];
@@ -143,6 +144,18 @@ static sp_status check_settings(node *card, sp_diagnostic *diag)
 	return SP_OK;
 }
 
+static bool valid_label(const char *label)
+{
+	if (!label || !*label || strlen(label) > SP_LABEL_LIMIT)
+		return false;
+	while (*label) {
+		unsigned char byte = *label++;
+		if (byte < ' ' || byte == 0x7f)
+			return false;
+	}
+	return true;
+}
+
 static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 	yyjson_val *nodes, sp_diagnostic *diag)
 {
@@ -153,6 +166,8 @@ static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 	{
 		const char *id = sp_string(yyjson_obj_get(value, "id"));
 		const char *name = sp_string(yyjson_obj_get(value, "action"));
+		yyjson_val *label_value = yyjson_obj_get(value, "label");
+		const char *label = sp_string(label_value);
 		yyjson_val *settings = yyjson_obj_get(value, "settings");
 		yyjson_val *inputs = yyjson_obj_get(value, "inputs");
 		if (!id || !*id || strlen(id) > 63 || find_node(graph, id))
@@ -162,12 +177,19 @@ static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 		if (!action)
 			return sp_fail(diag, "%s: unknown action %s", id,
 				name ? name : "(missing)");
+		if (label_value && !valid_label(label))
+			return sp_fail(diag,
+				"%s: label must contain 1–%u bytes "
+				"of text without control characters",
+				id, SP_LABEL_LIMIT);
 		if ((settings && !yyjson_is_obj(settings)) ||
 			(inputs && !yyjson_is_obj(inputs)) ||
-			yyjson_obj_size(value) != 2u + !!settings + !!inputs)
+			yyjson_obj_size(value) !=
+				2u + !!label_value + !!settings + !!inputs)
 			return sp_fail(diag, "%s: invalid card properties", id);
 		node *card = graph->nodes + i;
 		card->id = id;
+		card->label = label;
 		card->action = action;
 		card->settings = settings;
 		card->inputs = inputs;
@@ -451,7 +473,8 @@ static void show(sp_report report, void *user, uint64_t id, const node *card,
 	const char *status, const char *diagnostic)
 {
 	if (report) {
-		sp_outcome outcome = {id, card->id, status, diagnostic};
+		sp_outcome outcome = {
+			id, card->id, status, diagnostic, card->label};
 		report(user, &outcome);
 	}
 }

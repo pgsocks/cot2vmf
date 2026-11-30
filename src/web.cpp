@@ -22,6 +22,7 @@ static const char js[] =
 struct recorded {
 	uint64_t id;
 	char node[64];
+	char label[SP_LABEL_LIMIT + 1];
 	char status[24];
 	char diagnostic[256];
 };
@@ -111,6 +112,8 @@ static void record(void *context, const sp_outcome *outcome)
 	recorded *entry = web->recent + web->next;
 	entry->id = outcome->id;
 	snprintf(entry->node, sizeof(entry->node), "%s", outcome->node);
+	snprintf(entry->label, sizeof(entry->label), "%s",
+		outcome->label ? outcome->label : "");
 	snprintf(entry->status, sizeof(entry->status), "%s", outcome->status);
 	snprintf(entry->diagnostic, sizeof(entry->diagnostic), "%s",
 		outcome->diagnostic);
@@ -208,6 +211,9 @@ static int send_status(mg_connection *conn, server *web)
 		yyjson_mut_arr_append(items, row);
 		yyjson_mut_obj_add_uint(doc, row, "event", entry->id);
 		yyjson_mut_obj_add_strcpy(doc, row, "node", entry->node);
+		if (*entry->label)
+			yyjson_mut_obj_add_strcpy(
+				doc, row, "label", entry->label);
 		yyjson_mut_obj_add_strcpy(doc, row, "status", entry->status);
 		yyjson_mut_obj_add_strcpy(
 			doc, row, "diagnostic", entry->diagnostic);

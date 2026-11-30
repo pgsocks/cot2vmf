@@ -11,6 +11,7 @@
 #define SP_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define SP_VALUE_LIMIT (8u * 1024u * 1024u)
 #define SP_PORT_LIMIT 64u
+#define SP_LABEL_LIMIT 120u
 
 struct sp_registry {
 	const sp_action *actions[256];
@@ -26,6 +27,7 @@ struct sp_outcome {
 	const char *node;
 	const char *status;
 	const char *diagnostic;
+	const char *label; /* Optional snapshot display name. */
 };
 
 typedef void (*sp_report)(void *user, const sp_outcome *outcome);

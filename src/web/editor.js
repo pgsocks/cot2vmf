@@ -32,7 +32,9 @@ const pretty = value => JSON.stringify(value, null, 2);
 const concrete = (type, card) => type.startsWith("$type") ?
 	(card.settings?.type || "?") + type.slice(5) : type;
 const cardDefinition = card => actions.get(card.action);
-const selectedCard = () => flow.nodes.find(node => node.id === selected);
+const cardById = id => flow.nodes.find(node => node.id === id);
+const customName = card => typeof card?.label === "string" ? card.label : "";
+const cardReference = (id, label) => label ? `${label} (${id})` : id;
 const groupOf = name => name.split(".")[0];
 
 function notice(text, error = false) {
@@ -98,7 +100,7 @@ function cardDepth(card, memo, visited) {
 	visited.add(card.id);
 	let depth = 0;
 	for (const binding of Object.values(card.inputs || {})) {
-		const source = flow.nodes.find(node => node.id === binding?.node);
+		const source = cardById(binding?.node);
 		if (source) depth = Math.max(depth, cardDepth(source, memo, visited) + 1);
 	}
 	visited.delete(card.id);
@@ -138,15 +140,19 @@ function board() {
 		tile.dataset.selected = card.id === selected;
 		tile.dataset.group = groupOf(card.action);
 		tile.dataset.source = Boolean(def?.source);
-		tile.append(element("b", def?.label || card.action), element("small", card.id));
+		const name = customName(card);
+		if (name) tile.setAttribute("aria-description", name);
+		tile.append(element("b", name || def?.label || card.action), element("small", card.id));
 		const anchors = {input: new Map(), output: new Map()};
 		const known = new Set();
 		for (const port of ports(card)) {
 			const binding = card.inputs?.[port.name];
-			const label = binding?.node ? `${port.name} ← ${binding.node}.${binding.output}` :
+			const sourceName = binding?.node && (customName(cardById(binding.node)) || binding.node);
+			const label = binding?.node ? `${port.name} ← ${sourceName}.${binding.output}` :
 				`${port.name} · ${concrete(port.type, card)}`;
 			const point = element("span", label, "port");
 			point.dataset.input = port.name;
+			if (binding?.node) point.title = `${binding.node}.${binding.output}`;
 			if (binding) point.classList.add("bound");
 			anchors.input.set(port.name, point); known.add(port.name);
 			tile.append(point);
@@ -297,7 +303,8 @@ function bindRow(container, card, port) {
 			const actual = concrete(output.type, source);
 			if (type !== "any" && type !== actual) continue;
 			const value = {node: source.id, output: output.name};
-			candidates.set(JSON.stringify(value), [`${source.id} → ${output.name} (${actual})`, value]);
+			const name = cardReference(source.id, customName(source));
+			candidates.set(JSON.stringify(value), [`${name} → ${output.name} (${actual})`, value]);
 		}
 	}
 	const choice = binding?.node ? JSON.stringify({node: binding.node, output: binding.output}) :
@@ -430,7 +437,7 @@ function layoutElement(parent, card, value, path, replace) {
 
 function inspector() {
 	const panel = byId("inspector");
-	const card = selectedCard();
+	const card = cardById(selected);
 	panel.replaceChildren();
 	if (!card) {
 		panel.append(element("h2", "Card configuration"), element("p", "Select a card to edit its settings and connections."));
@@ -438,7 +445,8 @@ function inspector() {
 	}
 	const heading = element("div", undefined, "config-heading");
 	const def = cardDefinition(card);
-	heading.append(element("h2", def?.label || card.action), button("Delete card", () => {
+	const actionName = def?.label || card.action;
+	heading.append(element("h2", actionName), button("Delete card", () => {
 		flow.nodes = flow.nodes.filter(node => node !== card);
 		for (const other of flow.nodes) {
 			for (const [name, binding] of Object.entries(other.inputs || {}))
@@ -448,6 +456,13 @@ function inspector() {
 		selected = undefined; edit(); render();
 	}));
 	panel.append(heading, element("small", card.id));
+	const name = field(panel, "Card name", card.id + ".label", "text", customName(card), text => {
+		const label = text.trim() || undefined;
+		if (label === card.label) return;
+		setEntry(card, "label", label);
+		board();
+	});
+	name.placeholder = actionName;
 	if (!def) return;
 	card.settings ||= {};
 	card.inputs ||= {};
@@ -510,7 +525,8 @@ async function refreshRun() {
 		const row = element("tr");
 		const outcomeCell = element("td", outcome.status);
 		outcomeCell.dataset.status = outcome.status;
-		row.append(element("td", outcome.event), element("td", outcome.node),
+		const card = cardReference(outcome.node, outcome.label);
+		row.append(element("td", outcome.event), element("td", card),
 			outcomeCell, element("td", outcome.diagnostic));
 		rows.append(row);
 	}

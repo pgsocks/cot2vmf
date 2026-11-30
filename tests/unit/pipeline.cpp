@@ -154,6 +154,60 @@ TEST(Compiler, RejectsInvalidActionBindingXPathAndBitCount)
 	EXPECT_EQ(0u, opened);
 }
 
+TEST(Compiler, RejectsInvalidCardLabelsBeforeOpen)
+{
+	Graph run;
+	const string labels[] = {
+		R"(null)", R"("")", R"("line\nbreak")", R"("drop\u0000nul")",
+		R"("drop\u007fdel")", "\"" + string(SP_LABEL_LIMIT + 1, 'a') +
+			"\""
+	};
+	for (const auto &label : labels) {
+		SCOPED_TRACE(label);
+		string flow = R"({"format":"stream-pipeline/1","nodes":[
+			{"id":"source","action":"test.source","label":)" +
+			label + "}]}";
+		EXPECT_EQ(SP_ERROR, run.compile(flow.c_str()));
+		EXPECT_NE(string::npos, string(run.diag.text).find("label"));
+	}
+	EXPECT_EQ(0u, opened);
+}
+
+TEST(Events, ReportsSnapshotCardLabelsWithStableNodeIds)
+{
+	Graph run;
+	string label = "Extract code π";
+	label.resize(SP_LABEL_LIMIT, 'a');
+	string flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"test.source","label":")" + label +
+		R"("},
+		{"id":"result","action":"test.probe",
+		 "inputs":{"in":{"node":"source","output":"out"}}}
+	]})";
+	ASSERT_EQ(SP_OK, run.compile(flow.c_str())) << run.diag.text;
+	flow.assign(flow.size(), ' ');
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag));
+	struct reported {
+		string node;
+		string label;
+	};
+	vector<reported> reports;
+	auto report = [](void *context, const sp_outcome *outcome) {
+		auto *results = static_cast<vector<reported> *>(context);
+		results->push_back({outcome->node,
+			outcome->label ? outcome->label : ""});
+	};
+	EXPECT_EQ(SP_OK, sp_graph_run(run.graph, 1, nullptr, report, &reports,
+			 &run.diag));
+	ASSERT_EQ(2u, reports.size());
+	EXPECT_EQ("source", reports[0].node);
+	EXPECT_EQ(label, reports[0].label);
+	EXPECT_EQ("result", reports[1].node);
+	EXPECT_TRUE(reports[1].label.empty());
+	ASSERT_EQ(1u, samples.size());
+	EXPECT_EQ("\"17\"", samples[0].value);
+}
+
 TEST(Events, RunsJoinAfterAbsenceAndIsolatesFailedBranches)
 {
 	Graph run;

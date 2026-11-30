@@ -139,6 +139,7 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		const setting = (name, value) => config.getByLabel(name, {exact: true}).fill(String(value));
 		const choose = (name, value) => config.getByLabel(name, {exact: true}).selectOption(value);
 		const connect = (port, from, output) => choose(port + " binding", JSON.stringify(ref(from, output)));
+		const cardTile = id => page.getByRole("button", {name: "Configure " + id, exact: true});
 		const notice = page.getByRole("status");
 		const sourcePort = await freeUdp();
 
@@ -180,6 +181,16 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		const cast = await add("Checked cast");
 		await choose("type", "u64");
 		await connect("value", numberPath, "text");
+		await expect(cardTile(numberPath)).toContainText("Select XPath");
+		await cardTile(numberPath).click();
+		const name = config.getByLabel("Card name", {exact: true});
+		await name.fill("Extract code");
+		await name.press("Tab");
+		await expect(cardTile(numberPath)).toContainText("Extract code");
+		await cardTile(cast).click();
+		const binding = config.getByLabel("value binding", {exact: true});
+		await expect(binding).toHaveValue(JSON.stringify(ref(numberPath, "text")));
+		await expect(binding.locator("option:checked")).toContainText("Extract code");
 		const field = await add("VMF Field");
 		await setting("key", "code");
 		await choose("type", "u64");
@@ -236,6 +247,10 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		const savedText = await fs.readFile(target, "utf8");
 		expect(savedText).toContain("18446744073709551615");
 		const saved = JSON.parse(savedText);
+		expect(saved.nodes.find(card => card.id === numberPath)).toMatchObject({
+			action: "xml.xpath", label: "Extract code", inputs: {xml: ref(valid, "xml")},
+		});
+		expect(saved.nodes.find(card => card.id === cast).inputs.value).toEqual(ref(numberPath, "text"));
 		const download = page.waitForEvent("download");
 		await page.getByRole("button", {name: "Export JSON", exact: true}).click();
 		const exported = path.join(dir, "exported.json");
@@ -243,10 +258,15 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		expect(await fs.readFile(exported, "utf8")).toEqual(savedText);
 		await page.reload();
 		await expect(page.getByRole("button", {name: "Configure " + payload, exact: true})).toBeVisible();
+		await expect(cardTile(numberPath)).toContainText("Extract code");
 		await page.locator("#file").setInputFiles(exported);
 		await expect(notice).toContainText("Imported flow");
+		await expect(cardTile(numberPath)).toContainText("Extract code");
 
 		await page.getByRole("button", {name: "Configure " + numberPath, exact: true}).click();
+		await name.fill("");
+		await expect(cardTile(numberPath)).toContainText("Select XPath");
+		await name.fill("Unsaved name");
 		await setting("expression", "/event/@does_not_exist");
 		await page.getByRole("button", {name: "Start saved flow", exact: true}).click();
 		await expect(page.locator("#state")).toHaveText("Running");
@@ -255,6 +275,8 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await send(sender, xml, sourcePort);
 		const gui = await guiDatagrams;
 		await expect(page.locator("#outcomes").getByText("absent", {exact: true}).first()).toBeVisible();
+		const savedOutcome = page.getByRole("cell", {name: `Extract code (${numberPath})`, exact: true});
+		await expect(savedOutcome).toBeVisible();
 		await page.getByRole("button", {name: "Stop flow", exact: true}).click();
 		await expect(page.locator("#state")).toHaveText("Stopped");
 

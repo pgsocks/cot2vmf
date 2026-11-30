@@ -79,6 +79,7 @@
     {
       "id": "code",
       "action": "xml.xpath",
+      "label": "Extract code",
       "settings": {
         "expression": "/event/detail/sample/@code"
       },
@@ -119,6 +120,7 @@
     {
       "id": "count",
       "action": "xml.xpath",
+      "label": "Extract sample count",
       "settings": {
         "expression": "/event/detail/sample/@count"
       },
@@ -159,6 +161,7 @@
     {
       "id": "first",
       "action": "xml.xpath",
+      "label": "Extract first sample",
       "settings": {
         "expression": "/event/detail/sample/@first"
       },
@@ -202,6 +205,7 @@
     {
       "id": "second",
       "action": "xml.xpath",
+      "label": "Extract second sample",
       "settings": {
         "expression": "/event/detail/sample/@second"
       },
@@ -245,6 +249,7 @@
     {
       "id": "note",
       "action": "xml.xpath",
+      "label": "Extract note",
       "settings": {
         "expression": "/event/detail/sample/@note"
       },
