@@ -1,0 +1,18 @@
+Feature: Run a typed stream pipeline
+  Scenario: Translate a synthetic file into independently decoded C and D datagrams
+    Then the "file" pipeline check succeeds
+
+  Scenario: Repeated CoT UIDs produce independently correlated UDP events
+    Then the "udp" pipeline check succeeds
+
+  Scenario: Join an IPv4 multicast group and deliver a single message
+    Then the "multicast" pipeline check succeeds
+
+  Scenario: Ingest XML through the embedded Gateway TLS client
+    Then the "tak-xml" pipeline check succeeds
+
+  Scenario: Ingest Protobuf through the embedded Gateway TLS client
+    Then the "tak-protobuf" pipeline check succeeds
+
+  Scenario: Run the same JSON flow through static and shared registration
+    Then the "plugins" pipeline check succeeds

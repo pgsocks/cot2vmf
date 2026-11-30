@@ -1,0 +1,408 @@
+{
+  "format": "stream-pipeline/1",
+  "nodes": [
+    {
+      "id": "source",
+      "action": "file.read",
+      "settings": {
+        "path": "examples/synthetic.xml"
+      }
+    },
+    {
+      "id": "cot",
+      "action": "tak.datagram",
+      "inputs": {
+        "data": {
+          "node": "source",
+          "output": "data"
+        }
+      }
+    },
+    {
+      "id": "normalized",
+      "action": "cot.normalize",
+      "inputs": {
+        "xml": {
+          "node": "cot",
+          "output": "xml"
+        }
+      }
+    },
+    {
+      "id": "layout",
+      "action": "vmf.layout",
+      "settings": {
+        "message_number": "K01.1",
+        "message_standard": "MIL-STD-6017B",
+        "elements": [
+          {
+            "key": "code",
+            "number_of_bits": 6
+          },
+          {
+            "key": "count",
+            "number_of_bits": 3
+          },
+          {
+            "repeat": {
+              "count_from": "count",
+              "maximum": 4,
+              "body": {
+                "key": "sample",
+                "number_of_bits": 8
+              }
+            }
+          },
+          {
+            "optional": [
+              {
+                "key": "note",
+                "type": "text",
+                "text_encoding": "ascii_8",
+                "number_of_bits": 24
+              }
+            ]
+          },
+          {
+            "key": "mask",
+            "type": "bits",
+            "number_of_bits": 5
+          },
+          {
+            "key": "tag",
+            "type": "octets",
+            "number_of_bits": 16
+          }
+        ]
+      }
+    },
+    {
+      "id": "code",
+      "action": "xml.xpath",
+      "settings": {
+        "expression": "/event/detail/sample/@code"
+      },
+      "inputs": {
+        "xml": {
+          "node": "normalized",
+          "output": "xml"
+        }
+      }
+    },
+    {
+      "id": "code-cast",
+      "action": "core.cast",
+      "settings": {
+        "type": "u64"
+      },
+      "inputs": {
+        "value": {
+          "node": "code",
+          "output": "text"
+        }
+      }
+    },
+    {
+      "id": "code-field",
+      "action": "vmf.field",
+      "settings": {
+        "key": "code",
+        "type": "u64"
+      },
+      "inputs": {
+        "value": {
+          "node": "code-cast",
+          "output": "value"
+        }
+      }
+    },
+    {
+      "id": "count",
+      "action": "xml.xpath",
+      "settings": {
+        "expression": "/event/detail/sample/@count"
+      },
+      "inputs": {
+        "xml": {
+          "node": "normalized",
+          "output": "xml"
+        }
+      }
+    },
+    {
+      "id": "count-cast",
+      "action": "core.cast",
+      "settings": {
+        "type": "u64"
+      },
+      "inputs": {
+        "value": {
+          "node": "count",
+          "output": "text"
+        }
+      }
+    },
+    {
+      "id": "count-field",
+      "action": "vmf.field",
+      "settings": {
+        "key": "count",
+        "type": "u64"
+      },
+      "inputs": {
+        "value": {
+          "node": "count-cast",
+          "output": "value"
+        }
+      }
+    },
+    {
+      "id": "first",
+      "action": "xml.xpath",
+      "settings": {
+        "expression": "/event/detail/sample/@first"
+      },
+      "inputs": {
+        "xml": {
+          "node": "normalized",
+          "output": "xml"
+        }
+      }
+    },
+    {
+      "id": "first-cast",
+      "action": "core.cast",
+      "settings": {
+        "type": "u64"
+      },
+      "inputs": {
+        "value": {
+          "node": "first",
+          "output": "text"
+        }
+      }
+    },
+    {
+      "id": "first-field",
+      "action": "vmf.field",
+      "settings": {
+        "key": "sample",
+        "type": "u64",
+        "occurrence": [
+          0
+        ]
+      },
+      "inputs": {
+        "value": {
+          "node": "first-cast",
+          "output": "value"
+        }
+      }
+    },
+    {
+      "id": "second",
+      "action": "xml.xpath",
+      "settings": {
+        "expression": "/event/detail/sample/@second"
+      },
+      "inputs": {
+        "xml": {
+          "node": "normalized",
+          "output": "xml"
+        }
+      }
+    },
+    {
+      "id": "second-cast",
+      "action": "core.cast",
+      "settings": {
+        "type": "u64"
+      },
+      "inputs": {
+        "value": {
+          "node": "second",
+          "output": "text"
+        }
+      }
+    },
+    {
+      "id": "second-field",
+      "action": "vmf.field",
+      "settings": {
+        "key": "sample",
+        "type": "u64",
+        "occurrence": [
+          1
+        ]
+      },
+      "inputs": {
+        "value": {
+          "node": "second-cast",
+          "output": "value"
+        }
+      }
+    },
+    {
+      "id": "note",
+      "action": "xml.xpath",
+      "settings": {
+        "expression": "/event/detail/sample/@note"
+      },
+      "inputs": {
+        "xml": {
+          "node": "normalized",
+          "output": "xml"
+        }
+      }
+    },
+    {
+      "id": "note-field",
+      "action": "vmf.field",
+      "settings": {
+        "key": "note",
+        "type": "text"
+      },
+      "inputs": {
+        "value": {
+          "node": "note",
+          "output": "text"
+        }
+      }
+    },
+    {
+      "id": "mask-field",
+      "action": "vmf.field",
+      "settings": {
+        "key": "mask",
+        "type": "bits"
+      },
+      "inputs": {
+        "value": {
+          "type": "bits",
+          "value": {
+            "hex": "15",
+            "count": 5
+          }
+        }
+      }
+    },
+    {
+      "id": "tag-field",
+      "action": "vmf.field",
+      "settings": {
+        "key": "tag",
+        "type": "octets"
+      },
+      "inputs": {
+        "value": {
+          "type": "octets",
+          "value": "abba"
+        }
+      }
+    },
+    {
+      "id": "join",
+      "action": "core.join",
+      "inputs": {
+        "item.0": {
+          "node": "code-field",
+          "output": "field"
+        },
+        "item.1": {
+          "node": "count-field",
+          "output": "field"
+        },
+        "item.2": {
+          "node": "first-field",
+          "output": "field"
+        },
+        "item.3": {
+          "node": "second-field",
+          "output": "field"
+        },
+        "item.4": {
+          "node": "note-field",
+          "output": "field"
+        },
+        "item.5": {
+          "node": "mask-field",
+          "output": "field"
+        },
+        "item.6": {
+          "node": "tag-field",
+          "output": "field"
+        }
+      }
+    },
+    {
+      "id": "payload",
+      "action": "vmf.payload",
+      "inputs": {
+        "layout": {
+          "node": "layout",
+          "output": "layout"
+        },
+        "fields": {
+          "node": "join",
+          "output": "values"
+        }
+      }
+    },
+    {
+      "id": "encode-c",
+      "action": "vmf.encode-c",
+      "inputs": {
+        "layout": {
+          "node": "layout",
+          "output": "layout"
+        },
+        "payload": {
+          "node": "payload",
+          "output": "payload"
+        }
+      }
+    },
+    {
+      "id": "send-c",
+      "action": "udp.send",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 42021
+      },
+      "inputs": {
+        "data": {
+          "node": "encode-c",
+          "output": "data"
+        }
+      }
+    },
+    {
+      "id": "encode-d",
+      "action": "vmf.encode-d",
+      "inputs": {
+        "layout": {
+          "node": "layout",
+          "output": "layout"
+        },
+        "payload": {
+          "node": "payload",
+          "output": "payload"
+        }
+      }
+    },
+    {
+      "id": "send-d",
+      "action": "udp.send",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 42022
+      },
+      "inputs": {
+        "data": {
+          "node": "encode-d",
+          "output": "data"
+        }
+      }
+    }
+  ]
+}

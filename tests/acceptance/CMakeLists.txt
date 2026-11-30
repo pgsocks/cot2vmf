@@ -1,6 +1,19 @@
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_executable(encode_fixture_cot encode_cot.cpp)
+target_link_libraries(encode_fixture_cot PRIVATE
+	"$<LINK_GROUP:RESCAN,cot::cot,expat>")
+
 # The upstream cucumber-cpp library supplies the native wire-server main.
 add_executable(acceptance_steps steps.cpp)
 target_link_libraries(acceptance_steps PRIVATE cucumber-cpp GTest::gtest)
+add_dependencies(acceptance_steps stream-pipeline stream_json encode_fixture_cot)
+target_compile_definitions(acceptance_steps PRIVATE
+	PYTHON="${Python3_EXECUTABLE}"
+	PROBE="${CMAKE_CURRENT_SOURCE_DIR}/probe.py"
+	RUNNER="$<TARGET_FILE:stream-pipeline>"
+	JSON_MODULE="$<TARGET_FILE:stream_json>"
+	COT_ENCODE="$<TARGET_FILE:encode_fixture_cot>"
+)
 
 add_test(NAME acceptance
 	COMMAND "${RUBY_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run.rb"
@@ -8,5 +21,6 @@ add_test(NAME acceptance
 )
 set_tests_properties(acceptance PROPERTIES
 	LABELS acceptance
+	TIMEOUT 120
 	WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
 )

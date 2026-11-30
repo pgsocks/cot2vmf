@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width,initial-scale=1">
+	<title>Stream Pipeline</title>
+	<link rel="stylesheet" href="/editor.css">
+	<script defer src="/editor.js"></script>
+</head>
+<body>
+	<header class="top">
+		<h1>Stream Pipeline</h1>
+		<div class="tools">
+			<button id="import">Import JSON</button><input type="file" id="file" accept=".json,application/json" hidden>
+			<button id="export">Export JSON</button>
+			<button id="validate">Validate</button>
+			<button id="save">Save flow</button>
+			<button id="start" class="primary">Start saved flow</button>
+			<button id="stop" disabled>Stop flow</button>
+		</div>
+	</header>
+	<div class="feedback">
+		<span id="state" class="state">Stopped</span>
+		<span id="notice" role="status">Loading editor…</span>
+	</div>
+	<main>
+		<aside class="library" aria-label="Action palette">
+			<h2>Actions</h2>
+			<input id="filter" type="search" placeholder="Find an action" aria-label="Find an action">
+			<div id="palette"></div>
+		</aside>
+		<section class="workspace" aria-label="Flow graph">
+			<div class="workspace-title"><h2>Flow</h2><span id="count"></span></div>
+			<div id="board">
+				<div id="surface">
+					<canvas id="wires" aria-hidden="true"></canvas>
+					<div id="cards"></div>
+				</div>
+			</div>
+		</section>
+		<aside id="inspector" aria-label="Card configuration">
+			<h2>Card configuration</h2>
+			<p>Select a card to edit its settings and connections.</p>
+		</aside>
+	</main>
+	<section class="monitor" aria-label="Recent outcomes">
+		<div class="workspace-title"><h2>Recent outcomes</h2><span id="run-diagnostic"></span></div>
+		<div class="monitor-scroll">
+			<table>
+				<thead><tr><th>Event</th><th>Card</th><th>Outcome</th><th>Diagnostic</th></tr></thead>
+				<tbody id="outcomes"></tbody>
+			</table>
+		</div>
+	</section>
+</body>
+</html>

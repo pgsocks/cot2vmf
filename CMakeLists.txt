@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.24)
-project(native_repo_template LANGUAGES C CXX)
+project(stream_pipeline LANGUAGES C CXX)
+
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	message(FATAL_ERROR "The stream-pipeline prototype requires Linux")
+endif()
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -12,6 +16,11 @@ include(CTest)
 option(BUILD_UNIT_TESTS "Build GoogleTest unit tests" ON)
 option(BUILD_ACCEPTANCE_TESTS "Build Cucumber acceptance tests" OFF)
 
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+include(cmake/CPM.cmake)
+add_subdirectory(cmake/dependencies/vmf EXCLUDE_FROM_ALL)
+add_subdirectory(cmake/dependencies/gateway EXCLUDE_FROM_ALL)
+add_subdirectory(cmake/dependencies/libxml2 EXCLUDE_FROM_ALL)
 add_subdirectory(src)
 
 if(BUILD_TESTING AND (BUILD_UNIT_TESTS OR BUILD_ACCEPTANCE_TESTS))

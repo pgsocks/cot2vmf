@@ -84,7 +84,7 @@ link with another library, fix errors, or add/remove/change features for
 instance. Each dependency should be added as a CMake file in a subdir to
 `cmake/dependencies` along with any patches for that dependency.
 
-Introducing a new dependeny that cannot be included as a standard CPM package
+Introducing a new dependency that cannot be included as a standard CPM package
 requires project maintainer approval.
 
 # Build Configurations
@@ -101,11 +101,8 @@ The [testing guide](docs/testing.md) describes local customization.
 # Testing
 
 All infrastructure regressions and populated product suites must pass. An
-enabled product suite with no cases or selected scenarios is an error. The
-unchanged template intentionally has no product coverage; when maintaining
-the template, verify those failures as expected results rather than adding
-placeholder product tests. Adopted projects must add coverage for enabled
-suites or explicitly disable them.
+enabled product suite with no cases or selected scenarios is an error.
+Add coverage for enabled suites or explicitly disable them.
 
 Before review, configure and build the default unit suite and the opt-in
 acceptance suite, then run CTest with both enabled:
@@ -135,9 +132,9 @@ Revise expectations when intended behavior changes. Refactors retain existing
 expectations, and bugs require implementation fixes. Remove tests only when
 behavior is intentionally retired or equivalent coverage replaces it; explain
 the reason and remove unused steps and fixtures. Keep scenarios isolated and
-focused on outcomes. The initial scaffolding has no unit cases or acceptance
-scenarios, so both enabled product suites initially fail. Infrastructure
-fixtures under `tests/infrastructure/` verify runner behavior and must not be
-counted as product cases or scenarios. CI runs these regressions before product
-tests on each supported compiler configuration. Keep infrastructure fixture
-sources and features outside product discovery.
+focused on outcomes. Infrastructure fixtures under `tests/infrastructure/`
+verify runner behavior and must not be counted as product cases or scenarios.
+CI runs these regressions before product tests on each supported compiler
+configuration. Keep infrastructure fixture sources and features outside
+product discovery. For editor changes, also run the Playwright checks in the
+[testing guide](docs/testing.md).

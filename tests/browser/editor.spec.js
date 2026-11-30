@@ -1,0 +1,288 @@
+const {test, expect} = require("@playwright/test");
+const {once} = require("node:events");
+const {spawn, execFile} = require("node:child_process");
+const {promisify} = require("node:util");
+const dgram = require("node:dgram");
+const net = require("node:net");
+const fs = require("node:fs/promises");
+const os = require("node:os");
+const path = require("node:path");
+
+const runner = process.env.STREAM_PIPELINE;
+const run = promisify(execFile);
+const host = "127.0.0.1";
+const root = path.resolve(__dirname, "../..");
+const ref = (node, output) => ({node, output});
+
+function delay(ms) {
+	return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function udp() {
+	const socket = dgram.createSocket("udp4");
+	socket.bind(0, host);
+	await once(socket, "listening");
+	return socket;
+}
+
+async function freeUdp() {
+	const socket = await udp();
+	const port = socket.address().port;
+	await new Promise(resolve => socket.close(resolve));
+	return port;
+}
+
+async function freeHttp() {
+	const listener = net.createServer();
+	listener.listen(0, host);
+	await once(listener, "listening");
+	const port = listener.address().port;
+	await new Promise(resolve => listener.close(resolve));
+	return port;
+}
+
+function packet(socket) {
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => {
+			socket.off("message", receive);
+			reject(new Error("UDP output timed out"));
+		}, 7000);
+		function receive(message) { clearTimeout(timer); resolve(message); }
+		socket.once("message", receive);
+	});
+}
+
+async function send(socket, xml, port) {
+	await new Promise((resolve, reject) =>
+		socket.send(xml, port, host, error => error ? reject(error) : resolve()));
+}
+
+async function waitHttp(url, service) {
+	for (let i = 0; i < 100 && service.exitCode === null; ++i) {
+		try { if ((await fetch(url + "/api/catalog")).ok) return; }
+		catch { /* The listener is still starting. */ }
+		await delay(35);
+	}
+	throw Error("Editor did not open its loopback listener");
+}
+
+async function stop(child) {
+	if (child.exitCode !== null || child.signalCode !== null) return;
+	const done = once(child, "exit");
+	child.kill();
+	const timer = setTimeout(() => child.kill("SIGKILL"), 2000);
+	try { await done; } finally { clearTimeout(timer); }
+}
+
+async function waitUdp(port) {
+	for (let i = 0; i < 100; ++i) {
+		const probe = dgram.createSocket("udp4");
+		try {
+			await new Promise((resolve, reject) => {
+				probe.once("error", reject);
+				probe.bind(port, host, resolve);
+			});
+		} catch (error) {
+			probe.close();
+			if (error.code === "EADDRINUSE") return;
+			throw error;
+		}
+		await new Promise(resolve => probe.close(resolve));
+		await delay(20);
+	}
+	throw Error("Headless runner did not bind UDP");
+}
+
+async function decode(dir, layout, revision, bytes) {
+	const input = path.join(dir, revision + ".vmf");
+	const output = path.join(dir, revision + ".json");
+	const flowPath = path.join(dir, "decode-" + revision + ".json");
+	await fs.writeFile(input, bytes);
+	await fs.writeFile(flowPath, JSON.stringify({format: "stream-pipeline/1", nodes: [
+		layout,
+		{id: "file", action: "file.read", settings: {path: input}},
+		{id: "decode", action: "vmf.decode", settings: {profile: revision},
+			inputs: {data: ref("file", "data"), layout: ref(layout.id, "layout")}},
+		{id: "json", action: "json.serialize", inputs: {value: ref("decode", "value")}},
+		{id: "bytes", action: "core.cast", settings: {type: "octets"},
+			inputs: {value: ref("json", "text")}},
+		{id: "result", action: "file.write", settings: {path: output},
+			inputs: {data: ref("bytes", "value")}},
+	]}));
+	await run(runner, ["run", flowPath], {timeout: 7000});
+	return JSON.parse(await fs.readFile(output, "utf8"));
+}
+
+test("author a CoT flow and decode both outputs after headless reload", async ({page}) => {
+	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-editor-"));
+	const target = path.join(dir, "saved.json");
+	const httpPort = await freeHttp();
+	const service = spawn(runner, ["serve", target, "--port", String(httpPort)],
+		{stdio: ["ignore", "ignore", "inherit"]});
+	const sinkC = await udp();
+	const sinkD = await udp();
+	const sender = await udp();
+	let headless;
+	const browserErrors = [];
+	page.on("pageerror", error => browserErrors.push(error.message));
+	try {
+		const url = `http://${host}:${httpPort}`;
+		await waitHttp(url, service);
+		await page.goto(url);
+		const palette = page.getByRole("complementary", {name: "Action palette"});
+		const config = page.getByRole("complementary", {name: "Card configuration"});
+		const add = async label => {
+			await palette.getByRole("button", {name: label, exact: true}).click();
+			return config.locator(".config-heading + small").textContent();
+		};
+		const setting = (name, value) => config.getByLabel(name, {exact: true}).fill(String(value));
+		const choose = (name, value) => config.getByLabel(name, {exact: true}).selectOption(value);
+		const connect = (port, from, output) => choose(port + " binding", JSON.stringify(ref(from, output)));
+		const notice = page.getByRole("status");
+		const sourcePort = await freeUdp();
+
+		const source = await add("Receive UDP");
+		await page.getByRole("button", {name: "Validate", exact: true}).click();
+		await expect(notice).toContainText("missing setting");
+		await setting("address", host);
+		await setting("port", sourcePort);
+		const cot = await add("Normalize TAK datagram");
+		await connect("data", source, "data");
+		const valid = await add("Validate CoT");
+		await connect("xml", cot, "xml");
+
+		const layout = await add("VMF Layout");
+		await setting("message_number", "K01.1");
+		await config.getByRole("button", {name: "Add field", exact: true}).click();
+		const first = config.locator(".element").first();
+		await first.getByLabel("Field key").fill("code");
+		await first.getByLabel("Width in bits").fill("6");
+		await config.getByRole("button", {name: "Add field", exact: true}).click();
+		const second = config.locator(".element").nth(1);
+		await second.getByLabel("Field key").fill("note");
+		await second.getByLabel("Wire type").selectOption("text");
+		await second.getByLabel("Text encoding").selectOption("ascii_8");
+		await second.getByLabel("Width in bits").fill("24");
+		await second.getByRole("button", {name: "Wrap optional", exact: true}).click();
+		await expect(second.getByRole("heading", {name: "Optional"})).toBeVisible();
+		await config.getByRole("button", {name: "Add field", exact: true}).click();
+		const third = config.locator(".element").nth(2);
+		await third.getByLabel("Field key").fill("flag");
+		await third.getByLabel("Wire type").selectOption("bits");
+		await third.getByLabel("Width in bits").fill("5");
+		await third.getByRole("button", {name: "Wrap fixed repeat", exact: true}).click();
+		await third.getByLabel("count", {exact: true}).fill("2");
+
+		const numberPath = await add("Select XPath");
+		await setting("expression", "/event/detail/sample/@code");
+		await connect("xml", valid, "xml");
+		const cast = await add("Checked cast");
+		await choose("type", "u64");
+		await connect("value", numberPath, "text");
+		const field = await add("VMF Field");
+		await setting("key", "code");
+		await choose("type", "u64");
+		await connect("value", cast, "value");
+		const optionalPath = await add("Select XPath");
+		await setting("expression", "/event/detail/sample/@note");
+		await connect("xml", valid, "xml");
+		const optional = await add("VMF Field");
+		await setting("key", "note");
+		await choose("type", "text");
+		await connect("value", optionalPath, "text");
+		const flags = [];
+		for (const [index, hex] of ["0a", "1f"].entries()) {
+			flags.push(await add("VMF Field"));
+			await setting("key", "flag");
+			await choose("type", "bits");
+			await setting("occurrence", JSON.stringify([index]));
+			await choose("value binding", "literal");
+			await setting("value literal", JSON.stringify({hex, count: 5}));
+		}
+		const join = await add("Join");
+		await config.getByRole("button", {name: "Add item input"}).click();
+		await connect("item.0", field, "field");
+		await config.getByRole("button", {name: "Add item input"}).click();
+		await connect("item.1", optional, "field");
+		for (const [index, id] of flags.entries()) {
+			await config.getByRole("button", {name: "Add item input"}).click();
+			await connect("item." + (index + 2), id, "field");
+		}
+		const payload = await add("Assemble VMF payload");
+		await connect("layout", layout, "layout");
+		await connect("fields", join, "values");
+		const c = await add("Encode VMF C");
+		await connect("layout", layout, "layout");
+		await connect("payload", payload, "payload");
+		const d = await add("Encode VMF D");
+		await connect("layout", layout, "layout");
+		await connect("payload", payload, "payload");
+		for (const [encoding, socket] of [[c, sinkC], [d, sinkD]]) {
+			await add("Send UDP");
+			await setting("address", host);
+			await setting("port", socket.address().port);
+			await connect("data", encoding, "data");
+		}
+		await add("Constant");
+		await choose("type", "u64");
+		await choose("value binding", "literal");
+		await setting("value literal", "18446744073709551615");
+		await page.getByRole("button", {name: "Validate", exact: true}).click();
+		await expect(notice).toHaveText("Valid flow");
+		await page.getByRole("button", {name: "Save flow", exact: true}).click();
+		await expect(notice).toHaveText("Flow saved");
+
+		const savedText = await fs.readFile(target, "utf8");
+		expect(savedText).toContain("18446744073709551615");
+		const saved = JSON.parse(savedText);
+		const download = page.waitForEvent("download");
+		await page.getByRole("button", {name: "Export JSON", exact: true}).click();
+		const exported = path.join(dir, "exported.json");
+		await (await download).saveAs(exported);
+		expect(await fs.readFile(exported, "utf8")).toEqual(savedText);
+		await page.reload();
+		await expect(page.getByRole("button", {name: "Configure " + payload, exact: true})).toBeVisible();
+		await page.locator("#file").setInputFiles(exported);
+		await expect(notice).toContainText("Imported flow");
+
+		await page.getByRole("button", {name: "Configure " + numberPath, exact: true}).click();
+		await setting("expression", "/event/@does_not_exist");
+		await page.getByRole("button", {name: "Start saved flow", exact: true}).click();
+		await expect(page.locator("#state")).toHaveText("Running");
+		const xml = await fs.readFile(path.join(root, "examples/synthetic.xml"));
+		const guiDatagrams = Promise.all([packet(sinkC), packet(sinkD)]);
+		await send(sender, xml, sourcePort);
+		const gui = await guiDatagrams;
+		await expect(page.locator("#outcomes").getByText("absent", {exact: true}).first()).toBeVisible();
+		await page.getByRole("button", {name: "Stop flow", exact: true}).click();
+		await expect(page.locator("#state")).toHaveText("Stopped");
+
+		headless = spawn(runner, ["run", target, "--events", "1"], {stdio: "ignore"});
+		const exited = once(headless, "exit");
+		await waitUdp(sourcePort);
+		const datagrams = Promise.all([packet(sinkC), packet(sinkD)]);
+		await send(sender, xml, sourcePort);
+		const packets = await datagrams;
+		expect(await exited).toEqual([0, null]);
+		expect(packets).toEqual(gui);
+		const authoredLayout = saved.nodes.find(card => card.id === layout);
+		for (const [index, revision] of ["C", "D"].entries()) {
+			const result = await decode(dir, authoredLayout, revision, packets[index]);
+			expect(result.identity).toEqual({area: 1, number: 1, umf: 2, version: index ? 7 : 8});
+			expect(result.fields).toEqual([
+				{key: "code", occurrence: [], type: "u64", value: 17},
+				{key: "flag", occurrence: [0], type: "bits", value: {hex: "0a", count: 5}},
+				{key: "flag", occurrence: [1], type: "bits", value: {hex: "1f", count: 5}},
+			]);
+		}
+		expect(browserErrors).toEqual([]);
+	} finally {
+		if (headless) await stop(headless);
+		await stop(service);
+		sender.close();
+		sinkC.close();
+		sinkD.close();
+		await fs.rm(dir, {recursive: true, force: true});
+	}
+});
