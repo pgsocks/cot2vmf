@@ -82,15 +82,17 @@ authentication generation and compression are unsupported.
 ## Custom CoT sources
 
 Add definitions to `cot_fields` in workspace JSON or use the **CoT fields**
-tab. For example, this definition makes the second `code` attribute on a
-matching `sample` element available as `custom.example_code`:
+tab. This definition prefers the second `code` attribute on a matching
+`sample` element and falls back to the first `reading` attribute on an
+`entry` element. Both supply `custom.example_code`.
 
 ```json
 {
   "id": "example_code",
   "path": "sensor/sample/@code",
   "type": "uint64",
-  "index": 1
+  "index": 1,
+  "fallback_paths": [{ "path": "entry/@reading" }]
 }
 ```
 
@@ -106,14 +108,24 @@ contain digits, periods, and hyphens. Paths are bounded to 512 bytes and 64
 components, including the attribute if present. An element path reads leaf text.
 `index` defaults to zero and selects a match in document order. Attribute
 paths count matching attributes, and element paths count matching elements.
-The index is a nonnegative integer up to 4,294,967,295.
+The index is a nonnegative integer up to 4,294,967,295. Each selector counts
+its own matches independently.
+
+List alternate selectors under `fallback_paths` in priority order. Each
+entry has a `path` and optional `index`. A field can have up to eight
+selectors including the primary, with unique path and index pairs. The
+translator checks the primary first, then the fallbacks in configuration
+order. A missing or empty match advances to the next selector. Once a
+selector supplies a value, the result is independent of element order across
+selectors in the datagram.
 
 Types are `text`, `int64`, `uint64`, and `double`. Text retains its decoded
 XML characters. Numeric types trim surrounding XML whitespace and read a
 base-10 integer or finite decimal number with an optional exponent for
 `double`. Empty values and absent matches are unavailable. A malformed numeric
 value or a selected text element containing child elements fails each output
-that uses it. Protobuf datagrams supply the built-in CoT sources only.
+that uses the field if no earlier selector supplied a value. Selection works
+on XML CoT and the residual detail XML carried by supported Protobuf events.
 
 ## Bindings and values
 
@@ -180,9 +192,11 @@ inference from supplied descendants. `repeat_counts` assertions apply only to
 FRI/GRI-driven recurrence. Fixed and preceding-scalar repeats remain governed
 by the schema. Runtime activity and conditional constraints are native-owned.
 
-Each output stages a complete PDU. Missing active mandatory values, invalid
-conversion, structural failure, oversized PDU, or failed publication suppress
-that output and increment failure counts; subsequent outputs still run.
+Each output stages a complete PDU. If a custom source is unavailable for an
+unconditional mandatory target, the translator skips the output for that
+event. Other missing active mandatory values, invalid conversion, structural
+failure, oversized PDU, or failed publication suppress the output and
+increment failure counts. Subsequent outputs still run.
 No reverse translation or output routing predicates are provided.
 
 [schema]: https://github.com/pgsocks/vmf/blob/master/docs/schema-json.md

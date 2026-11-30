@@ -123,6 +123,40 @@ TEST(Catalog, CustomCotFieldsUseStablePaths)
 	EXPECT_EQ(0u, yyjson_get_uint(yyjson_obj_get(custom, "index")));
 	EXPECT_TRUE(yyjson_is_true(yyjson_obj_get(custom, "mappable")));
 	EXPECT_EQ(nullptr, yyjson_obj_get(custom, "id"));
+	EXPECT_EQ(nullptr, yyjson_obj_get(custom, "fallback_paths"));
+}
+
+TEST(Catalog, CustomCotFieldFallbacksKeepOneLogicalPath)
+{
+	const char source[] =
+		R"({"format":"cot-vmf-workspace/1","schemas":[],"outputs":[],)"
+		R"("cot_fields":[{"id":"code","path":"sample/@code","index":2,)"
+		R"("type":"uint64","fallback_paths":[{"path":"code/@sample"},)"
+		R"({"path":"code","index":3}]}]})";
+	catalog_owner owner;
+
+	ASSERT_EQ(CV_OK, owner.load(source)) << owner.error.message;
+	auto *cot = yyjson_obj_get(yyjson_doc_get_root(owner.document), "cot");
+	auto *custom = yyjson_arr_get_last(cot);
+
+	ASSERT_TRUE(yyjson_is_obj(custom));
+	EXPECT_STREQ("custom.code", yyjson_get_str(yyjson_obj_get(custom,
+								"path")));
+	EXPECT_STREQ("sample/@code", yyjson_get_str(yyjson_obj_get(custom,
+								 "xml_path")));
+	EXPECT_EQ(2u, yyjson_get_uint(yyjson_obj_get(custom, "index")));
+	auto *fallbacks = yyjson_obj_get(custom, "fallback_paths");
+
+	ASSERT_EQ(2u, yyjson_arr_size(fallbacks));
+	auto *first = yyjson_arr_get(fallbacks, 0);
+	auto *second = yyjson_arr_get(fallbacks, 1);
+
+	EXPECT_STREQ("code/@sample", yyjson_get_str(yyjson_obj_get(first,
+								 "path")));
+	EXPECT_TRUE(yyjson_is_uint(yyjson_obj_get(first, "index")));
+	EXPECT_EQ(0u, yyjson_get_uint(yyjson_obj_get(first, "index")));
+	EXPECT_STREQ("code", yyjson_get_str(yyjson_obj_get(second, "path")));
+	EXPECT_EQ(3u, yyjson_get_uint(yyjson_obj_get(second, "index")));
 }
 
 TEST(Catalog, LengthSourcesUseStableFieldKeys)

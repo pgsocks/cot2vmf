@@ -64,14 +64,16 @@
             <label for="cot-field-id">Field ID</label>
             <input id="cot-field-id" type="text" maxlength="128" spellcheck="false" required aria-describedby="cot-field-id-help">
             <p id="cot-field-id-help" class="muted">Used as custom.&lt;id&gt; in mappings. Start with a letter or underscore. Use letters, numbers, underscores, or hyphens.</p>
-            <label for="cot-field-path">XML path</label>
-            <input id="cot-field-path" type="text" maxlength="512" placeholder="reading/@code" spellcheck="false" required aria-describedby="cot-field-path-help">
-            <p id="cot-field-path-help" class="muted">Start inside &lt;detail&gt;. Use / between elements and a final @name for an attribute.</p>
             <label for="cot-field-type">Value type</label>
             <select id="cot-field-type"></select>
-            <label for="cot-field-index">Match index</label>
-            <input id="cot-field-index" type="text" inputmode="numeric" placeholder="0" aria-describedby="cot-field-index-help">
-            <p id="cot-field-index-help" class="muted">Matches are counted from zero in document order.</p>
+            <fieldset class="cot-selector-editor">
+              <legend>XML paths</legend>
+              <p id="cot-field-path-help" class="muted">Start inside &lt;detail&gt;. Use / between elements and a final @name for an attribute.</p>
+              <p id="cot-field-index-help" class="muted">Matches are counted from zero in document order.</p>
+              <p id="cot-field-order-help" class="muted">Use up to eight paths. The translator tries the next path when a match is missing or empty. A malformed match reports an error.</p>
+              <ol id="cot-field-selectors" class="cot-selector-list"></ol>
+              <button id="add-cot-selector" class="button secondary small" type="button" aria-describedby="cot-field-order-help">Add fallback path</button>
+            </fieldset>
             <p id="cot-field-error" class="schema-invalid" role="alert" hidden></p>
             <p id="cot-field-uses" class="muted" hidden></p>
             <div class="button-row">

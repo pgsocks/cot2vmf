@@ -1261,6 +1261,66 @@ def custom_cot_fields(binary, root):
         service.close()
 
 
+def alternate_cot_selectors(binary, root):
+    document = fixture()
+    document["cot_fields"] = [{
+        "id": "quantity", "path": "report/@quantity", "type": "uint64",
+        "fallback_paths": [
+            {"path": "vendor/sample/@quantity", "index": 1},
+            {"path": "legacy/count"},
+        ],
+    }]
+    document["schemas"][0]["document"]["messages"] = [{
+        "message_number": "K01.1",
+        "elements": [{"key": "quantity", "number_of_bits": 64}],
+    }]
+    document["outputs"] = document["outputs"][:1]
+    document["outputs"][0]["mapping"]["fields"] = [
+        {"cot": "custom.quantity", "vmf": {"key": "quantity"}}]
+    config = root.parent / "alternate-selectors.json"
+    config.write_text(json.dumps(document))
+    service = Service(binary, root, config, web=True)
+    try:
+        assert exported(binary, root, active=True) == document
+
+        def send_detail(detail, event, expected):
+            service.send(EVENT.replace(b"</detail>", detail + b"</detail>"))
+            if expected is not None:
+                assert service.output.recv(65535).endswith(
+                    struct.pack("<Q", expected))
+            activity = feedback_state(service, event)["activity"]
+            assert not select.select([service.output], [], [], 0)[0]
+            return activity
+
+        vendor = (b'<vendor><sample quantity="1"/>'
+                  b'<sample quantity="257"/></vendor>')
+        legacy = b"<legacy><count>456</count></legacy>"
+        send_detail(b'<report quantity="123"/>' + vendor + legacy, 1, 123)
+        activity = send_detail(b'<report quantity=""/>' + vendor + legacy,
+                               2, 257)
+        assert activity["custom_fields"] == ["custom.quantity"]
+
+        activity = send_detail(b'<vendor><sample quantity="1"/></vendor>' +
+                               legacy, 3, 456)
+        assert activity["outputs_succeeded"] == 3
+        assert activity["outputs_failed"] == 0
+
+        malformed = vendor.replace(b'quantity="257"', b'quantity="invalid"')
+        activity = send_detail(malformed + legacy, 4, None)
+        assert activity["outputs_succeeded"] == 3
+        assert activity["outputs_failed"] == 1
+        assert activity["outputs"][0]["status"] == "not_encoded"
+        assert activity["outputs"][0]["event"] == 4
+
+        activity = send_detail(b"", 5, None)
+        assert activity["decoded"] == 5
+        assert activity["outputs_succeeded"] == 3
+        assert activity["outputs_failed"] == 1
+        assert activity["outputs"][0]["event"] == 4
+    finally:
+        service.close()
+
+
 def feedback(binary, root):
     service = Service(binary, root, web=True)
     try:
@@ -1688,6 +1748,7 @@ if __name__ == "__main__":
          "send-failure": send_failure,
          "portable-envelopes": portable_envelopes,
          "custom-cot-fields": custom_cot_fields,
+         "alternate-cot-selectors": alternate_cot_selectors,
          "configuration": configuration,
          "entrypoint-arguments": entrypoint_arguments,
          "entrypoint": entrypoint_service,

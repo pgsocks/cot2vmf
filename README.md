@@ -146,9 +146,11 @@ counts, and occurrence selections. Incoming CoT drives **Last test result**;
 **Waiting for traffic** means no event has tested that configuration yet.
 
 Use **CoT fields** to define additional XML sources under `<detail>` and
-select their value type and occurrence. Their ports appear under
-**Custom fields** in **Field mapping**. The same definitions can be supplied
-in workspace JSON. See [custom CoT sources](docs/mapping.md#custom-cot-sources).
+select their value type and occurrence. Add and order fallback paths when
+multiple XML layouts carry the same value. Each field appears as one port
+under **Custom fields** in **Field mapping**. The same definitions can be
+supplied in workspace JSON.
+See [custom CoT sources](docs/mapping.md#custom-cot-sources).
 
 Connections use field keys. Renaming a key in the editor updates its schema
 references and connections; reordering fields does not change their targets.

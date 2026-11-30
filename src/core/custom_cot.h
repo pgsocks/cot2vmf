@@ -4,6 +4,8 @@
 #include "bridge.h"
 
 constexpr size_t CUSTOM_COT_MAX_FIELDS = 128;
+constexpr size_t CUSTOM_COT_MAX_SELECTORS = 8;
+constexpr size_t CUSTOM_COT_MAX_PATH_COMPONENTS = 64;
 
 enum class custom_cot_type {
 	text,
@@ -12,15 +14,20 @@ enum class custom_cot_type {
 	real
 };
 
-struct custom_cot_selector;
+struct custom_cot_selector {
+	const char *path;
+	const char *attribute;
+	const char *elements[CUSTOM_COT_MAX_PATH_COMPONENTS];
+	size_t count;
+	uint32_t index;
+};
 
 struct custom_cot_field {
 	const char *id;
-	const char *path;
 	const char *source_path;
 	custom_cot_type type;
-	uint32_t index;
-	const custom_cot_selector *selector;
+	const custom_cot_selector *selectors;
+	size_t selector_count;
 };
 
 struct custom_cot_value {
@@ -36,9 +43,9 @@ const char *custom_cot_type_name(custom_cot_type type);
 bool custom_cot_parse(bridge_context *ctx, yyjson_val *array,
 		      const custom_cot_field **fields, size_t *count);
 
-/* Extracts configured sources from a validated original XML datagram.
- * Values and their text storage live in the event context's arena. Missing
- * values remain unavailable. Malformed selected values are marked invalid.
+/* Extracts configured sources from a validated original XML datagram. Each
+ * field takes the first selector with a usable or invalid value in priority
+ * order. Results and text storage live in the event context's arena.
  */
 bool custom_cot_extract(bridge_context *ctx, const custom_cot_field *fields,
 			size_t count, const uint8_t *data, size_t size,

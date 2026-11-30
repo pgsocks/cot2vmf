@@ -433,7 +433,9 @@ const bindingSpec = object({cot: text, vmf: targetSpec, factor: {...number, init
 const constantSpec = object({vmf: targetSpec, value: scalar, encoding: enumeration("hex"), bit_count: integer, occurrences: array(occurrenceSpec)}, ["vmf", "value"]);
 const addressSpec = object({urn: integer, name: text});
 const cotFieldTypes = {text: "Text", int64: "Signed integer (64-bit)", uint64: "Unsigned integer (64-bit)", double: "Decimal number"};
-const cotFieldSpec = object({id: text, path: text, type: enumeration(...Object.keys(cotFieldTypes)), index: integer}, ["id", "path", "type"]);
+const maxCotSelectors = 8;
+const cotSelectorSpec = object({path: text, index: integer}, ["path"]);
+const cotFieldSpec = object({id: text, path: text, type: enumeration(...Object.keys(cotFieldTypes)), index: integer, fallback_paths: array(cotSelectorSpec)}, ["id", "path", "type"]);
 const workspaceSpec = object({format: enumeration("cot-vmf-workspace/1"), schemas: array(object({id: text, document: schemaSpec}, ["id", "document"])), outputs: array(object({id: text, enabled: boolean, mapping: object({})}, ["id", "enabled", "mapping"])), cot_fields: array(cotFieldSpec)}, ["format", "schemas", "outputs"]);
 const dtgSpec = object({year: integer, month: {...integer, initial: 1}, day: {...integer, initial: 1}, hour: integer, minute: integer, second: integer, extension: integer}, ["year", "month", "day", "hour", "minute", "second"]);
 function headerSpec(profile) {
@@ -1625,21 +1627,38 @@ function guidedDeleteSchema() {
   });
 }
 
+function cotSelectorProblem(selector) {
+  const parts = typeof selector.path === "string" ? selector.path.split("/") : [];
+  const xmlName = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+  if (!parts.length || parts.length > 64 || selector.path.length > 512 || /\s/.test(selector.path)
+      || parts.some((part, i) => !xmlName.test(i > 0 && i === parts.length - 1 ? part.replace(/^@/, "") : part)))
+    return "Enter up to 64 XML names in a path of at most 512 characters. Start with an element and use @ only for a final attribute.";
+  if (guidedOwn(selector, "index") && (!Number.isInteger(selector.index) || selector.index < 0 || selector.index > 4294967295))
+    return "Enter a match index from 0 to 4294967295.";
+  return "";
+}
+
 function cotFieldProblem(field) {
   if (!isObject(field) || Object.keys(field).some(key => !guidedOwn(cotFieldSpec.properties, key)))
-    return "Expected a field object with id, path, type, and optional index.";
+    return "Expected a field object with id, path, type, and optional index and fallback_paths.";
   if (typeof field.id !== "string" || field.id.length > 128 || /\s/.test(field.id)
       || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(field.id))
     return "Enter a field ID of 1 to 128 letters, digits, underscores, or hyphens, starting with a letter or underscore.";
-  const parts = typeof field.path === "string" ? field.path.split("/") : [];
-  const xmlName = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
-  if (!parts.length || parts.length > 64 || field.path.length > 512 || /\s/.test(field.path)
-      || parts.some((part, i) => !xmlName.test(i > 0 && i === parts.length - 1 ? part.replace(/^@/, "") : part)))
-    return "Enter up to 64 XML names in a path of at most 512 characters. Start with an element and use @ only for a final attribute.";
   if (typeof field.type !== "string" || !guidedOwn(cotFieldTypes, field.type))
     return "Choose a supported value type.";
-  if (guidedOwn(field, "index") && (!Number.isInteger(field.index) || field.index < 0 || field.index > 4294967295))
-    return "Enter a match index from 0 to 4294967295.";
+  if (guidedOwn(field, "fallback_paths") && (!Array.isArray(field.fallback_paths) || field.fallback_paths.length >= maxCotSelectors))
+    return "Expected a fallback_paths array with at most seven entries.";
+  const seen = new Set();
+  for (const [index, selector] of [field, ...(field.fallback_paths || [])].entries()) {
+    const label = index ? "Fallback " + index : "Primary path";
+    if (index && (!isObject(selector) || Object.keys(selector).some(key => !guidedOwn(cotSelectorSpec.properties, key))))
+      return label + " must have a path and an optional index.";
+    const error = cotSelectorProblem(selector);
+    if (error) return label + ". " + error;
+    const key = selector.path + "\n" + (selector.index ?? 0);
+    if (seen.has(key)) return label + " duplicates an earlier path and index.";
+    seen.add(key);
+  }
   return "";
 }
 
@@ -1664,8 +1683,18 @@ function cotFieldUses(id) {
     && output.mapping.fields.some(binding => binding?.cot === cotSourcePath(id)));
 }
 
-function describeCotField(path, index) {
-  return path + (index ? " · match " + index : "");
+function describeCotSelectors(primary, index, fallbacks = []) {
+  const path = primary + (index ? " · match " + index : "");
+  const rest = fallbacks.length;
+  return path + (rest ? " · " + rest + " fallback " + (rest === 1 ? "path" : "paths") : "");
+}
+
+function cotCatalogMatchesDefinition(source, definition) {
+  const current = definition?.fallback_paths || [], catalog = source.fallback_paths || [];
+  return definition?.path === source.xml_path && definition.type === source.type
+    && (definition.index ?? 0) === source.index && current.length === catalog.length
+    && current.every((selector, index) => selector.path === catalog[index].path
+      && (selector.index ?? 0) === catalog[index].index);
 }
 
 function renderCotFields() {
@@ -1680,7 +1709,7 @@ function renderCotFields() {
     row.setAttribute("aria-label", "Edit " + cotSourcePath(field.id));
     row.setAttribute("aria-current", String(field.id === selectedCotField));
     row.append(el("strong", "", cotSourcePath(field.id)),
-      el("small", "", cotFieldTypes[field.type] + " · " + describeCotField(field.path, field.index)));
+      el("small", "", cotFieldTypes[field.type] + " · " + describeCotSelectors(field.path, field.index, field.fallback_paths)));
     list.append(row);
     if (field.id === focused) row.focus({preventScroll: true});
   }
@@ -1698,14 +1727,100 @@ function cotFieldFormError(error) {
   target.textContent = error;
 }
 
+function renderCotSelectorOrder() {
+  const rows = [...$("cot-field-selectors").children];
+  for (const [index, row] of rows.entries()) {
+    const label = index ? "Fallback " + index : "Primary path";
+    row.querySelector("h4").textContent = label;
+    const path = row.querySelector(".cot-selector-path"), match = row.querySelector(".cot-selector-index");
+    path.id = "cot-field-path" + (index ? "-" + index : "");
+    match.id = "cot-field-index" + (index ? "-" + index : "");
+    path.setAttribute("aria-label", index ? label + " XML path" : "XML path");
+    match.setAttribute("aria-label", index ? label + " match index" : "Match index");
+    const actions = row.querySelector(".cot-selector-actions");
+    actions.hidden = rows.length === 1;
+    const [earlier, later, remove] = actions.children;
+    earlier.setAttribute("aria-label", "Move " + label.toLowerCase() + " earlier");
+    later.setAttribute("aria-label", "Move " + label.toLowerCase() + " later");
+    remove.setAttribute("aria-label", "Remove " + label.toLowerCase());
+    earlier.disabled = !index;
+    later.disabled = index === rows.length - 1;
+  }
+  $("add-cot-selector").disabled = rows.length >= maxCotSelectors;
+}
+
+function moveCotSelector(row, direction, control) {
+  const sibling = direction < 0 ? row.previousElementSibling : row.nextElementSibling;
+  if (!sibling) return;
+  if (direction < 0) sibling.before(row);
+  else sibling.after(row);
+  renderCotSelectorOrder();
+  (control.disabled ? row.querySelector(".cot-selector-path") : control).focus();
+}
+
+function removeCotSelector(row) {
+  const next = row.nextElementSibling || row.previousElementSibling;
+  if (!next) return;
+  row.remove();
+  renderCotSelectorOrder();
+  next.querySelector(".cot-selector-path").focus();
+}
+
+function cotSelectorRow(selector = {}) {
+  const row = el("li", "cot-selector-row");
+  const heading = el("div", "cot-selector-heading");
+  const actions = el("div", "cot-selector-actions");
+  actions.append(
+    button("Move earlier", event => moveCotSelector(row, -1, event.currentTarget), "text-button"),
+    button("Move later", event => moveCotSelector(row, 1, event.currentTarget), "text-button"),
+    button("Remove", () => removeCotSelector(row), "text-button danger"));
+  heading.append(el("h4"), actions);
+
+  const inputs = el("div", "cot-selector-inputs");
+  const pathLabel = el("label", "", "XML path"), indexLabel = el("label", "", "Match index");
+  const path = el("input", "cot-selector-path"), index = el("input", "cot-selector-index");
+  path.type = index.type = "text";
+  path.value = selector.path ?? "";
+  path.placeholder = "reading/@code";
+  path.maxLength = 512;
+  path.spellcheck = false;
+  path.required = true;
+  path.setAttribute("aria-describedby", "cot-field-path-help");
+  index.value = selector.index ?? "";
+  index.inputMode = "numeric";
+  index.placeholder = "0";
+  index.setAttribute("aria-describedby", "cot-field-index-help");
+  pathLabel.append(path); indexLabel.append(index);
+  inputs.append(pathLabel, indexLabel);
+  row.append(heading, inputs);
+  return row;
+}
+
+function addCotSelector() {
+  const list = $("cot-field-selectors");
+  if (list.children.length >= maxCotSelectors) return;
+  const row = cotSelectorRow();
+  list.append(row);
+  renderCotSelectorOrder();
+  row.querySelector(".cot-selector-path").focus();
+}
+
+function readCotSelector(row) {
+  const selector = {path: row.querySelector(".cot-selector-path").value};
+  const index = row.querySelector(".cot-selector-index").value;
+  if (index) selector.index = /^\d+$/.test(index) ? Number(index) : NaN;
+  return selector;
+}
+
 function startCotFieldForm(field) {
   selectedCotField = field?.id ?? null;
   $("cot-field-form-title").textContent = field ? "Edit CoT field" : "Add CoT field";
   $("cot-field-id").value = field?.id ?? "";
   $("cot-field-id").readOnly = !!field;
-  $("cot-field-path").value = field?.path ?? "";
   $("cot-field-type").value = field?.type ?? "text";
-  $("cot-field-index").value = field?.index ?? "";
+  const selectors = [field, ...(field?.fallback_paths || [])];
+  $("cot-field-selectors").replaceChildren(...selectors.map(cotSelectorRow));
+  renderCotSelectorOrder();
   cotFieldFormError("");
   $("cot-field-form").hidden = false;
   renderCotFields();
@@ -1719,10 +1834,12 @@ function closeCotFieldForm() {
 
 function saveCotField(event) {
   event.preventDefault();
-  const fields = workspace.cot_fields || [], indexText = $("cot-field-index").value;
+  const fields = workspace.cot_fields || [];
+  const [primary, ...fallbacks] = [...$("cot-field-selectors").children].map(readCotSelector);
   const field = {id: selectedCotField ?? $("cot-field-id").value,
-    path: $("cot-field-path").value, type: $("cot-field-type").value};
-  if (indexText) field.index = /^\d+$/.test(indexText) ? Number(indexText) : NaN;
+    path: primary.path, type: $("cot-field-type").value};
+  if (guidedOwn(primary, "index")) field.index = primary.index;
+  if (fallbacks.length) field.fallback_paths = fallbacks;
   const error = cotFieldProblem(field);
   if (error) { cotFieldFormError(error); return; }
   const index = fields.findIndex(item => item.id === field.id);
@@ -1736,6 +1853,7 @@ function saveCotField(event) {
     else { finishCotFieldEdit(field.id); return; }
   }
   changed();
+  renderMapping();
   finishCotFieldEdit(field.id);
 }
 
@@ -2019,16 +2137,16 @@ function renderMapping() {
   let group;
   for (const source of state.catalog?.cot || []) {
     const definition = custom.get(source.path);
-    if (source.xml_path !== undefined && (definition?.path !== source.xml_path
-        || definition.type !== source.type || (definition.index ?? 0) !== source.index)) continue;
-    if (filter && ![source.path, source.type, source.unit, source.group, source.xml_path].join(" ").toLowerCase().includes(filter)) continue;
+    if (source.xml_path !== undefined && !cotCatalogMatchesDefinition(source, definition)) continue;
+    if (filter && ![source.path, source.type, source.unit, source.group, source.xml_path,
+      ...(source.fallback_paths || []).map(selector => selector.path)].join(" ").toLowerCase().includes(filter)) continue;
     if (source.group !== group) { group = source.group; sources.append(el("div", "source-group", group || "Event")); }
     const port = button("", event => { if (source.mappable) selectSource(source, event); }, "source-port");
     if (source.id !== undefined) port.dataset.sourceId = source.id;
     port.dataset.sourcePath = source.path;
     port.classList.toggle("armed", armedSource === source.path);
     port.classList.toggle("live", sourcePortIsLive(port));
-    const meta = definition ? source.type + " · " + describeCotField(source.xml_path, source.index)
+    const meta = definition ? source.type + " · " + describeCotSelectors(source.xml_path, source.index, source.fallback_paths)
       : source.type + (source.unit && source.unit !== "none" ? " · " + source.unit : "") + (source.mappable ? "" : " · presence only");
     const copy = el("span", "port-copy"); copy.append(el("span", "field-path", source.path), el("span", "field-meta", meta));
     port.append(copy, el("span", "port-dot"));
@@ -2040,7 +2158,7 @@ function renderMapping() {
       scheduleWires();
     });
     const row = el("div", "source-field-row");
-    const help = helpButton(source.path, definition ? "A custom CoT source. Edit its XML path or type in CoT fields." : cotFieldHelp[source.path]);
+    const help = helpButton(source.path, definition ? "A custom CoT source. Edit its ordered XML paths or type in CoT fields." : cotFieldHelp[source.path]);
     help.dataset.sourceHelp = source.path;
     row.append(port, help); sources.append(row);
   }
@@ -2326,6 +2444,7 @@ document.addEventListener("keydown", event => {
 $("add-schema").addEventListener("click", guidedAddSchema);
 for (const [type, label] of Object.entries(cotFieldTypes)) $("cot-field-type").add(new Option(label, type));
 $("add-cot-field").addEventListener("click", () => startCotFieldForm());
+$("add-cot-selector").addEventListener("click", addCotSelector);
 $("cot-field-form").addEventListener("submit", saveCotField);
 $("cancel-cot-field").addEventListener("click", () => finishCotFieldEdit(selectedCotField));
 $("remove-cot-field").addEventListener("click", removeCotField);

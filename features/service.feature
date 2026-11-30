@@ -39,6 +39,11 @@ Feature: Continuous CoT translation through UDP
     When the "custom-cot-fields" service workflow is exercised
     Then all service assertions succeed
 
+  @web
+  Scenario: Translate one custom field from alternate CoT selectors
+    When the "alternate-cot-selectors" service workflow is exercised
+    Then all service assertions succeed
+
   Scenario: Reject a configuration that cannot fit in restorable saved state
     When the "persistence-size" service workflow is exercised
     Then all service assertions succeed

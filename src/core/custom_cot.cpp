@@ -2,15 +2,8 @@
 #include <expat.h>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
-
-constexpr size_t max_path_components = 64;
-
-struct custom_cot_selector {
-	const char *attribute;
-	const char *elements[max_path_components];
-	size_t count;
-};
 
 const char *custom_cot_type_name(custom_cot_type type)
 {
@@ -48,17 +41,18 @@ static bool name_valid(const char *text, size_t size, bool xml)
 }
 
 static bool compile_path(bridge_context *ctx, yyjson_val *value,
-			 custom_cot_selector *selector, size_t row)
+			 custom_cot_selector *selector, const char *location)
 {
 	size_t size = yyjson_get_len(value);
 	const char *path = yyjson_get_str(value);
 
 	if (!path || !size || size > 512 || std::memchr(path, '\0', size))
-		return bridge_fail(ctx, "invalid /cot_fields/%zu/path", row);
+		return bridge_fail(ctx, "invalid %s/path", location);
 	auto *copy = static_cast<char *>(bridge_alloc(ctx, size + 1));
 
 	if (!copy)
 		return false;
+	selector->path = path;
 	std::memcpy(copy, path, size + 1);
 	for (char *part = copy; part;) {
 		char *next = std::strchr(part, '/');
@@ -67,11 +61,10 @@ static bool compile_path(bridge_context *ctx, yyjson_val *value,
 
 		if (next)
 			*next++ = '\0';
-		if (selector->count == max_path_components ||
+		if (selector->count == CUSTOM_COT_MAX_PATH_COMPONENTS ||
 		    (attribute && (!selector->count || next)) ||
 		    !name_valid(name, std::strlen(name), true))
-			return bridge_fail(ctx, "invalid /cot_fields/%zu/path",
-					   row);
+			return bridge_fail(ctx, "invalid %s/path", location);
 		if (attribute)
 			selector->attribute = name;
 		else
@@ -81,17 +74,73 @@ static bool compile_path(bridge_context *ctx, yyjson_val *value,
 	return true;
 }
 
+static bool compile_selector(bridge_context *ctx, yyjson_val *entry,
+			     yyjson_val *index, custom_cot_selector *selector,
+			     const char *location)
+{
+	if (index && (!yyjson_is_int(index) ||
+		      yyjson_get_uint(index) > UINT32_MAX))
+		return bridge_fail(ctx, "invalid %s/index", location);
+	selector->index = static_cast<uint32_t>(yyjson_get_uint(index));
+	return compile_path(ctx, yyjson_obj_get(entry, "path"), selector,
+			    location);
+}
+
+static bool compile_selectors(bridge_context *ctx, yyjson_val *entry,
+			      yyjson_val *fallbacks, custom_cot_field *field,
+			      size_t row)
+{
+	size_t fallback_count = yyjson_arr_size(fallbacks);
+
+	if (fallbacks && (!yyjson_is_arr(fallbacks) ||
+			  fallback_count >= CUSTOM_COT_MAX_SELECTORS))
+		return bridge_fail(
+			ctx, "invalid /cot_fields/%zu/fallback_paths", row);
+	size_t count = fallback_count + 1;
+	auto *selectors = static_cast<custom_cot_selector *>(
+		bridge_alloc(ctx, count * sizeof(custom_cot_selector)));
+
+	if (!selectors)
+		return false;
+	char location[96];
+
+	std::snprintf(location, sizeof(location), "/cot_fields/%zu", row);
+	if (!compile_selector(ctx, entry, yyjson_obj_get(entry, "index"),
+			      selectors, location))
+		return false;
+	for (size_t i = 0; i < fallback_count; ++i) {
+		yyjson_val *fallback = yyjson_arr_get(fallbacks, i);
+		yyjson_val *index = yyjson_obj_get(fallback, "index");
+		custom_cot_selector *selector = selectors + i + 1;
+
+		std::snprintf(location, sizeof(location),
+			      "/cot_fields/%zu/fallback_paths/%zu", row, i);
+		if (!yyjson_is_obj(fallback) ||
+		    yyjson_obj_size(fallback) != (index ? 2u : 1u))
+			return bridge_fail(ctx, "invalid %s object", location);
+		if (!compile_selector(ctx, fallback, index, selector, location))
+			return false;
+		for (size_t j = 0; j <= i; ++j)
+			if (selector->index == selectors[j].index &&
+			    !std::strcmp(selector->path, selectors[j].path))
+				return bridge_fail(ctx, "duplicate %s selector",
+						   location);
+	}
+	field->selectors = selectors;
+	field->selector_count = count;
+	return true;
+}
+
 static bool compile_field(bridge_context *ctx, yyjson_val *entry,
-			  custom_cot_field *field,
-			  custom_cot_selector *selector, size_t row)
+			  custom_cot_field *field, size_t row)
 {
 	yyjson_val *id = yyjson_obj_get(entry, "id");
-	yyjson_val *path = yyjson_obj_get(entry, "path");
 	yyjson_val *type = yyjson_obj_get(entry, "type");
 	yyjson_val *index = yyjson_obj_get(entry, "index");
+	yyjson_val *fallbacks = yyjson_obj_get(entry, "fallback_paths");
+	size_t properties = 3 + (index ? 1u : 0u) + (fallbacks ? 1u : 0u);
 
-	if (!yyjson_is_obj(entry) ||
-	    yyjson_obj_size(entry) != (index ? 4u : 3u))
+	if (!yyjson_is_obj(entry) || yyjson_obj_size(entry) != properties)
 		return bridge_fail(ctx, "invalid /cot_fields/%zu object", row);
 	size_t id_size = yyjson_get_len(id);
 
@@ -99,10 +148,6 @@ static bool compile_field(bridge_context *ctx, yyjson_val *entry,
 	if (!field->id || id_size > 128 ||
 	    !name_valid(field->id, id_size, false))
 		return bridge_fail(ctx, "invalid /cot_fields/%zu/id", row);
-	field->path = yyjson_get_str(path);
-	if (!compile_path(ctx, path, selector, row))
-		return false;
-	field->selector = selector;
 	if (yyjson_equals_str(type, "text"))
 		field->type = custom_cot_type::text;
 	else if (yyjson_equals_str(type, "int64"))
@@ -113,10 +158,8 @@ static bool compile_field(bridge_context *ctx, yyjson_val *entry,
 		field->type = custom_cot_type::real;
 	else
 		return bridge_fail(ctx, "invalid /cot_fields/%zu/type", row);
-	if (index && (!yyjson_is_int(index) ||
-		      yyjson_get_uint(index) > UINT32_MAX))
-		return bridge_fail(ctx, "invalid /cot_fields/%zu/index", row);
-	field->index = static_cast<uint32_t>(yyjson_get_uint(index));
+	if (!compile_selectors(ctx, entry, fallbacks, field, row))
+		return false;
 	static constexpr char prefix[] = "custom.";
 	auto *source = static_cast<char *>(
 		bridge_alloc(ctx, sizeof(prefix) + id_size));
@@ -145,14 +188,11 @@ bool custom_cot_parse(bridge_context *ctx, yyjson_val *array,
 		return true;
 	auto *list = static_cast<custom_cot_field *>(
 		bridge_alloc(ctx, size * sizeof(custom_cot_field)));
-	auto *selectors = static_cast<custom_cot_selector *>(
-		bridge_alloc(ctx, size * sizeof(custom_cot_selector)));
 
-	if (!list || !selectors)
+	if (!list)
 		return false;
 	for (size_t i = 0; i < size; ++i) {
-		if (!compile_field(ctx, yyjson_arr_get(array, i), list + i,
-				   selectors + i, i))
+		if (!compile_field(ctx, yyjson_arr_get(array, i), list + i, i))
 			return false;
 		for (size_t j = 0; j < i; ++j)
 			if (!std::strcmp(list[i].id, list[j].id))
@@ -165,6 +205,9 @@ bool custom_cot_parse(bridge_context *ctx, yyjson_val *array,
 }
 
 struct custom_cot_match {
+	const custom_cot_selector *selector;
+	custom_cot_type type;
+	custom_cot_value result;
 	uint64_t ancestors;
 	uint32_t seen;
 	bool selected;
@@ -172,16 +215,14 @@ struct custom_cot_match {
 
 struct custom_cot_xml {
 	bridge_context *ctx;
-	const custom_cot_field *fields;
-	custom_cot_value *values;
-	size_t count;
 	XML_Parser parser;
 	size_t depth;
 	bool event;
 	bool detail;
 	bool failed;
-	custom_cot_match matches[CUSTOM_COT_MAX_FIELDS];
-	size_t text_fields[CUSTOM_COT_MAX_FIELDS];
+	custom_cot_match *matches;
+	size_t match_count;
+	custom_cot_match **text_matches;
 	size_t text_count;
 	char *text;
 	size_t text_size;
@@ -254,10 +295,11 @@ static bool decode_value(bridge_context *ctx, custom_cot_type type,
 	return true;
 }
 
-static bool path_matches(const custom_cot_selector *selector,
-			 custom_cot_match *match, const char *name,
+static bool path_matches(custom_cot_match *match, const char *name,
 			 size_t depth)
 {
+	const custom_cot_selector *selector = match->selector;
+
 	if (match->selected || depth >= selector->count)
 		return false;
 	uint64_t bit = UINT64_C(1) << depth;
@@ -299,7 +341,7 @@ static void XMLCALL start_element(void *user, const char *name,
 	 * enclosing element have a non-leaf target.
 	 */
 	for (size_t i = 0; i < xml->text_count; ++i)
-		xml->values[xml->text_fields[i]].invalid = true;
+		xml->text_matches[i]->result.invalid = true;
 	xml->text_count = xml->text_size = 0;
 	++xml->depth;
 	if (xml->depth == 1)
@@ -307,14 +349,13 @@ static void XMLCALL start_element(void *user, const char *name,
 	if (xml->depth == 2)
 		xml->detail = xml->event && !std::strcmp(name, "detail");
 	if (xml->depth <= 2 || !xml->detail ||
-	    xml->depth - 2 > max_path_components)
+	    xml->depth - 2 > CUSTOM_COT_MAX_PATH_COMPONENTS)
 		return;
-	for (size_t i = 0; i < xml->count; ++i) {
-		const custom_cot_field *field = xml->fields + i;
+	for (size_t i = 0; i < xml->match_count; ++i) {
 		custom_cot_match *match = xml->matches + i;
-		const custom_cot_selector *selector = field->selector;
+		const custom_cot_selector *selector = match->selector;
 
-		if (!path_matches(selector, match, name, xml->depth - 3))
+		if (!path_matches(match, name, xml->depth - 3))
 			continue;
 		const char *attribute = selector->attribute;
 		const char *text = attribute ? find_attribute(attrs, attribute)
@@ -322,15 +363,15 @@ static void XMLCALL start_element(void *user, const char *name,
 
 		if (attribute && !text)
 			continue;
-		if (match->seen < field->index) {
+		if (match->seen < selector->index) {
 			++match->seen;
 			continue;
 		}
 		match->selected = true;
 		if (!attribute) {
-			xml->text_fields[xml->text_count++] = i;
-		} else if (!decode_value(xml->ctx, field->type, text,
-					 std::strlen(text), xml->values + i)) {
+			xml->text_matches[xml->text_count++] = match;
+		} else if (!decode_value(xml->ctx, match->type, text,
+					 std::strlen(text), &match->result)) {
 			stop(xml, "allocation");
 			return;
 		}
@@ -344,10 +385,10 @@ static void XMLCALL end_element(void *user, const char *)
 	if (xml->failed)
 		return;
 	for (size_t i = 0; i < xml->text_count; ++i) {
-		size_t index = xml->text_fields[i];
+		custom_cot_match *match = xml->text_matches[i];
 
-		if (!decode_value(xml->ctx, xml->fields[index].type, xml->text,
-				  xml->text_size, xml->values + index)) {
+		if (!decode_value(xml->ctx, match->type, xml->text,
+				  xml->text_size, &match->result)) {
 			stop(xml, "allocation");
 			return;
 		}
@@ -405,6 +446,50 @@ static void set_parser_salt(custom_cot_xml *xml)
 	XML_SetHashSalt16Bytes(xml->parser, salt);
 }
 
+static bool prepare_matches(custom_cot_xml *xml,
+			    const custom_cot_field *fields, size_t count)
+{
+	for (size_t i = 0; i < count; ++i)
+		xml->match_count += fields[i].selector_count;
+	xml->matches = static_cast<custom_cot_match *>(bridge_alloc(
+		xml->ctx, xml->match_count * sizeof(*xml->matches)));
+	xml->text_matches = static_cast<custom_cot_match **>(bridge_alloc(
+		xml->ctx, xml->match_count * sizeof(*xml->text_matches)));
+	if (!xml->matches || !xml->text_matches)
+		return false;
+	size_t offset = 0;
+
+	for (size_t i = 0; i < count; ++i)
+		for (size_t j = 0; j < fields[i].selector_count; ++j) {
+			custom_cot_match *match = xml->matches + offset++;
+
+			match->selector = fields[i].selectors + j;
+			match->type = fields[i].type;
+		}
+	return true;
+}
+
+static void collect_values(const custom_cot_field *fields, size_t count,
+			   const custom_cot_match *matches,
+			   custom_cot_value *values)
+{
+	/* Match state follows configured order even when the XML presents
+	 * fallback entries before their higher-priority selectors.
+	 */
+	for (size_t i = 0; i < count; ++i) {
+		for (size_t j = 0; j < fields[i].selector_count; ++j) {
+			const custom_cot_value *result = &matches[j].result;
+
+			if (result->invalid ||
+			    result->value.kind != BRIDGE_MISSING) {
+				values[i] = *result;
+				break;
+			}
+		}
+		matches += fields[i].selector_count;
+	}
+}
+
 bool custom_cot_extract(bridge_context *ctx, const custom_cot_field *fields,
 			size_t count, const uint8_t *data, size_t size,
 			const custom_cot_value **values)
@@ -419,12 +504,10 @@ bool custom_cot_extract(bridge_context *ctx, const custom_cot_field *fields,
 	custom_cot_xml xml = {};
 
 	xml.ctx = ctx;
-	xml.fields = fields;
-	xml.count = count;
 	xml.text_capacity = size;
-	xml.values = static_cast<custom_cot_value *>(
+	auto *results = static_cast<custom_cot_value *>(
 		bridge_alloc(ctx, count * sizeof(custom_cot_value)));
-	if (!xml.values) {
+	if (!results || !prepare_matches(&xml, fields, count)) {
 		ctx->error_code = "allocation";
 		return false;
 	}
@@ -451,7 +534,8 @@ bool custom_cot_extract(bridge_context *ctx, const custom_cot_field *fields,
 							      : "cot_decode";
 		return bridge_fail(ctx, "cannot parse custom CoT XML");
 	}
-	*values = xml.values;
+	collect_values(fields, count, xml.matches, results);
+	*values = results;
 	return true;
 }
 

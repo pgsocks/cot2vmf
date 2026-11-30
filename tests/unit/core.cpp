@@ -727,7 +727,9 @@ TEST(Core, CustomCotSelectsAnIndexedAttributeAndLeafText)
 		R"("factor":0.5})");
 	const char sources[] =
 		R"(,"cot_fields":[{"id":"name","type":"text","index":1,)"
-		R"("path":"data/item/@tag"},{"id":"reading","type":"double",)"
+		R"("path":"data/item/@tag",)"
+		R"("fallback_paths":[{"path":"alias"}]},)"
+		R"({"id":"reading","type":"double",)"
 		R"("path":"data/reading"}])";
 	owner loaded;
 
@@ -798,6 +800,58 @@ TEST(Core, CustomCotIntegersAreExactAndInvalidValuesAreIsolated)
 				      "18446744073709551616"));
 }
 
+TEST(Core, CustomCotFallbacksUseConfiguredPriorityAndIndependentIndexes)
+{
+	const auto definition = schema(field);
+	const auto config = mapping(
+		R"({"cot":"custom.sample","vmf":{"key":"value"}})");
+	const char sources[] =
+		R"(,"cot_fields":[{"id":"sample","type":"uint64",)"
+		R"("path":"vmf/@urn","index":1,"fallback_paths":[)"
+		R"({"path":"urn/@vmf","index":1}]}])";
+	owner loaded;
+
+	ASSERT_EQ(CV_OK, loaded.load(workspace(
+		  definition, output("custom", config), sources)))
+		<< loaded.error.message;
+	const struct {
+		const char *detail;
+		uint64_t value;
+	} cases[] = {
+		{"<vmf urn='11'/><vmf urn='12'/>", 12},
+		{"<urn vmf='21'/><urn vmf='22'/>", 22},
+		{"<urn vmf='21'/><urn vmf='22'/><vmf urn='11'/>"
+		 "<vmf urn='12'/>", 12},
+		{"<vmf urn='11'/><urn vmf='21'/><urn vmf='22'/>", 22},
+		{"<vmf urn='11'/><vmf urn=''/><urn vmf='21'/>"
+		 "<urn vmf='22'/>", 22},
+		{"<urn vmf='21'/><urn vmf='bad'/><vmf urn='11'/>"
+		 "<vmf urn='12'/>", 12},
+	};
+	for (const auto &item : cases) {
+		SCOPED_TRACE(item.detail);
+		sink target;
+		cv_activity activity = {};
+		const auto xml = event(std::string("<detail>") +
+				       item.detail + "</detail>");
+
+		ASSERT_EQ(CV_OK, process(&loaded, xml, &target, &activity))
+			<< loaded.error.message;
+		ASSERT_EQ(1u, target.packets.size());
+		EXPECT_EQ((std::vector<uint64_t>{item.value}),
+			  decode(definition, target.packets[0]).values);
+	}
+	sink target;
+	cv_activity activity = {};
+
+	EXPECT_EQ(CV_OUTPUT_ERROR, process(&loaded, event(
+		  "<detail><urn vmf='21'/><urn vmf='22'/>"
+		  "<vmf urn='11'/><vmf urn='bad'/></detail>"),
+		  &target, &activity));
+	EXPECT_TRUE(target.packets.empty());
+	EXPECT_EQ(1u, activity.outputs_failed);
+}
+
 TEST(Core, MissingMandatoryCustomSourceSkipsThatOutput)
 {
 	const auto definition = schema(
@@ -806,7 +860,7 @@ TEST(Core, MissingMandatoryCustomSourceSkipsThatOutput)
 		R"({"cot":"custom.vmf_urn","vmf":{"key":"value"}})");
 	const char sources[] =
 		R"(,"cot_fields":[{"id":"vmf_urn","path":"vmf/@urn",)"
-		R"("type":"uint64"}])";
+		R"("type":"uint64","fallback_paths":[{"path":"urn/@vmf"}]}])";
 	owner loaded;
 
 	ASSERT_EQ(CV_OK, loaded.load(
@@ -859,6 +913,40 @@ TEST(Core, CustomCotDefinitionsAndBindingsAreValidated)
 		  loaded.load(workspace(definition, output("out", config))));
 }
 
+TEST(Core, CustomCotFallbackSelectorsAreValidated)
+{
+	const auto definition = schema(field);
+	const std::string primary =
+		R"(,"cot_fields":[{"id":"a","path":"a/@b","type":"text",)"
+		R"("fallback_paths":)";
+	for (const char *fallbacks : {
+		     "null", R"(["b/@a"])", R"([{"path":"b//a"}])",
+		     R"([{"path":"b/@a","index":-1}])",
+		     R"([{"path":"a/@b","index":0}])",
+		     R"([{"path":"b/@a"},{"path":"b/@a","index":0}])",
+		     R"([{"path":"b/@a","type":"text"}])",
+		     R"([{"path":"b"},{"path":"c"},{"path":"d"},{"path":"e"},)"
+		     R"({"path":"f"},{"path":"g"},{"path":"h"},{"path":"i"}])",
+	     }) {
+		SCOPED_TRACE(fallbacks);
+		owner loaded;
+
+		EXPECT_EQ(CV_INVALID_CONFIG, loaded.load(workspace(
+			  definition, "", primary + fallbacks + "}]")));
+	}
+	for (const char *fallbacks : {
+		     "[]", R"([{"path":"a/@b","index":1}])",
+		     R"([{"path":"b"},{"path":"c"},{"path":"d"},{"path":"e"},)"
+		     R"({"path":"f"},{"path":"g"},{"path":"h"}])",
+	     }) {
+		owner loaded;
+
+		EXPECT_EQ(CV_OK, loaded.load(workspace(
+			  definition, "", primary + fallbacks + "}]")))
+			<< loaded.error.message;
+	}
+}
+
 TEST(Core, CustomCotSignedLookupMatchesBothSigns)
 {
 	const auto definition = schema(field);
@@ -894,7 +982,7 @@ TEST(Core, CustomCotSurvivesProtobufRoundTrip)
 		R"({"cot":"custom.vmf_urn","vmf":{"key":"value"}})");
 	const char sources[] =
 		R"(,"cot_fields":[{"id":"vmf_urn","path":"vmf/@urn",)"
-		R"("type":"uint64"}])";
+		R"("type":"uint64","fallback_paths":[{"path":"urn/@vmf"}]}])";
 	owner loaded;
 
 	ASSERT_EQ(CV_OK, loaded.load(workspace(
@@ -902,31 +990,36 @@ TEST(Core, CustomCotSurvivesProtobufRoundTrip)
 		<< loaded.error.message;
 	sink target;
 	cv_activity activity = {};
-	const auto xml = event("<detail><vmf urn='123456'/></detail>");
+	for (const char *detail : {
+		     "<detail><vmf urn='123456'/></detail>",
+		     "<detail><urn vmf='123456'/></detail>",
+	     }) {
+		SCOPED_TRACE(detail);
+		const auto xml = event(detail);
+		cot_decoded_event *native = nullptr;
+		cot_buffer protobuf = {};
 
-	ASSERT_EQ(CV_OK, process(&loaded, xml, &target, &activity));
-	cot_decoded_event *native = nullptr;
-	cot_buffer protobuf = {};
+		auto *data = reinterpret_cast<const uint8_t *>(xml.data());
 
-	ASSERT_EQ(COT_STATUS_OK, cot_decode(
-		  COT_FORMAT_XML, reinterpret_cast<const uint8_t *>(xml.data()),
-		  xml.size(), &native));
-	cot_status encoded = cot_encode(
-		COT_FORMAT_PROTOBUF, cot_decoded_event_get(native), &protobuf);
+		ASSERT_EQ(COT_STATUS_OK, cot_decode(
+			  COT_FORMAT_XML, data, xml.size(), &native));
+		cot_status encoded = cot_encode(
+			COT_FORMAT_PROTOBUF, cot_decoded_event_get(native),
+			&protobuf);
 
-	cot_decoded_event_destroy(native);
-	ASSERT_EQ(COT_STATUS_OK, encoded);
-	cv_status status = cv_process(
-		loaded.value, protobuf.data, protobuf.size, publish, &target,
-		&activity, &loaded.error);
+		cot_decoded_event_destroy(native);
+		ASSERT_EQ(COT_STATUS_OK, encoded);
+		cv_status status = cv_process(
+			loaded.value, protobuf.data, protobuf.size, publish,
+			&target, &activity, &loaded.error);
 
-	cot_buffer_destroy(&protobuf);
-	ASSERT_EQ(CV_OK, status) << loaded.error.message;
-	ASSERT_EQ(2u, target.packets.size());
-	EXPECT_EQ((std::vector<uint64_t>{123456}),
-		  decode(definition, target.packets[0]).values);
-	EXPECT_EQ((std::vector<uint64_t>{123456}),
-		  decode(definition, target.packets[1]).values);
+		cot_buffer_destroy(&protobuf);
+		ASSERT_EQ(CV_OK, status) << loaded.error.message;
+		ASSERT_EQ(1u, target.packets.size());
+		EXPECT_EQ((std::vector<uint64_t>{123456}),
+			  decode(definition, target.packets[0]).values);
+		target.packets.clear();
+	}
 }
 
 TEST(Core, FailedConversionDoesNotBlockOtherOutputs)

@@ -320,6 +320,30 @@ static bool messages(yyjson_mut_doc *doc, yyjson_mut_val *array,
 	return true;
 }
 
+static bool cot_fallback_paths(yyjson_mut_doc *doc, yyjson_mut_val *item,
+			       const custom_cot_field *field)
+{
+	if (field->selector_count == 1)
+		return true;
+	yyjson_mut_val *array = yyjson_mut_arr(doc);
+
+	if (!array ||
+	    !yyjson_mut_obj_add_val(doc, item, "fallback_paths", array))
+		return false;
+	for (size_t i = 1; i < field->selector_count; ++i) {
+		const custom_cot_selector *selector = field->selectors + i;
+		yyjson_mut_val *fallback = yyjson_mut_arr_add_obj(doc, array);
+
+		if (!fallback ||
+		    !yyjson_mut_obj_add_strcpy(doc, fallback, "path",
+					       selector->path) ||
+		    !yyjson_mut_obj_add_uint(doc, fallback, "index",
+					     selector->index))
+			return false;
+	}
+	return true;
+}
+
 static bool cot_catalog(yyjson_mut_doc *doc, yyjson_mut_val *array,
 			const bridge_context *source)
 {
@@ -345,6 +369,7 @@ static bool cot_catalog(yyjson_mut_doc *doc, yyjson_mut_val *array,
 	}
 	for (size_t i = 0; i < source->custom_field_count; ++i) {
 		const custom_cot_field *field = &source->custom_fields[i];
+		const custom_cot_selector *primary = field->selectors;
 		yyjson_mut_val *item = yyjson_mut_arr_add_obj(doc, array);
 
 		if (!item || !yyjson_mut_obj_add_strcpy(doc, item, "path",
@@ -356,8 +381,10 @@ static bool cot_catalog(yyjson_mut_doc *doc, yyjson_mut_val *array,
 					   "Custom fields") ||
 		    !yyjson_mut_obj_add_bool(doc, item, "mappable", true) ||
 		    !yyjson_mut_obj_add_strcpy(doc, item, "xml_path",
-					       field->path) ||
-		    !yyjson_mut_obj_add_uint(doc, item, "index", field->index))
+					       primary->path) ||
+		    !yyjson_mut_obj_add_uint(doc, item, "index",
+					     primary->index) ||
+		    !cot_fallback_paths(doc, item, field))
 			return false;
 	}
 	return true;

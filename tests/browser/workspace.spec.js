@@ -493,6 +493,78 @@ test('author, wire, and edit a custom CoT field without changing its identity',
     await mappingTab.click(); await expect(source).toHaveCount(0);
   });
 
+test('order alternate XML paths and retain one mapping through edits and reload',
+  async ({page, request}) => {
+    await draft(request, []);
+    await page.goto('/'); await saved(page);
+    const fieldsTab = page.getByRole('button', {name: 'CoT fields'});
+    const mappingTab = page.getByRole('button', {name: 'Field mapping'});
+    const submit = page.getByRole('button', {name: 'Save CoT field'});
+    const addFallback = page.getByRole('button', {name: 'Add fallback path'});
+    const source = page.locator('.source-port[data-source-path="custom.clock"]');
+    const field = page.getByRole('button', {name: 'Edit custom.clock'});
+    const primary = page.getByLabel('XML path', {exact: true});
+    const first = page.getByLabel('Fallback 1 XML path');
+    const second = page.getByLabel('Fallback 2 XML path');
+    const before = (await state(request)).draft_revision;
+
+    await fieldsTab.click();
+    await page.getByRole('button', {name: 'Add CoT field'}).click();
+    await page.getByLabel('Field ID', {exact: true}).fill('clock');
+    await page.getByLabel('Value type').selectOption('uint64');
+    await primary.fill('original/@count');
+    await addFallback.click();
+    await first.fill('original/@count');
+    await page.getByLabel('Fallback 1 match index').fill('0');
+    await submit.click();
+    await expect(page.locator('#cot-field-error')).toContainText('duplicates an earlier path and index');
+    expect((await state(request)).draft_revision).toBe(before);
+    await first.fill('alternate/@count');
+    await page.getByLabel('Fallback 1 match index').fill('1');
+    await addFallback.click(); await second.fill('sample/count');
+    await submit.click(); await saved(page);
+    expect((await state(request)).draft.cot_fields).toEqual([{
+      id: 'clock', path: 'original/@count', type: 'uint64', fallback_paths: [
+        {path: 'alternate/@count', index: 1}, {path: 'sample/count'},
+      ],
+    }]);
+
+    await mappingTab.click();
+    await page.getByRole('searchbox', {name: 'Filter CoT fields'}).fill('alternate/@count');
+    await expect(page.locator('.source-port')).toHaveCount(1);
+    await source.click();
+    await page.locator('.target-port[data-target-key="sent"]').click();
+    await saved(page);
+    const wire = page.getByRole('button', {name: 'custom.clock to sent'});
+    await receiveEvent('<alternate count="3"/><alternate count="7"/>');
+    await expect(source).toHaveClass(/\blive\b/);
+    await expect(wire).toHaveAttribute('class', /\blive\b/);
+
+    await fieldsTab.click(); await field.click();
+    await page.getByRole('button', {name: 'Move fallback 2 earlier'}).click();
+    await page.getByRole('button', {name: 'Move fallback 1 earlier'}).click();
+    await expect(primary).toHaveValue('sample/count');
+    await expect(second).toHaveValue('alternate/@count');
+    await page.getByRole('button', {name: 'Remove fallback 1'}).click();
+    await submit.click(); await saved(page);
+    await page.reload(); await saved(page);
+    await source.scrollIntoViewIfNeeded();
+    await expect(source).toContainText('sample/count');
+    await expect(wire).toBeVisible();
+    expect((await state(request)).draft.cot_fields).toEqual([{
+      id: 'clock', path: 'sample/count', type: 'uint64',
+      fallback_paths: [{path: 'alternate/@count', index: 1}],
+    }]);
+
+    await fieldsTab.click(); await field.click();
+    await expect(first).toHaveValue('alternate/@count');
+    await page.getByRole('button', {name: 'Remove fallback 1'}).click();
+    await submit.click(); await saved(page);
+    const final = await state(request);
+    expect(final.draft.cot_fields).toEqual([{id: 'clock', path: 'sample/count', type: 'uint64'}]);
+    expect(final.draft.outputs[0].mapping.fields[0].cot).toBe('custom.clock');
+  });
+
 test('source fanout supports visual conversion properties and wire removal',
   async ({ page, request }) => {
     const current = await state(request);
@@ -1957,7 +2029,8 @@ async function importMapping(page, request, document) {
 test('workspace import preserves custom CoT definitions and malformed drafts can be repaired',
   async ({page, request}) => {
     await page.goto('/'); await saved(page);
-    const cot_fields = [{id: 'label', path: 'sample/label', type: 'text'}];
+    const cot_fields = [{id: 'label', path: 'sample/label', type: 'text',
+      fallback_paths: [{path: 'sample/@label', index: 2}]}];
     const document = {...empty, cot_fields, schemas: [{id: 'repair', document: schema}]};
     expect((await importMapping(page, request, document)).cot_fields).toEqual(cot_fields);
     const source = page.locator('.source-port[data-source-path="custom.label"]');

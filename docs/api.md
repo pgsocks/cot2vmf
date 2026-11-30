@@ -86,13 +86,14 @@ receive-only.
 
 Each datagram is one complete UTF-8 XML CoT event or a supported CoT Protobuf
 event. Datagram size is at most 65,507 bytes. Custom fields read XML detail
-content and are unavailable for Protobuf input.
+content, including residual detail XML in supported Protobuf events.
 Malformed, empty, truncated, and unsupported events increment invalid intake
 counts and do not terminate the receive loop. Gateway can preserve XML shapes
 that the CoT library does not support; these remain decoding failures here.
 
-For each decoded event, every enabled output is attempted in configuration
-order. Encoding and send failures are isolated per output. An output has one
+For each decoded event, enabled outputs run in configuration order. An
+unavailable custom source for an unconditional mandatory target skips that
+output. Encoding and send failures are isolated per output. An output has one
 body in one complete VMF PDU; no application fragmentation or retry occurs.
 VMF authoring validates mandatory values, structure, and ranges before any
 output callback. Never publish partial or oversized PDUs.
@@ -122,9 +123,10 @@ application keys for mapping. `length_from` contains its source field's key,
 or an empty string for fixed/literal fields. Generated indicators are marked
 unmappable. Compatibility is checked using only the selected message.
 The `cot` array includes custom fields with canonical `path`, source `type`,
-`xml_path`, and effective `index`. Numeric catalog IDs and the native
-`present_fields` mask describe built-in CoT fields. Header previews and
-identities are read-only metadata, not mapping inputs. Its allocated JSON
+primary `xml_path` and effective `index`. For additional selectors,
+`fallback_paths` lists their paths and effective indexes in priority order.
+Numeric catalog IDs and the native `present_fields` mask describe built-in
+CoT fields. Header previews and identities are read-only metadata. The JSON
 buffer is released with `cv_buffer_destroy`. All public functions report
 status values; none throws. The header specifies nullable arguments, size
 limits, failure output states, reentrancy, and release obligations.

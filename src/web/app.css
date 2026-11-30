@@ -1276,6 +1276,40 @@ footer {
 }
 .cot-field-form input[readonly] { color: var(--muted); }
 .cot-field-form .button-row { flex-wrap: wrap; margin-top: 6px; }
+.cot-selector-editor {
+  min-width: 0;
+  margin: 6px 0 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.cot-selector-editor legend { padding: 0 5px; }
+.cot-selector-list {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  margin: 10px 0;
+  padding: 0;
+}
+.cot-selector-row {
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+.cot-selector-heading,.cot-selector-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.cot-selector-heading { justify-content: space-between; margin-bottom: 8px; }
+.cot-selector-heading h4 { margin: 0; }
+.cot-selector-inputs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(5rem, 8rem);
+  gap: 8px;
+}
+.cot-selector-inputs label { display: grid; gap: 4px; min-width: 0; }
 @media(max-width:850px) {
   .cot-fields-layout { grid-template-columns: minmax(0, 1fr); }
   .rail { flex-wrap: wrap; }

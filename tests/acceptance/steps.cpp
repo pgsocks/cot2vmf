@@ -8,7 +8,8 @@ static int workflow_status;
 WHEN("^the \"(monitor|translation|editing|publication|persistence-size|"
 	"revisions|authorities|large-lookup|feedback|entrypoint|"
 	"entrypoint-arguments|configuration|schema-restoration|mapping-import|"
-	"portable-envelopes|multicast|send-failure|custom-cot-fields)\" "
+	"portable-envelopes|multicast|send-failure|custom-cot-fields|"
+	"alternate-cot-selectors)\" "
 	"service workflow is exercised$")
 {
 	REGEX_PARAM(std::string, workflow);
