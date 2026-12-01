@@ -53,7 +53,18 @@
 			"displayName": "Test infrastructure disabled",
 			"inherits": "base",
 			"cacheVariables": {
-				"BUILD_TESTING": false
+				"BUILD_TESTING": false,
+				"SP_BUILD_DEPENDENCIES_ONLY": false
+			}
+		},
+		{
+			"name": "docker-dependencies",
+			"displayName": "Docker runtime dependencies",
+			"inherits": "no-tests",
+			"binaryDir": "${sourceDir}/build/no-tests",
+			"cacheVariables": {
+				"CMAKE_BUILD_TYPE": "Release",
+				"SP_BUILD_DEPENDENCIES_ONLY": true
 			}
 		}
 	],
@@ -77,6 +88,10 @@
 		{
 			"name": "no-tests",
 			"configurePreset": "no-tests"
+		},
+		{
+			"name": "docker-dependencies",
+			"configurePreset": "docker-dependencies"
 		}
 	],
 	"testPresets": [
@@ -117,6 +132,14 @@
 			"name": "no-tests",
 			"inherits": "test-base",
 			"configurePreset": "no-tests",
+			"execution": {
+				"noTestsAction": "ignore"
+			}
+		},
+		{
+			"name": "docker-dependencies",
+			"inherits": "test-base",
+			"configurePreset": "docker-dependencies",
 			"execution": {
 				"noTestsAction": "ignore"
 			}

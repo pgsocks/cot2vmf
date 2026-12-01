@@ -6,8 +6,14 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /source
-COPY . .
-RUN cmake --preset no-tests -DCMAKE_BUILD_TYPE=Release \
+COPY CMakeLists.txt CMakePresets.json ./
+COPY cmake/ ./cmake/
+RUN cmake --preset docker-dependencies \
+    && cmake --build --preset docker-dependencies --parallel 4
+
+COPY include/ ./include/
+COPY src/ ./src/
+RUN cmake --preset no-tests \
     && cmake --build --preset no-tests --parallel 4 \
     && cmake --install build/no-tests --prefix /stage
 
