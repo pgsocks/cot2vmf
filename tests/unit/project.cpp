@@ -1,0 +1,505 @@
+#include "internal.h"
+
+#include <gtest/gtest.h>
+
+#include <string>
+#include <vector>
+
+namespace
+{
+
+using std::string;
+using std::vector;
+
+struct sample {
+	uint64_t event;
+	const sp_value *value;
+};
+
+vector<sample> samples;
+unsigned opened;
+
+sp_status source(void *, uint64_t id, const sp_value *const *, size_t,
+	sp_emit emit, void *context, sp_diagnostic *)
+{
+	if (id > 3)
+		return SP_END;
+	if (id == 2)
+		return SP_OK;
+	const char *text = id == 1 ? "yes" : "bad";
+	return sp_emit_owned(emit, context, 0, sp_make_text(text, 3));
+}
+
+sp_status echo(void *, uint64_t id, const sp_value *const *in, size_t,
+	sp_emit emit, void *context, sp_diagnostic *diag)
+{
+	if (id == 3)
+		return sp_fail(diag, "synthetic failure");
+	return emit(context, 0, in[0]);
+}
+
+sp_status probe(void *, uint64_t id, const sp_value *const *in, size_t, sp_emit,
+	void *, sp_diagnostic *)
+{
+	samples.push_back({id, sp_value_retain(in[0])});
+	return SP_OK;
+}
+
+sp_status count_open(void *, sp_diagnostic *)
+{
+	++opened;
+	return SP_OK;
+}
+
+const sp_port text_port[] = {{"text", "text", 0}};
+const sp_port probe_port[] = {{"in", "any", SP_OPTIONAL}};
+const sp_action source_action = {"project.source", "Synthetic source", nullptr,
+	0, text_port, 1, nullptr, 0, SP_SOURCE, nullptr, count_open, source,
+	nullptr};
+const sp_action echo_action = {"project.echo", "Synthetic echo", text_port, 1,
+	text_port, 1, nullptr, 0, 0, nullptr, nullptr, echo, nullptr};
+const sp_action probe_action = {"project.probe", "Synthetic probe", probe_port,
+	1, nullptr, 0, nullptr, 0, 0, nullptr, nullptr, probe, nullptr};
+
+struct ProjectRun {
+	sp_registry registry = {};
+	sp_diagnostic diag = {};
+	sp_graph *graph = nullptr;
+
+	ProjectRun()
+	{
+		EXPECT_EQ(SP_OK, sp_registry_init(&registry, true, &diag));
+		registry.actions[registry.count++] = &source_action;
+		registry.actions[registry.count++] = &echo_action;
+		registry.actions[registry.count++] = &probe_action;
+		opened = 0;
+	}
+
+	~ProjectRun()
+	{
+		sp_graph_destroy(graph);
+		for (const auto &sample : samples)
+			sp_value_release(sample.value);
+		samples.clear();
+		sp_registry_destroy(&registry);
+	}
+
+	sp_status compile(const string &json)
+	{
+		sp_graph_destroy(graph);
+		return sp_compile(
+			&registry, json.data(), json.size(), &graph, &diag);
+	}
+
+	sp_status run(uint64_t count = 0)
+	{
+		EXPECT_EQ(SP_OK, sp_graph_open(graph, &diag)) << diag.text;
+		return sp_graph_run(
+			graph, count, nullptr, nullptr, nullptr, &diag);
+	}
+};
+
+string project(const string &pipelines, const string &cards = "",
+	const string &records = "{}")
+{
+	return R"({"format":"stream-pipeline/2",
+		"entry":{"name":"main","nodes":[)"
+	       R"({"id":"source","action":"project.source"})" +
+	       cards + "]},\"records\":" + records +
+	       ",\"pipelines\":" + pipelines + "}";
+}
+
+string text(const sp_value *value)
+{
+	sp_span span = sp_get_span(value);
+	return span.data ? string(reinterpret_cast<const char *>(span.data),
+				   span.size)
+			 : string();
+}
+
+TEST(ProjectCompiler, ChecksCoverageOfMultiArgumentPatterns)
+{
+	ProjectRun run;
+	string prefix = R"({"choose":{
+		"inputs":{"a":{"type":"bool"},"b":{"type":"bool"}},
+		"result":{"type":"bool"}, "clauses":[
+			{"patterns":{"a":{"tag":"true"}},"nodes":[],
+			 "return":{"var":"a"}},
+			{"patterns":{"b":{"tag":"true"}},"nodes":[],
+			 "return":{"var":"b"}})";
+	EXPECT_EQ(SP_ERROR, run.compile(project(prefix + "]}}")));
+	EXPECT_NE(string::npos, string(run.diag.text).find("a=false, b=false"));
+	prefix += R"(,{"nodes":[],"return":{"var":"a"}})";
+	EXPECT_EQ(SP_OK, run.compile(project(prefix + "]}}"))) << run.diag.text;
+	prefix += R"(,{"patterns":{"a":{"tag":"false"}},"nodes":[],
+		"return":{"var":"a"}})";
+	EXPECT_EQ(SP_ERROR, run.compile(project(prefix + "]}}")));
+	EXPECT_NE(string::npos,
+		string(run.diag.text).find("clause 4 is shadowed"));
+	EXPECT_EQ(0u, opened);
+}
+
+string recursive(const string &step, const char *items_mode = "required")
+{
+	return R"({"walk":{"inputs":{"items":{"type":"u64[]","mode":")" +
+	       string(items_mode) + R"("}},"result":{"type":"u64"},
+		"decreases":"items","clauses":[
+		{"patterns":{"items":{"tag":"empty"}},"nodes":[],
+		 "return":{"type":"u64","value":0}},
+		{"patterns":{"items":{"tag":"cons","tail":"rest"}},)" +
+	       step + "}]}}";
+}
+
+TEST(ProjectCompiler, RecursionRequiresDirectTailOfMatchedArray)
+{
+	ProjectRun run;
+	const char *repeat = R"("nodes":[],"tailcall":{"pipeline":"walk",
+		"inputs":{"items":{"var":"items"}}})";
+	EXPECT_EQ(SP_ERROR, run.compile(project(recursive(repeat))));
+	EXPECT_NE(string::npos,
+		string(run.diag.text).find("pass the matched tail"));
+	const char *ordinary = R"("nodes":[{"id":"again","call":"walk",
+		"inputs":{"items":{"var":"rest"}}}],
+		"return":{"node":"again","output":"value"})";
+	EXPECT_EQ(SP_ERROR, run.compile(project(recursive(ordinary))));
+	EXPECT_NE(string::npos,
+		string(run.diag.text).find("must be a tail call"));
+	EXPECT_EQ(
+		SP_ERROR, run.compile(project(recursive(repeat, "optional"))));
+	EXPECT_NE(string::npos, string(run.diag.text).find("required array"));
+	EXPECT_EQ(0u, opened);
+}
+
+TEST(ProjectCompiler, RejectsTailCallOutsideRecursiveGroup)
+{
+	ProjectRun run;
+	EXPECT_EQ(SP_ERROR, run.compile(project(R"({
+		"leaf":{"inputs":{},"result":{"type":"u64"},"clauses":[
+			{"nodes":[],"return":{"type":"u64","value":1}}]},
+		"wrapper":{"inputs":{},"result":{"type":"u64"},"clauses":[
+			{"nodes":[],"tailcall":{"pipeline":"leaf",
+			 "inputs":{}}}]}
+	})")));
+	EXPECT_NE(string::npos, string(run.diag.text).find("recursive group"));
+}
+
+TEST(ProjectCompiler, RejectsEntryOnlyActionsInReusablePipelines)
+{
+	ProjectRun run;
+	const char *actions[] = {"project.source", "file.read", "file.write",
+		"udp.receive", "udp.send", "multicast.receive", "tak.server"};
+	for (const char *action : actions) {
+		SCOPED_TRACE(action);
+		string definitions =
+			R"({"f":{"inputs":{},
+			"result":{"type":"bool"},"clauses":[{"nodes":[
+				{"id":"forbidden","action":")" +
+			string(action) +
+			R"("}],"return":{"type":"bool","value":true}}]}})";
+		EXPECT_EQ(SP_ERROR, run.compile(project(definitions)));
+		EXPECT_NE(
+			string::npos, string(run.diag.text).find("entry-only"))
+			<< run.diag.text;
+	}
+	EXPECT_EQ(0u, opened);
+}
+
+const char *const mutual = R"({
+	"first":{"inputs":{"items":{"type":"u64[]"},"acc":{"type":"u64"}},
+		"result":{"type":"u64"},"decreases":"items","clauses":[
+		{"patterns":{"items":{"tag":"empty"}},"nodes":[],
+		 "return":{"var":"acc"}},
+		{"patterns":{"items":{"tag":"cons","head":"v","tail":"rem"}},
+		 "nodes":[],"tailcall":{"pipeline":"second",
+		 "inputs":{"rest":{"var":"rem"},"last":{"var":"v"}}}}]},
+	"second":{"inputs":{"rest":{"type":"u64[]"},"last":{"type":"u64"}},
+		"result":{"type":"u64"},"decreases":"rest","clauses":[
+		{"patterns":{"rest":{"tag":"empty"}},"nodes":[],
+		 "return":{"var":"last"}},
+		{"patterns":{"rest":{"tag":"cons","head":"v","tail":"rem"}},
+		 "nodes":[],"tailcall":{"pipeline":"first",
+		 "inputs":{"items":{"var":"rem"},"acc":{"var":"v"}}}}]}
+})";
+
+TEST(ProjectCompiler, RecursiveGroupChecksSharedResultAndArrayTypes)
+{
+	ProjectRun run;
+	string definitions = mutual;
+	size_t first_result = definitions.find(R"("result":{"type":"u64"})");
+	ASSERT_NE(string::npos, first_result);
+	definitions.replace(first_result,
+		sizeof(R"("result":{"type":"u64"})") - 1,
+		R"("result":{"type":"u64","optional":true})");
+	EXPECT_EQ(SP_ERROR, run.compile(project(definitions)));
+	EXPECT_NE(string::npos, string(run.diag.text).find("decreasing types"));
+	definitions = mutual;
+	size_t second_array = definitions.find(R"("rest":{"type":"u64[]"})");
+	ASSERT_NE(string::npos, second_array);
+	definitions.replace(second_array,
+		sizeof(R"("rest":{"type":"u64[]"})") - 1,
+		R"("rest":{"type":"i64[]"})");
+	EXPECT_EQ(SP_ERROR, run.compile(project(definitions)));
+	EXPECT_NE(string::npos, string(run.diag.text).find("decreasing types"));
+}
+
+TEST(ProjectRunner, MutuallyRecursivePipelinesConsumeALongArray)
+{
+	ProjectRun run;
+	string items;
+	for (unsigned i = 0; i < 20000; ++i)
+		items += "1,";
+	items += "4242";
+	string cards = R"(,{"id":"last","call":"first","inputs":{
+		"items":{"type":"u64[]","value":[)" +
+		       items + R"(]},
+		"acc":{"type":"u64","value":0}}},
+		{"id":"probe","action":"project.probe","inputs":{
+		"in":{"node":"last","output":"value"}}})";
+	const string flow = project(mutual, cards);
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, run.run(2)) << run.diag.text;
+	ASSERT_EQ(2u, samples.size());
+	for (size_t i = 0; i < samples.size(); ++i) {
+		EXPECT_EQ(i + 1, samples[i].event);
+		ASSERT_STREQ("u64", sp_value_type(samples[i].value));
+		EXPECT_EQ(4242u, sp_get_u64(samples[i].value));
+	}
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag));
+	unsigned checks = 0;
+	const auto stop = [](void *context) {
+		return ++*static_cast<unsigned *>(context) == 10;
+	};
+	EXPECT_EQ(SP_OK,
+		sp_graph_run(run.graph, 1, stop, nullptr, &checks, &run.diag));
+	EXPECT_EQ(10u, checks);
+	EXPECT_EQ(2u, samples.size());
+}
+
+TEST(ProjectCompiler, RejectsUnknownDuplicateAndRecursiveRecordFields)
+{
+	ProjectRun run;
+	const char *schemas[] = {
+		R"({"a":{"field":{"type":"record<unknown>[]"}}})",
+		R"({"a":{"field":{"type":"text"},"field":{"type":"u64"}}})",
+		R"({"a":{"field":{"type":"record<a>"}}})",
+		R"({"a":{"field":{"type":"record<b>[]"}},
+		    "b":{"field":{"type":"record<a>[][]","optional":true}}})"};
+	for (size_t i = 0; i < SP_COUNT(schemas); ++i) {
+		SCOPED_TRACE(schemas[i]);
+		EXPECT_EQ(SP_ERROR, run.compile(project("{}", "", schemas[i])));
+		const char *issue =
+			i < 2 ? "invalid fields" : "recursive schema";
+		EXPECT_NE(string::npos, string(run.diag.text).find(issue));
+	}
+}
+
+TEST(ProjectCompiler, ValidatesDeclarationIdentifiers)
+{
+	ProjectRun run;
+	string bad_entry = project("{}");
+	bad_entry.replace(bad_entry.find("main"), 4, "entry name");
+	EXPECT_EQ(SP_ERROR, run.compile(bad_entry));
+	EXPECT_NE(string::npos, string(run.diag.text).find("named entry"));
+	const string body = R"(:{"inputs":{},"result":{"type":"bool"},
+		"clauses":[{"nodes":[],
+		 "return":{"type":"bool","value":true}}]})";
+	const string longest = "_" + string(59, 'X') + "-09";
+	EXPECT_EQ(SP_OK,
+		run.compile(project("{\"" + longest + "\"" + body + "}")))
+		<< run.diag.text;
+	for (const string &name :
+		{string("5name"), string("two words"), longest + "x"}) {
+		SCOPED_TRACE(name);
+		EXPECT_EQ(SP_ERROR,
+			run.compile(project("{\"" + name + "\"" + body + "}")));
+		EXPECT_NE(string::npos, string(run.diag.text).find("pipeline"));
+	}
+	EXPECT_EQ(SP_ERROR, run.compile(project("{}", "",
+				    R"({"abcdefghijklmnopqrstu":{}})")));
+	EXPECT_NE(string::npos, string(run.diag.text).find("record"));
+	EXPECT_EQ(SP_ERROR, run.compile(project("{}", "",
+				    R"({"r":{"has.dot":{"type":"u64"}}})")));
+	EXPECT_NE(string::npos, string(run.diag.text).find("invalid fields"));
+	const char *invalid_param = R"({"f":{
+		"inputs":{"has.dot":{"type":"u64"}},"result":{"type":"u64"},
+		"clauses":[{"nodes":[],"return":{"type":"u64","value":1}}]}})";
+	EXPECT_EQ(SP_ERROR, run.compile(project(invalid_param)));
+	EXPECT_NE(string::npos, string(run.diag.text).find("invalid inputs"));
+	const char *invalid_alias = R"({"f":{
+		"inputs":{"a":{"type":"u64[]"}},"result":{"type":"u64[]"},
+		"clauses":[{"patterns":{"a":{"tag":"cons","tail":"has.dot"}},
+		 "nodes":[],"return":{"var":"a"}}]}})";
+	EXPECT_EQ(SP_ERROR, run.compile(project(invalid_alias)));
+	EXPECT_NE(string::npos, string(run.diag.text).find("invalid pattern"));
+}
+
+TEST(ProjectCompiler, KeepsSameShapedRecordTypesDistinct)
+{
+	ProjectRun run;
+	const char *records = R"({"left":{"code":{"type":"u64"}},
+		"right":{"code":{"type":"u64"}}})";
+	const char *cards = R"(,{"id":"make","action":"record.make",
+		"settings":{"type":"record<left>"},
+		"inputs":{"code":{"type":"u64","value":3}}},
+		{"id":"get","action":"record.get",
+		 "settings":{"type":"record<right>","field":"code"},
+		 "inputs":{"record":{"node":"make","output":"value"}}})";
+	EXPECT_EQ(SP_ERROR, run.compile(project("{}", cards, records)));
+	EXPECT_NE(string::npos,
+		string(run.diag.text)
+			.find("expected record<right>, got record<left>"));
+}
+
+TEST(ProjectRunner, RecordAliasesPreserveAbsentOptionalFields)
+{
+	ProjectRun run;
+	const char *records = R"({"sample":{"code":{"type":"u64"},
+		"label":{"type":"text","optional":true}}})";
+	const char *definitions = R"({
+		"label":{"inputs":{"record":{"type":"record<sample>"}},
+		 "result":{"type":"text","optional":true},"clauses":[{
+		 "patterns":{"record":{"tag":"record",
+		 "fields":{"label":"name"}}},
+		 "nodes":[{"id":"show","call":"optional",
+		 "inputs":{"name":{"var":"name"}}}],
+		 "return":{"node":"show","output":"value"}}]},
+		"optional":{"inputs":{"name":{"type":"text","mode":"optional"}},
+		 "result":{"type":"text","optional":true},"clauses":[
+		 {"patterns":{"name":{"tag":"present","bind":"given"}},
+		  "nodes":[],"return":{"var":"given"}},
+		 {"patterns":{"name":{"tag":"absent"}},"nodes":[],
+		  "return":{"absent":true}}]}})";
+	const char *cards = R"(,{"id":"record","action":"record.make",
+		"settings":{"type":"record<sample>"},"inputs":{
+		"code":{"type":"u64","value":7},
+		"label":{"node":"source","output":"text"}}},
+		{"id":"label","call":"label","inputs":{
+		 "record":{"node":"record","output":"value"}}},
+		{"id":"probe","action":"project.probe","inputs":{
+		 "in":{"node":"label","output":"value"}}})";
+	ASSERT_EQ(SP_OK, run.compile(project(definitions, cards, records)))
+		<< run.diag.text;
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(3u, samples.size());
+	EXPECT_EQ("yes", text(samples[0].value));
+	EXPECT_EQ(nullptr, samples[1].value);
+	EXPECT_EQ("bad", text(samples[2].value));
+}
+
+const char *const recovering = R"({
+		"recover":{"inputs":{"x":{"type":"text","mode":"outcome"}},
+		 "result":{"type":"text"},"clauses":[
+		 {"patterns":{"x":{"tag":"present","bind":"value"}},
+		  "nodes":[],"return":{"var":"value"}},
+		 {"patterns":{"x":{"tag":"absent"}},"nodes":[],
+		  "return":{"type":"text","value":"missing"}},
+		 {"patterns":{"x":{"tag":"failed","bind":"why"}},
+		  "nodes":[],"return":{"var":"why"}}]}})";
+const char *const observe_recovery =
+	R"(,{"id":"echo","action":"project.echo","inputs":{
+		"text":{"node":"source","output":"text"}}},
+		{"id":"recover","call":"recover","inputs":{
+		 "x":{"node":"echo","output":"text"}}},
+		{"id":"probe","action":"project.probe","inputs":{
+		 "in":{"node":"recover","output":"value"}}})";
+TEST(ProjectRunner, OutcomePatternsHandlePresentAbsentAndFailedInputs)
+{
+	ProjectRun run;
+	ASSERT_EQ(SP_OK, run.compile(project(recovering, observe_recovery)))
+		<< run.diag.text;
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(3u, samples.size());
+	EXPECT_EQ("yes", text(samples[0].value));
+	EXPECT_EQ("missing", text(samples[1].value));
+	EXPECT_NE(
+		string::npos, text(samples[2].value).find("synthetic failure"));
+}
+
+TEST(ProjectRunner, UnrecoveredFanoutFailsWhileRecoveredOutputCompletes)
+{
+	ProjectRun run;
+	const char *independent_route = R"(,
+		{"id":"unrecovered","action":"project.echo","inputs":{
+		 "text":{"node":"echo","output":"text"}}})";
+	string cards = string(observe_recovery) + independent_route;
+	ASSERT_EQ(SP_OK, run.compile(project(recovering, cards)))
+		<< run.diag.text;
+	EXPECT_EQ(SP_ERROR, run.run());
+	ASSERT_EQ(3u, samples.size());
+	EXPECT_EQ(3u, samples[2].event);
+	EXPECT_NE(
+		string::npos, text(samples[2].value).find("synthetic failure"));
+}
+
+TEST(ProjectRunner, AbsentResultFromFailedClauseDoesNotRecoverFailure)
+{
+	ProjectRun run;
+	const char *definitions = R"({
+		"recover":{"inputs":{"x":{"type":"text","mode":"outcome"}},
+		 "result":{"type":"text","optional":true},"clauses":[
+		 {"patterns":{"x":{"tag":"present","bind":"value"}},
+		  "nodes":[],"return":{"var":"value"}},
+		 {"patterns":{"x":{"tag":"absent"}},"nodes":[],
+		  "return":{"absent":true}},
+		 {"patterns":{"x":{"tag":"failed"}},"nodes":[],
+		  "return":{"absent":true}}]}})";
+	ASSERT_EQ(SP_OK, run.compile(project(definitions, observe_recovery)))
+		<< run.diag.text;
+	EXPECT_EQ(SP_ERROR, run.run());
+	ASSERT_EQ(2u, samples.size());
+	EXPECT_EQ(1u, samples[0].event);
+	EXPECT_EQ("yes", text(samples[0].value));
+	EXPECT_EQ(2u, samples[1].event);
+	EXPECT_EQ(nullptr, samples[1].value);
+}
+
+TEST(ProjectRunner, RecordMemberAndArrayTailShareRetainedValues)
+{
+	ProjectRun run;
+	const char *records = R"({"sample":{"items":{"type":"u64[]"}}})";
+	const char *definitions = R"({"suffix":{
+		"inputs":{"items":{"type":"u64[]"}},"result":{"type":"u64[]"},
+		"clauses":[
+		{"patterns":{"items":{"tag":"cons","tail":"rest"}},"nodes":[],
+		 "return":{"var":"rest"}},
+		{"patterns":{"items":{"tag":"empty"}},"nodes":[],
+		 "return":{"var":"items"}}]}})";
+	const char *cards = R"(,
+		{"id":"data","action":"core.constant",
+		 "settings":{"type":"u64[]"},
+		 "inputs":{"value":{"type":"u64[]","value":[5,7,9]}}},
+		{"id":"data-probe","action":"project.probe","inputs":{
+		 "in":{"node":"data","output":"value"}}},
+		{"id":"record","action":"record.make",
+		 "settings":{"type":"record<sample>"},"inputs":{
+		 "items":{"node":"data","output":"value"}}},
+		{"id":"member","action":"record.get",
+		 "settings":{"type":"record<sample>","field":"items"},"inputs":{
+		 "record":{"node":"record","output":"value"}}},
+		{"id":"member-probe","action":"project.probe","inputs":{
+		 "in":{"node":"member","output":"value"}}},
+		{"id":"tail","call":"suffix","inputs":{
+		 "items":{"node":"member","output":"value"}}},
+		{"id":"tail-probe","action":"project.probe","inputs":{
+		 "in":{"node":"tail","output":"value"}}})";
+	ASSERT_EQ(SP_OK, run.compile(project(definitions, cards, records)))
+		<< run.diag.text;
+	ASSERT_EQ(SP_OK, run.run(1)) << run.diag.text;
+	ASSERT_EQ(3u, samples.size());
+	EXPECT_EQ(samples[0].value, samples[1].value);
+	ASSERT_EQ(3u, sp_get_count(samples[0].value));
+	ASSERT_EQ(2u, sp_get_count(samples[2].value));
+	const auto *const tail = samples[2].value;
+	EXPECT_EQ(sp_get_item(samples[0].value, 1), sp_get_item(tail, 0));
+	EXPECT_EQ(sp_get_item(samples[0].value, 2), sp_get_item(tail, 1));
+	sp_graph_destroy(run.graph);
+	run.graph = nullptr;
+	sp_value_release(samples[0].value);
+	sp_value_release(samples[1].value);
+	samples[0].value = samples[1].value = nullptr;
+	EXPECT_EQ(7u, sp_get_u64(sp_get_item(tail, 0)));
+	EXPECT_EQ(9u, sp_get_u64(sp_get_item(tail, 1)));
+}
+
+} // namespace

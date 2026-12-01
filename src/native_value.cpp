@@ -32,6 +32,8 @@ struct sp_value {
 		} bytes;
 		struct {
 			size_t count;
+			const sp_value *base;
+			size_t offset;
 		} sequence;
 		struct {
 			void *data;
@@ -84,6 +86,10 @@ bool sp_type(const char *type)
 	for (const char *name : names)
 		if (!strcmp(type, name))
 			return true;
+	size_t length = strlen(type);
+	if (length > 8 && !strncmp(type, "record<", 7) &&
+		type[length - 1] == '>')
+		return true; /* The project compiler resolves declared names. */
 	char item[32];
 	return qualified_type(type) ||
 	       (sp_item_type(type, item, sizeof(item)) && sp_type(item));
@@ -125,7 +131,9 @@ void sp_value_release(const sp_value *value)
 	if (!value ||
 		__atomic_sub_fetch(&value->references, 1, __ATOMIC_ACQ_REL))
 		return;
-	if (value->form == SEQUENCE) {
+	if (value->form == SEQUENCE && value->as.sequence.base) {
+		sp_value_release(value->as.sequence.base);
+	} else if (value->form == SEQUENCE) {
 		auto items =
 			reinterpret_cast<const sp_value *const *>(value + 1);
 		for (size_t i = 0; i < value->as.sequence.count; ++i)
@@ -293,7 +301,7 @@ sp_value *sp_make_sequence(
 	sp_value *value = allocate(type, SEQUENCE, count * sizeof(*items));
 	if (!value)
 		return nullptr;
-	value->as.sequence.count = count;
+	value->as.sequence = {count, nullptr, 0};
 	value->depth = depth;
 	auto **stored = reinterpret_cast<const sp_value **>(value + 1);
 	for (size_t i = 0; i < count; ++i)
@@ -310,8 +318,26 @@ const sp_value *sp_get_item(const sp_value *value, size_t index)
 {
 	if (!has_form(value, SEQUENCE) || index >= value->as.sequence.count)
 		return nullptr;
+	if (value->as.sequence.base)
+		return sp_get_item(value->as.sequence.base,
+			value->as.sequence.offset + index);
 	auto items = reinterpret_cast<const sp_value *const *>(value + 1);
 	return items[index];
+}
+
+sp_value *sp_array_tail(const sp_value *value)
+{
+	if (!sp_get_count(value) || !strcmp(value->type, "tuple"))
+		return nullptr;
+	sp_value *tail = allocate(value->type, SEQUENCE, 0);
+	if (!tail)
+		return nullptr;
+	const sp_value *base =
+		value->as.sequence.base ? value->as.sequence.base : value;
+	tail->as.sequence = {value->as.sequence.count - 1,
+		sp_value_retain(base), value->as.sequence.offset + 1};
+	tail->depth = base->depth;
+	return tail;
 }
 
 static sp_value *make_object(const char *type, void *data, sp_destroy destroy)

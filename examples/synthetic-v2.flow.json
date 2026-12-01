@@ -1,0 +1,342 @@
+{
+  "format": "stream-pipeline/2",
+  "entry": {
+    "name": "main",
+    "nodes": [
+      {
+        "id": "source",
+        "action": "file.read",
+        "settings": {"path": "examples/synthetic.xml"},
+        "label": "Read synthetic CoT"
+      },
+      {
+        "id": "cot",
+        "action": "tak.datagram",
+        "inputs": {"data": {"node": "source", "output": "data"}},
+        "label": "Decode CoT datagram"
+      },
+      {
+        "id": "normalized",
+        "action": "cot.normalize",
+        "inputs": {"xml": {"node": "cot", "output": "xml"}},
+        "label": "Normalize CoT"
+      },
+      {
+        "id": "layout",
+        "action": "vmf.layout",
+        "settings": {
+          "message_number": "K01.1",
+          "message_standard": "MIL-STD-6017B",
+          "elements": [
+            {"key": "code", "number_of_bits": 6},
+            {"key": "count", "number_of_bits": 3},
+            {
+              "repeat": {"count_from": "count", "maximum": 4, "body": {"key": "sample", "number_of_bits": 8}}
+            },
+            {
+              "optional": [{"key": "note", "type": "text", "text_encoding": "ascii_8", "number_of_bits": 24}]
+            },
+            {"key": "mask", "type": "bits", "number_of_bits": 5},
+            {"key": "tag", "type": "octets", "number_of_bits": 16}
+          ]
+        },
+        "label": "Author VMF layout"
+      },
+      {
+        "id": "sample",
+        "call": "extract_sample",
+        "label": "Extract structured sample",
+        "inputs": {"xml": {"node": "normalized", "output": "xml"}}
+      },
+      {
+        "id": "payload",
+        "call": "build_payload",
+        "label": "Build shared VMF payload",
+        "inputs": {
+          "sample": {"node": "sample", "output": "value"},
+          "layout": {"node": "layout", "output": "layout"}
+        }
+      },
+      {
+        "id": "encode-c",
+        "action": "vmf.encode-c",
+        "inputs": {
+          "layout": {"node": "layout", "output": "layout"},
+          "payload": {"node": "payload", "output": "value"}
+        },
+        "label": "Encode VMF C"
+      },
+      {
+        "id": "send-c",
+        "action": "udp.send",
+        "settings": {"address": "127.0.0.1", "port": 42021},
+        "inputs": {"data": {"node": "encode-c", "output": "data"}},
+        "label": "Send VMF C"
+      },
+      {
+        "id": "encode-d",
+        "action": "vmf.encode-d",
+        "inputs": {
+          "layout": {"node": "layout", "output": "layout"},
+          "payload": {"node": "payload", "output": "value"}
+        },
+        "label": "Encode VMF D"
+      },
+      {
+        "id": "send-d",
+        "action": "udp.send",
+        "settings": {"address": "127.0.0.1", "port": 42022},
+        "inputs": {"data": {"node": "encode-d", "output": "data"}},
+        "label": "Send VMF D"
+      }
+    ]
+  },
+  "records": {
+    "sample": {
+      "code": {"type": "u64"},
+      "note": {"type": "text", "optional": true},
+      "samples": {"type": "u64[]"}
+    }
+  },
+  "pipelines": {
+    "extract_sample": {
+      "inputs": {"xml": {"type": "xml"}},
+      "result": {"type": "record<sample>"},
+      "clauses": [
+        {
+          "patterns": {},
+          "nodes": [
+            {
+              "id": "code",
+              "action": "xml.xpath",
+              "label": "Extract code",
+              "settings": {"expression": "/event/detail/sample/@code"},
+              "inputs": {"xml": {"var": "xml"}}
+            },
+            {
+              "id": "code-cast",
+              "action": "core.cast",
+              "settings": {"type": "u64"},
+              "inputs": {"value": {"node": "code", "output": "text"}},
+              "label": "Convert code"
+            },
+            {
+              "id": "first",
+              "action": "xml.xpath",
+              "label": "Extract first sample",
+              "settings": {"expression": "/event/detail/sample/@first"},
+              "inputs": {"xml": {"var": "xml"}}
+            },
+            {
+              "id": "first-cast",
+              "action": "core.cast",
+              "settings": {"type": "u64"},
+              "inputs": {"value": {"node": "first", "output": "text"}},
+              "label": "Convert first sample"
+            },
+            {
+              "id": "second",
+              "action": "xml.xpath",
+              "label": "Extract second sample",
+              "settings": {"expression": "/event/detail/sample/@second"},
+              "inputs": {"xml": {"var": "xml"}}
+            },
+            {
+              "id": "second-cast",
+              "action": "core.cast",
+              "settings": {"type": "u64"},
+              "inputs": {"value": {"node": "second", "output": "text"}},
+              "label": "Convert second sample"
+            },
+            {
+              "id": "note",
+              "action": "xml.xpath",
+              "label": "Extract note",
+              "settings": {"expression": "/event/detail/sample/@note"},
+              "inputs": {"xml": {"var": "xml"}}
+            },
+            {
+              "id": "recover",
+              "call": "recover_code",
+              "label": "Supply code or default",
+              "inputs": {"code": {"node": "code-cast", "output": "value"}}
+            },
+            {
+              "id": "samples",
+              "action": "array.make",
+              "label": "Collect samples",
+              "settings": {"type": "u64"},
+              "inputs": {
+                "item.0": {"node": "first-cast", "output": "value"},
+                "item.1": {"node": "second-cast", "output": "value"}
+              }
+            },
+            {
+              "id": "sample",
+              "action": "record.make",
+              "label": "Pack sample record",
+              "settings": {"type": "record<sample>"},
+              "inputs": {
+                "code": {"node": "recover", "output": "value"},
+                "note": {"node": "note", "output": "text"},
+                "samples": {"node": "samples", "output": "array"}
+              }
+            }
+          ],
+          "return": {"node": "sample", "output": "value"}
+        }
+      ]
+    },
+    "recover_code": {
+      "inputs": {"code": {"type": "u64", "mode": "outcome"}},
+      "result": {"type": "u64"},
+      "clauses": [
+        {
+          "patterns": {"code": {"tag": "present", "bind": "parsed"}},
+          "nodes": [],
+          "return": {"var": "parsed"}
+        },
+        {
+          "patterns": {"code": {"tag": "absent"}},
+          "nodes": [],
+          "return": {"type": "u64", "value": 23}
+        },
+        {
+          "patterns": {"code": {"tag": "failed", "bind": "diagnostic"}},
+          "nodes": [],
+          "return": {"type": "u64", "value": 31}
+        }
+      ]
+    },
+    "build_payload": {
+      "inputs": {"sample": {"type": "record<sample>"}, "layout": {"type": "layout"}},
+      "result": {"type": "payload"},
+      "clauses": [
+        {
+          "patterns": {"sample": {"tag": "record", "fields": {"code": "code", "note": "note"}}},
+          "nodes": [
+            {
+              "id": "samples",
+              "action": "record.get",
+              "label": "Read the sample array",
+              "settings": {"type": "record<sample>", "field": "samples"},
+              "inputs": {"record": {"var": "sample"}}
+            },
+            {
+              "id": "count",
+              "action": "array.length",
+              "label": "Count samples",
+              "settings": {"type": "u64"},
+              "inputs": {"array": {"node": "samples", "output": "value"}}
+            },
+            {
+              "id": "first",
+              "action": "array.index",
+              "label": "Read first sample",
+              "settings": {"type": "u64"},
+              "inputs": {
+                "array": {"node": "samples", "output": "value"},
+                "index": {"type": "u64", "value": 0}
+              }
+            },
+            {
+              "id": "last",
+              "call": "last_sample",
+              "label": "Read last sample recursively",
+              "inputs": {
+                "items": {"node": "samples", "output": "value"},
+                "current": {"type": "u64", "value": 0}
+              }
+            },
+            {
+              "id": "code-field",
+              "action": "vmf.field",
+              "settings": {"key": "code", "type": "u64"},
+              "inputs": {"value": {"var": "code"}},
+              "label": "Assign code"
+            },
+            {
+              "id": "count-field",
+              "action": "vmf.field",
+              "settings": {"key": "count", "type": "u64"},
+              "inputs": {"value": {"node": "count", "output": "length"}},
+              "label": "Assign repeat count"
+            },
+            {
+              "id": "first-field",
+              "action": "vmf.field",
+              "settings": {"key": "sample", "type": "u64", "occurrence": [0]},
+              "inputs": {"value": {"node": "first", "output": "value"}},
+              "label": "Assign first sample"
+            },
+            {
+              "id": "second-field",
+              "action": "vmf.field",
+              "settings": {"key": "sample", "type": "u64", "occurrence": [1]},
+              "inputs": {"value": {"node": "last", "output": "value"}},
+              "label": "Assign last sample"
+            },
+            {
+              "id": "note-field",
+              "action": "vmf.field",
+              "settings": {"key": "note", "type": "text"},
+              "inputs": {"value": {"var": "note"}},
+              "label": "Assign optional note"
+            },
+            {
+              "id": "mask-field",
+              "action": "vmf.field",
+              "settings": {"key": "mask", "type": "bits"},
+              "inputs": {"value": {"type": "bits", "value": {"hex": "15", "count": 5}}},
+              "label": "Assign bit mask"
+            },
+            {
+              "id": "tag-field",
+              "action": "vmf.field",
+              "settings": {"key": "tag", "type": "octets"},
+              "inputs": {"value": {"type": "octets", "value": "abba"}},
+              "label": "Assign octet tag"
+            },
+            {
+              "id": "join",
+              "action": "core.join",
+              "inputs": {
+                "item.0": {"node": "code-field", "output": "field"},
+                "item.1": {"node": "count-field", "output": "field"},
+                "item.2": {"node": "first-field", "output": "field"},
+                "item.3": {"node": "second-field", "output": "field"},
+                "item.4": {"node": "note-field", "output": "field"},
+                "item.5": {"node": "mask-field", "output": "field"},
+                "item.6": {"node": "tag-field", "output": "field"}
+              },
+              "label": "Join field assignments"
+            },
+            {
+              "id": "payload",
+              "action": "vmf.payload",
+              "inputs": {"layout": {"var": "layout"}, "fields": {"node": "join", "output": "values"}},
+              "label": "Assemble VMF payload"
+            }
+          ],
+          "return": {"node": "payload", "output": "payload"}
+        }
+      ]
+    },
+    "last_sample": {
+      "inputs": {"items": {"type": "u64[]"}, "current": {"type": "u64"}},
+      "result": {"type": "u64"},
+      "decreases": "items",
+      "clauses": [
+        {"patterns": {"items": {"tag": "empty"}}, "nodes": [], "return": {"var": "current"}},
+        {
+          "patterns": {"items": {"tag": "cons", "head": "first", "tail": "rest"}},
+          "nodes": [],
+          "tailcall": {
+            "pipeline": "last_sample",
+            "inputs": {"items": {"var": "rest"}, "current": {"var": "first"}}
+          }
+        }
+      ]
+    }
+  }
+}

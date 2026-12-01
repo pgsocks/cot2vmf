@@ -11,6 +11,7 @@
 	<header class="top">
 		<h1>Stream Pipeline</h1>
 		<div class="tools">
+			<button id="upgrade" hidden>Upgrade to v2</button>
 			<button id="import">Import JSON</button><input type="file" id="file" accept=".json,application/json" hidden>
 			<button id="export">Export JSON</button>
 			<button id="validate">Validate</button>
@@ -25,12 +26,14 @@
 	</div>
 	<main>
 		<aside class="library" aria-label="Action palette">
-			<h2>Actions</h2>
+			<nav id="project" aria-label="Project" hidden></nav>
+			<h2 id="action-title">Actions</h2>
 			<input id="filter" type="search" placeholder="Find an action" aria-label="Find an action">
 			<div id="palette"></div>
 		</aside>
 		<section class="workspace" aria-label="Flow graph">
-			<div class="workspace-title"><h2>Flow</h2><span id="count"></span></div>
+			<div class="workspace-title"><h2 id="scope-title">Flow</h2><span id="count"></span></div>
+			<div id="clause-tools" hidden></div>
 			<div id="board">
 				<div id="surface">
 					<canvas id="wires" aria-hidden="true"></canvas>

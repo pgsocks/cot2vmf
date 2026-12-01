@@ -16,8 +16,8 @@ set_target_properties(stream_json PROPERTIES
 	PREFIX "" CXX_VISIBILITY_PRESET hidden INSTALL_RPATH "$ORIGIN"
 )
 
-add_library(sp_runner STATIC config_value.cpp graph.cpp registry.cpp builtin.cpp io.cpp
-	xml.cpp vmf.cpp)
+add_library(sp_runner STATIC config_value.cpp graph.cpp project.cpp record.cpp
+	registry.cpp builtin.cpp io.cpp xml.cpp vmf.cpp)
 target_link_libraries(sp_runner PUBLIC sp_values PRIVATE
 	stream_json_static tak_gateway cot::cot vmf::schema_json
 	LibXml2::LibXml2 "${CMAKE_DL_LIBS}"

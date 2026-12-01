@@ -308,3 +308,230 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await fs.rm(dir, {recursive: true, force: true});
 	}
 });
+
+test("author and run a typed project with a recursive pipeline", async ({page}, testInfo) => {
+	await page.setViewportSize({width: 1440, height: 1230});
+	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-project-"));
+	const target = path.join(dir, "saved.json");
+	const httpPort = await freeHttp();
+	const service = spawn(runner, ["serve", target, "--port", String(httpPort)],
+		{stdio: ["ignore", "ignore", "inherit"]});
+	const sinkC = await udp();
+	const sinkD = await udp();
+	const sender = await udp();
+	const sourcePort = await freeUdp();
+	let headless;
+	const browserErrors = [];
+	page.on("pageerror", error => browserErrors.push(error.message));
+	try {
+		const url = `http://${host}:${httpPort}`;
+		await waitHttp(url, service);
+		await page.goto(url);
+		const click = name => page.getByRole("button", {name, exact: true}).click();
+		const palette = page.locator("#palette");
+		const config = page.getByRole("complementary", {name: "Card configuration"});
+		const fill = (name, value) => page.getByLabel(name, {exact: true}).fill(String(value));
+		const choose = (name, value) => config.getByLabel(name, {exact: true}).selectOption(value);
+		const bind = (port, binding) => choose(port + " binding", JSON.stringify(binding));
+		const variable = (port, name) => bind(port, {var: name});
+		const connect = (port, from, output) => bind(port, ref(from, output));
+		const add = async name => {
+			await palette.getByRole("button", {name, exact: true}).click();
+			return config.locator(".config-heading + small").textContent();
+		};
+		const notice = page.getByRole("status");
+		const shot = async name => {
+			const image = testInfo.outputPath(name + ".png");
+			await page.screenshot({path: image, fullPage: true});
+			await testInfo.attach(name, {path: image, contentType: "image/png"});
+		};
+
+		const source = await add("Receive UDP");
+		await fill("Card name", "Receive synthetic CoT");
+		await fill("address", host);
+		await fill("port", sourcePort);
+		await click("Upgrade to v2");
+		await expect(page.getByRole("heading", {name: "Entry · main"})).toBeVisible();
+		await click("Edit entry name");
+		await fill("Entry name", "demo");
+		await click("Apply name");
+		await expect(page.getByRole("heading", {name: "Entry · demo"})).toBeVisible();
+		await expect(page.getByRole("button", {name: "Configure " + source})).toContainText("Receive synthetic CoT");
+
+		await fill("New record name", "sample");
+		await click("Add record");
+		await fill("New field name", "code");
+		await click("Add record field");
+		await fill("New field name", "note");
+		await click("Add record field");
+		await choose("note type", "text");
+		await choose("note presence", "optional");
+
+		await fill("New pipeline name", "last");
+		await click("Add pipeline");
+		await fill("New parameter name", "items");
+		await click("Add parameter");
+		await choose("items type", "u64[]");
+		await fill("New parameter name", "current");
+		await click("Add parameter");
+		await choose("Decreasing parameter", "items");
+		await click("Clause 1");
+		await choose("items pattern", "empty");
+		await variable("Return", "current");
+		await click("Add clause");
+		await choose("items pattern", "cons");
+		await fill("items head name", "first");
+		await fill("items tail name", "rest");
+		await choose("Clause result", "tailcall");
+		await variable("items", "rest");
+		await variable("current", "first");
+		await expect(palette.getByRole("button", {name: "Receive UDP", exact: true})).toHaveCount(0);
+		await shot("02-recursive-pipeline");
+
+		await fill("New pipeline name", "extract");
+		await click("Add pipeline");
+		await fill("New parameter name", "xml");
+		await click("Add parameter");
+		await choose("xml type", "xml");
+		await choose("Result type", "record<sample>");
+		await click("Clause 1");
+		const xpath = await add("Select XPath");
+		await fill("Card name", "Extract code");
+		await fill("expression", "/event/detail/sample/@code");
+		await variable("xml", "xml");
+		await shot("01-xpath-extraction");
+		const cast = await add("Checked cast");
+		await choose("type", "u64");
+		await connect("value", xpath, "text");
+		const record = await add("Make Record");
+		await connect("code", cast, "value");
+		await click("Clause 1");
+		await connect("Return", record, "value");
+
+		await click("Entry demo");
+		const cot = await add("Normalize TAK datagram");
+		await connect("data", source, "data");
+		const valid = await add("Validate CoT");
+		await connect("xml", cot, "xml");
+		const extracted = await add("Call extract");
+		await connect("xml", valid, "xml");
+		const code = await add("Select Field");
+		await choose("field", "code");
+		await connect("record", extracted, "value");
+		const array = await add("Build array");
+		await choose("type", "u64");
+		await click("Add item input");
+		await fill("item.0 literal", 8);
+		await click("Add item input");
+		await connect("item.1", code, "value");
+		const last = await add("Call last");
+		await connect("items", array, "array");
+		await choose("current binding", "literal");
+		await fill("current literal", 0);
+		const field = await add("VMF Field");
+		await fill("key", "code");
+		await choose("type", "u64");
+		await connect("value", last, "value");
+		const join = await add("Join");
+		await click("Add item input");
+		await connect("item.0", field, "field");
+		const layout = await add("VMF Layout");
+		await fill("message_number", "K01.1");
+		await click("Add field");
+		await fill("Field key", "code");
+		await fill("Width in bits", 6);
+		await shot("03-vmf-layout");
+
+		const payload = await add("Assemble VMF payload");
+		await connect("layout", layout, "layout");
+		await connect("fields", join, "values");
+		const encoders = {};
+		for (const [revision, socket] of [["C", sinkC], ["D", sinkD]]) {
+			const encoded = encoders[revision] = await add("Encode VMF " + revision);
+			await connect("layout", layout, "layout");
+			await connect("payload", payload, "payload");
+			await add("Send UDP");
+			await fill("Card name", "Send VMF " + revision);
+			await fill("address", host);
+			await fill("port", socket.address().port);
+			await connect("data", encoded, "data");
+		}
+
+		await click("Validate");
+		await expect(notice).toHaveText("Valid flow");
+		await click("Save flow");
+		await expect(notice).toHaveText("Flow saved");
+		const savedText = await fs.readFile(target, "utf8");
+		const saved = JSON.parse(savedText);
+		expect(saved.format).toBe("stream-pipeline/2");
+		expect(saved.entry.name).toBe("demo");
+		expect(saved.records.sample).toEqual({code: {type: "u64"}, note: {type: "text", optional: true}});
+		expect(saved.pipelines.last).toMatchObject({
+			decreases: "items",
+			clauses: [
+				{patterns: {items: {tag: "empty"}}, return: {var: "current"}},
+				{patterns: {items: {tag: "cons", head: "first", tail: "rest"}},
+					tailcall: {pipeline: "last", inputs: {items: {var: "rest"}, current: {var: "first"}}}},
+			],
+		});
+		expect(saved.entry.nodes.find(card => card.id === last)).toEqual({
+			id: last, call: "last", inputs: {items: ref(array, "array"), current: {type: "u64", value: 0}},
+		});
+		const download = page.waitForEvent("download");
+		await click("Export JSON");
+		const exported = path.join(dir, "exported.json");
+		await (await download).saveAs(exported);
+		expect(await fs.readFile(exported, "utf8")).toEqual(savedText);
+		await page.reload();
+		await expect(page.getByRole("button", {name: "Pipeline last", exact: true})).toBeVisible();
+		await page.locator("#file").setInputFiles(exported);
+		await expect(notice).toContainText("Imported flow");
+		await click("Pipeline last");
+		await click("Clause 2");
+		await expect(config.getByLabel("items binding")).toHaveValue(JSON.stringify({var: "rest"}));
+		await click("Entry demo");
+		await click("Save flow");
+		await expect(notice).toHaveText("Flow saved");
+		await click("Start saved flow");
+		await expect(page.locator("#state")).toHaveText("Running");
+		const xml = await fs.readFile(path.join(root, "examples/synthetic.xml"));
+		const guiDatagrams = Promise.all([packet(sinkC), packet(sinkD)]);
+		await send(sender, xml, sourcePort);
+		const gui = await guiDatagrams;
+		const outcome = page.locator("#outcomes").getByRole("row").filter({hasText: last}).first();
+		await expect(outcome).toBeVisible();
+		await expect(outcome).toContainText("ok");
+		const nested = page.getByRole("cell", {name: /Extract code.*extract.*clause 1/});
+		await expect(nested).toBeAttached();
+		const encodeC = page.getByRole("button", {name: "Configure " + encoders.C, exact: true});
+		await encodeC.click();
+		await page.locator("#board").evaluate(board => board.scrollLeft = board.scrollWidth);
+		await shot("04-running-cot-to-vmf");
+		await click("Stop flow");
+		await expect(page.locator("#state")).toHaveText("Stopped");
+
+		headless = spawn(runner, ["run", target, "--events", "1"], {stdio: "ignore"});
+		const exited = once(headless, "exit");
+		await waitUdp(sourcePort);
+		const datagrams = Promise.all([packet(sinkC), packet(sinkD)]);
+		await send(sender, xml, sourcePort);
+		const packets = await datagrams;
+		expect(await exited).toEqual([0, null]);
+		expect(packets).toEqual(gui);
+		for (const [index, revision] of ["C", "D"].entries()) {
+			const authoredLayout = saved.entry.nodes.find(card => card.id === layout);
+			const decoded = await decode(dir, authoredLayout, revision, packets[index]);
+			expect(decoded.identity).toEqual({area: 1, number: 1, umf: 2, version: index ? 7 : 8});
+			expect(decoded.fields).toEqual([{key: "code", occurrence: [], type: "u64", value: 17}]);
+		}
+		expect(browserErrors).toEqual([]);
+	} finally {
+		if (headless) await stop(headless);
+		await stop(service);
+		sender.close();
+		sinkC.close();
+		sinkD.close();
+		await fs.rm(dir, {recursive: true, force: true});
+	}
+});

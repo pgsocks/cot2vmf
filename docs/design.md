@@ -4,24 +4,29 @@
 
 Power Automate separates the flow canvas from the configuration pane for the
 selected action. Its parameter picker exposes outputs from other actions and
-uses the parameter type to filter available dynamic content. Stream Pipeline
-uses the same interaction model for choosing a connection or typed literal
-in the inspector. The server catalog supplies both the forms and the type
-rules, so static and shared actions appear through the same workflow.
+uses the parameter type to filter available dynamic content. The editor uses
+an inspector with a type-filtered picker for connections and literals. It
+gets native action forms and types from the catalog. Operators can rename a
+card for the value it extracts or computes while preserving its ID and
+connections.
 [Microsoft cloud flows designer][designer] · [Microsoft dynamic content picker][picker]
 
 qpwgraph displays PipeWire nodes with named ports and links that operators can
-inspect and change. PipeWire represents a link as a relationship between ports.
-The editor places cards in dependency order and draws connections between their
-specific ports. A selected input also names its upstream output, which remains
-readable when the graph scrolls. The inspector's picker changes the connection.
-[qpwgraph manual][qpwgraph] · [PipeWire graph scheduling][pipewire]
+inspect and change. PipeWire models a link as a relationship between ports.
+The editor shows dependencies between named outputs and inputs. A selected
+input also names its upstream card and output when the graph extends beyond
+the viewport. [qpwgraph manual][qpwgraph] · [PipeWire object design][pipewire]
+
+Power Automate child flows declare inputs and can respond with outputs. In
+Stream Pipeline, a named pipeline's signature supplies the ports for its call
+card and exposes its result to downstream cards. Parameters and pattern
+bindings appear alongside card outputs when editing a clause.
+[Microsoft child flows][child-flows]
 
 Power Automate exposes successful, skipped, and failed predecessors in run
-history and run-after settings. The prototype records these distinctions as
-value, absence, and error. An error blocks dependents. Unaffected branches can
-complete, and optional inputs can consume an absent value. These rules are
-part of the saved flow format and have no per-card run-after policy.
+history and run-after settings. Stream Pipeline uses value, absence, and
+failure as input outcomes. It applies a single propagation rule to ordinary
+actions and uses pattern clauses for explicit recovery.
 [Microsoft error handling][run-after]
 
 ## Module registration research
@@ -31,9 +36,9 @@ plug-ins can supply the same registration callback as dynamically loaded
 plug-ins. Its pad templates describe input and output capabilities up front.
 The prototype similarly registers a group of immutable action descriptors
 through one entry point. Each descriptor declares named inputs, named
-outputs, typed settings, and per-instance callbacks. The runner can therefore
-build the catalog and validate a whole graph before creating external
-resources. [GStreamer plug-in initialization][gst-plugin] ·
+outputs, typed settings, and per-instance callbacks. The runner can build
+the catalog and validate a whole graph before creating external resources.
+[GStreamer plug-in initialization][gst-plugin] ·
 [GStreamer static registration][gst-static] · [GStreamer pad templates][gst-pads]
 
 SQLite loadable extensions use one entry point and can also be linked
@@ -43,40 +48,158 @@ The JSON plug-in uses one registration implementation with different link
 symbols for the two build forms. It registers parse, select, and serialize
 as independent actions. The runner supplies registration through a
 versioned C function table and keeps descriptors alive until all card states
-are destroyed. [SQLite loadable extensions][sqlite-extension] ·
+and values have been released. Shared modules export `sp_register_v2` and
+load through explicit startup arguments.
+[Native module API][plugin-api] · [SQLite loadable extensions][sqlite-extension] ·
 [SQLite application-defined functions][sqlite-function]
 
 LV2 exposes an indexed list of descriptors in one shared library and separates
 descriptor lifetime from the instantiate, connect-port, run, and cleanup
-callbacks. A runner action likewise owns a state instance per card. The
-pipeline works on complete messages. The host lends input spans during a
-callback and copies each output immediately, so ownership stays local to
-the allocator that created it. [LV2 core ABI][lv2]
+callbacks. A runner action likewise owns a state instance per card.
+[LV2 core ABI][lv2]
+
+GStreamer uses refcounted objects and shared read access, and SQLite exposes
+values through opaque handles. The C ABI lends immutable `sp_value` handles
+to a callback and retains its emitted values. Fan-out and nested calls can
+share a value. A module can emit an opaque typed object with a destructor
+that runs at the end of its last reference, before the module is unloaded.
+Primitives, exact-length bit sequences, and arrays also have native accessors.
+JSON remains the saved format, a settings representation during preparation,
+and a data format at explicit JSON actions.
+[GStreamer reference counting][gst-refcount] · [SQLite value object][sqlite-value]
+
+## Named pipelines
+
+Haskell function definitions use multiple equations selected by patterns on
+their arguments. A Stream Pipeline definition similarly declares its input
+and result types, then evaluates the first matching clause. Each clause can
+bind names from its arguments and use them in a card graph. Named records
+carry related values together and support typed projection by field name.
+Maranget's work on pattern checking motivates reporting uncovered cases and
+clauses made unreachable by earlier ones. The prototype applies these checks
+to its fixed pattern forms. During an event, a call evaluates the cards needed
+by the selected clause's return value or tail-call arguments. The existing
+`core.condition` and `core.fallback` cards also work inside a clause. Their
+ports express value routing and ordered choice among available inputs.
+[Haskell 2010 declarations][haskell-declarations] ·
+[Warnings for pattern matching][maranget]
+
+A clause ends with a result binding or a tail call. Tail calls stay within
+a recursive group, and every call within that group uses the tail position.
+Each member declares a required array parameter that decreases. A call must pass the
+tail bound by a `cons` pattern directly into the callee's corresponding
+parameter. The group uses the same decreasing array type and result signature.
+This borrows a termination argument from structural recursion and uses
+Scheme's tail-position rule to reuse the current execution frame. Each
+iteration takes a view into the same sequence and keeps its parent event ID.
+[Lean structural recursion][lean] · [Scheme proper tail recursion][scheme]
+
+Haskell orders I/O with the `IO` monad, and McBride and Paterson describe
+an applicative interface for combining computations whose structure is fixed
+by the caller. Here the entry graph determines the effectful actions and
+their data dependencies. Named pipelines compute on the values delivered to
+them. An action is eligible for a clause when its descriptor has at least
+one output, has no open callback, and is a non-source. The entry graph orders
+effects, and the runtime relies on eligible plug-ins to honor the pure
+callback contract. That contract applies at the module boundary. Haskell
+tracks effects in function signatures through its type system.
+[Haskell 2010 I/O][haskell-io] · [Applicative programming with effects][applicative]
+
+## Flow format
+
+`stream-pipeline/2` uses `entry: {name, nodes}` for the active graph,
+`records` for named field schemas, and `pipelines` for named definitions.
+Both maps are required and may be empty.
+Each definition has an `inputs` map of parameter names to types and a
+`result` with a type. A result declared with `optional: true` can return
+absence explicitly using `"return": {"absent": true}`. Each ordered clause
+has `nodes`, exactly one of `return` or `tailcall`, and optional `patterns`.
+Define a call card with `{id, call, inputs}` and bind to its `value` output.
+An optional `label` sets a card's display name. Legacy `stream-pipeline/1`
+files keep their top-level `nodes` and can still be imported and run.
+
+Entry, pipeline, parameter, field, alias, and record names follow
+`[A-Za-z_][A-Za-z0-9_-]*`. Record names can use up to 20 characters and
+the other declaration names can use up to 63. Card IDs and display labels
+follow the same rules as in version 1.
+
+Bindings use `{type, value}` for a literal, `{node, output}` for a card
+output, or `{var}` inside a clause for a parameter or pattern alias.
+Construct named records in the graph with `record.make`. Set its `type`
+to a name such as `record<sample>` and bind each named field input. A schema
+field with `optional: true` may be absent. Record schemas can use other
+named records in acyclic definitions. The `record.get` card uses the same
+`type` plus a `field` setting, takes a `record` input, and emits the field
+on `value`. A record pattern
+can bind fields directly using `{"tag":"record","fields":{"field":"alias"}}`.
+
+Parameters use `mode: "required"` by default. Required inputs support wildcard,
+boolean `true` and `false`, array `empty` and `cons`, and `record`
+patterns according to their type. Use `head` and `tail` aliases on `cons`
+to name its parts. An input with `mode: "optional"` admits `present` or
+`absent`. An input with `mode: "outcome"` also admits `failed`. Use
+`bind` on `present` or `failed` to name the value or diagnostic. A
+pattern omitted for a parameter acts as a wildcard.
+
+The following excerpt takes the last number in an array, using the initial
+accumulator when the array is empty. A call card can combine the result with
+other typed outputs. [Synthetic demo](../examples/synthetic-v2.flow.json)
+
+```json
+{
+  "inputs": {"items": {"type": "u64[]"}, "current": {"type": "u64"}},
+  "result": {"type": "u64"},
+  "decreases": "items",
+  "clauses": [
+    {
+      "patterns": {"items": {"tag": "empty"}},
+      "nodes": [],
+      "return": {"var": "current"}
+    },
+    {
+      "patterns": {"items": {"tag": "cons", "head": "first", "tail": "rest"}},
+      "nodes": [],
+      "tailcall": {
+        "pipeline": "last_sample",
+        "inputs": {"items": {"var": "rest"}, "current": {"var": "first"}}
+      }
+    }
+  ]
+}
+```
 
 ## Runtime
 
-Validation resolves names, types, indexed input slots, and topology. It runs
-pure startup callbacks for constants and layouts and prepares card state,
-including compiled XPath expressions and VMF schemas. The open phase acquires
-I/O after successful validation. Source cards are polled in round-robin order.
-Each complete result receives a monotonically increasing internal ID within
-the run. The scheduler traverses the DAG once per event. All predecessors
-therefore settle before a card runs. The event starts with other sources
-absent and event-local intermediate results are discarded before the next
-poll. Startup values are retained across events.
+Validation resolves names, types, indexed input slots, patterns, and
+dependencies across the entry graph and every clause. It runs pure startup
+callbacks for constants and layouts and prepares card state, including
+compiled XPath expressions and VMF schemas. The open phase acquires I/O after
+successful validation. Starting from the editor runs a snapshot of the saved
+project.
 
-JSON-backed spans keep primitive, array, and structured values inspectable at
-the ABI boundary. The runner saves exact integers and exact bit counts. This
-adds copying and parsing cost for a single-event prototype. The browser
-preserves large integer tokens on import and export.
+One event is a complete message emitted by one source, such as a file, a
+UDP datagram, or a complete TAK message. The runner polls sources in
+round-robin order and gives each event a monotonically increasing internal
+ID within that run. Two messages with the same CoT UID have distinct event
+IDs. Other sources start absent for that event. Each graph runs in dependency
+order, so a join runs after all its connected inputs settle. The runner
+discards event-local values before polling again and retains startup values
+across events.
+
+An optional binding accepts absence. A failed input blocks ordinary
+dependents while an independent branch can still complete. A call can
+inspect failed inputs through an outcome parameter and recover by selecting an
+explicit `failed` clause that produces a present result. The original
+diagnostic remains in the event history. A failure that reaches an affected
+graph output or sink without recovery leaves the event failed.
 
 TAK server ingress embeds Gateway revision `534e225` as a client of the
 configured TAK server. Gateway owns TLS session framing and CoT
 normalization. All CoT consumers use its CoT pin, `a216ae3`. Gateway sends
 complete XML documents through an ephemeral UDP handoff bound to loopback.
 The handoff uses standard UDP datagram size limits. The runner's UDP and file
-adapters use complete records. TCP, named pipe cards, and nested loop graphs
-are outside this prototype.
+adapters use complete records. Transport cards cover files, UDP, IPv4
+multicast, and the embedded TAK client for this prototype.
 
 XML source text is parsed without network access, external resources, or DTDs.
 The pinned libxml2 uses a per-parser deny-all resource loader. Builds with
@@ -92,15 +215,42 @@ the same assembly and resolve edition-specific wire identities with the VMF
 authoring API. Its decoder walks the native field and repeat events to recover
 the complete typed values.
 
+## Synthetic example
+
+Import `examples/synthetic-v2.flow.json` in the editor and inspect the
+`extract_sample` pipeline for field-specific XPath cards. The entry passes
+the result as one typed sample record to `build_payload`. That pipeline
+counts the sample array, calls `last_sample` for the second wire occurrence,
+and joins all field assignments. The entry encodes the returned payload for
+C and D and sends the datagrams to loopback ports 42021 and 42022.
+
+The named-pipelines acceptance scenario reloads the same project with a UDP
+source and ephemeral receiver ports. Three input messages share a CoT UID.
+The first has code 17. The second omits the code, and the `recover_code`
+pipeline returns 23. The third supplies note `XYZ` and a malformed code
+that the failed clause replaces with 31. The check decodes both datagrams
+per event and compares their message identities, repeated samples, optional
+note, five bits, and octet tag.
+
 [designer]: https://learn.microsoft.com/power-automate/flows-designer
 [picker]: https://learn.microsoft.com/en-us/troubleshoot/power-platform/power-automate/flow-creation/dynamic-content-picker-missing-dynamic-content-from-previous-steps
-[qpwgraph]: https://github.com/rncbc/qpwgraph/blob/main/docs/qpwgraph-user_manual.md
-[pipewire]: https://docs.pipewire.org/page_scheduling.html
+[qpwgraph]: https://github.com/rncbc/qpwgraph/blob/main/docs/qpwgraph-user_manual.md#ports
+[pipewire]: https://docs.pipewire.org/page_objects_design.html
+[child-flows]: https://learn.microsoft.com/en-us/power-automate/create-child-flows
 [run-after]: https://learn.microsoft.com/en-us/power-automate/guidance/coding-guidelines/error-handling
 [gst-plugin]: https://gstreamer.freedesktop.org/documentation/plugin-development/basics/boiler.html
 [gst-static]: https://gstreamer.freedesktop.org/documentation/application-development/appendix/compiling.html
 [gst-pads]: https://gstreamer.freedesktop.org/documentation/plugin-development/basics/pads.html
+[gst-refcount]: https://gstreamer.freedesktop.org/documentation/additional/design/MT-refcounting.html
 [sqlite-extension]: https://www.sqlite.org/loadext.html
 [sqlite-function]: https://sqlite.org/appfunc.html
+[sqlite-value]: https://www.sqlite.org/c3ref/value.html
 [lv2]: https://lv2plug.in/c/html/group__lv2core.html
+[plugin-api]: ../include/stream_pipeline/plugin.h
+[haskell-declarations]: https://www.haskell.org/onlinereport/haskell2010/haskellch4.html
+[haskell-io]: https://www.haskell.org/onlinereport/haskell2010/haskellch7.html
+[maranget]: https://www.cambridge.org/core/journals/journal-of-functional-programming/article/warnings-for-pattern-matching/3165B75113781E2431E3856972940347
+[lean]: https://lean-lang.org/doc/reference/latest/Definitions/Recursive-Definitions/
+[scheme]: https://people.csail.mit.edu/jaffer/r5rs/Proper-tail-recursion.html
+[applicative]: https://www.staff.city.ac.uk/~ross/papers/Applicative.html
 [libxml]: https://gnome.pages.gitlab.gnome.org/libxml2/html/parser_8h.html

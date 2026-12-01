@@ -28,6 +28,10 @@ static void report(void *, const sp_outcome *outcome)
 	yyjson_mut_obj_add_uint(doc, obj, "event", outcome->id);
 	yyjson_mut_obj_add_str(doc, obj, "node", outcome->node);
 	yyjson_mut_obj_add_str(doc, obj, "status", outcome->status);
+	if (outcome->pipeline)
+		yyjson_mut_obj_add_str(doc, obj, "pipeline", outcome->pipeline);
+	if (outcome->clause)
+		yyjson_mut_obj_add_uint(doc, obj, "clause", outcome->clause);
 	if (*outcome->diagnostic)
 		yyjson_mut_obj_add_str(
 			doc, obj, "diagnostic", outcome->diagnostic);

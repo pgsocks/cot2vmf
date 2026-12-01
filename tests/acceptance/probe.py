@@ -14,6 +14,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "examples" / "synthetic.xml"
 SYNTHETIC = ROOT / "examples" / "synthetic.flow.json"
+SYNTHETIC_V2 = ROOT / "examples" / "synthetic-v2.flow.json"
 TIMEOUT = 8
 HOST = "127.0.0.1"
 
@@ -126,18 +127,17 @@ def verify_pdu(runner, root, layout, profile, packet, code=17, note=None):
     assert expected == actual, actual
 
 
-def fixture_nodes(sink_c, sink_d):
-    nodes = json.loads(SYNTHETIC.read_text())["nodes"]
+def set_output_ports(nodes, sink_c, sink_d):
     for node in nodes:
         if node["id"] in ("send-c", "send-d"):
             socket_ = sink_c if node["id"] == "send-c" else sink_d
             node["settings"]["port"] = socket_.getsockname()[1]
-    return nodes
 
 
 def translate(runner, root, udp=False):
     with bound_udp() as sink_c, bound_udp() as sink_d, bound_udp() as sender:
-        nodes = fixture_nodes(sink_c, sink_d)
+        nodes = json.loads(SYNTHETIC.read_text())["nodes"]
+        set_output_ports(nodes, sink_c, sink_d)
         layout = next(n for n in nodes if n["id"] == "layout")
         if udp:
             with bound_udp() as reservation:
@@ -161,6 +161,51 @@ def translate(runner, root, udp=False):
                        row["status"] == "ok" for row in events), events
             for profile, sink in [("C", sink_c), ("D", sink_d)]:
                 verify_pdu(runner, root, layout, profile, sink.recv(65507), code, note)
+
+
+def named_pipelines(runner, root):
+    project = json.loads(SYNTHETIC_V2.read_text())
+    nodes = project["entry"]["nodes"]
+    layout = next(node for node in nodes if node["id"] == "layout")
+
+    with bound_udp() as sink_c, bound_udp() as sink_d, bound_udp() as sender:
+        with bound_udp() as reservation:
+            port = reservation.getsockname()[1]
+        nodes[0] = card("source", "udp.receive", {"address": HOST, "port": port})
+        set_output_ports(nodes, sink_c, sink_d)
+        path = root / "named-pipelines.json"
+        path.write_text(json.dumps(project))
+        run(runner, "validate", path)
+        with active(runner, path, "--events", "3") as proc:
+            wait_udp(proc, HOST, port)
+            first = FIXTURE.read_bytes()
+            udp_send(sender, first, port)
+            udp_send(sender, first.replace(b' code="17"', b""), port)
+            udp_send(sender, first.replace(b'code="17"', b'code="invalid"')
+                     .replace(b'count="2"', b'count="2" note="XYZ"'), port)
+            events = complete(proc)
+
+        assert any(row["event"] == 3 and row.get("pipeline") == "extract_sample" and
+                   row["node"] == "code-cast" and row["status"] == "error" and
+                   row.get("diagnostic") for row in events), events
+        expected = [(17, None), (23, None), (31, "XYZ")]
+        for event, (code, note) in enumerate(expected, 1):
+            assert any(row["event"] == event and row.get("pipeline") == "main" and
+                       row["node"] == "payload" and
+                       row["status"] == "ok" for row in events), events
+            for profile, sink in [("C", sink_c), ("D", sink_d)]:
+                verify_pdu(runner, root, layout, profile, sink.recv(65507), code, note)
+
+    bad = root / "nondecreasing-pipeline.json"
+    recursive = project["pipelines"]["last_sample"]["clauses"][1]
+    recursive["tailcall"]["inputs"]["items"] = {"var": "items"}
+    bad.write_text(json.dumps(project))
+    try:
+        run(runner, "validate", bad)
+    except subprocess.CalledProcessError as failure:
+        assert "must pass the matched tail" in failure.stderr, failure.stderr
+    else:
+        raise AssertionError("accepted a recursive call with an unchanged array")
 
 
 def multicast(runner, root):
@@ -271,6 +316,7 @@ def main():
         cases = {
             "file": lambda: translate(runner, root),
             "udp": lambda: translate(runner, root, udp=True),
+            "named-pipelines": lambda: named_pipelines(runner, root),
             "multicast": lambda: multicast(runner, root),
             "tak-xml": lambda: tak(runner, root, encoder, protobuf=False),
             "tak-protobuf": lambda: tak(runner, root, encoder, protobuf=True),

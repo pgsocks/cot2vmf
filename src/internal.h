@@ -28,6 +28,8 @@ struct sp_outcome {
 	const char *status;
 	const char *diagnostic;
 	const char *label; /* Optional snapshot display name. */
+	const char *pipeline;
+	size_t clause; /* One-based, or zero for entry. */
 };
 
 typedef void (*sp_report)(void *user, const sp_outcome *outcome);
@@ -40,6 +42,8 @@ bool sp_type(const char *type);
 bool sp_literal(const char *type, yyjson_val *value);
 bool sp_matches(const char *type, const char *actual);
 bool sp_item_type(const char *array, char *out, size_t capacity);
+bool sp_callable(const sp_action *action);
+sp_value *sp_array_tail(const sp_value *value);
 sp_status sp_emit_owned(
 	sp_emit emit, void *context, size_t port, sp_value *value);
 sp_value *sp_make_builtin_object(
@@ -68,6 +72,7 @@ sp_status sp_register(
 sp_status sp_builtin_register(const sp_host_v2 *host);
 sp_status sp_io_register(const sp_host_v2 *host);
 sp_status sp_xml_register(const sp_host_v2 *host);
+bool sp_vmf_requires_layout(const sp_action *action);
 sp_status sp_vmf_register(const sp_host_v2 *host);
 
 sp_status sp_registry_init(

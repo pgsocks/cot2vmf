@@ -7,6 +7,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+bool sp_callable(const sp_action *action)
+{
+	return !(action->flags & SP_SOURCE) && !action->open &&
+	       action->output_count;
+}
+
 static bool port_type(const char *type, bool input)
 {
 	return type && (sp_type(type) || !strcmp(type, "$type") ||
@@ -145,6 +151,8 @@ char *sp_catalog(const sp_registry *registry)
 			doc, obj, "source", action->flags & SP_SOURCE);
 		yyjson_mut_obj_add_bool(
 			doc, obj, "startup", action->flags & SP_STARTUP);
+		yyjson_mut_obj_add_bool(
+			doc, obj, "callable", sp_callable(action));
 		catalog_ports(doc, yyjson_mut_obj_add_arr(doc, obj, "inputs"),
 			action->inputs, action->input_count);
 		catalog_ports(doc, yyjson_mut_obj_add_arr(doc, obj, "outputs"),

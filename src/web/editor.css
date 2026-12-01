@@ -101,7 +101,7 @@ aside { background: var(--panel); padding: 16px; overflow: auto; }
 #inspector > label { margin-top: 10px; }
 #inspector input, #inspector select, #inspector textarea { width: 100%; min-width: 0; }
 #inspector textarea { min-height: 56px; resize: vertical; font-family: var(--mono); }
-#inspector [aria-invalid="true"] { border-color: var(--error); }
+#inspector [aria-invalid="true"], #inspector input:invalid { border-color: var(--error); }
 .config-heading, .element-head { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
 .config-heading button, .element-head button, .layout-tools button { font-size: 11px; }
 .input-row, .element { border: 1px solid var(--border); border-radius: 6px; padding: 7px; display: grid; gap: 7px; }
@@ -126,3 +126,23 @@ td[data-status="error"] { color: var(--error); }
 	.library { max-height: 440px; }
 	#board { max-height: 420px; }
 }
+
+#project { display: grid; gap: 5px; border-bottom: 1px solid var(--border); padding-bottom: 14px; margin-bottom: 12px; }
+#project[hidden], #clause-tools[hidden] { display: none; }
+#project h3 { font-size: 12px; color: var(--faint); margin-top: 8px; }
+#project button { text-align: left; overflow-wrap: anywhere; }
+#project .name-form button { font-size: 12px; }
+.name-form { display: grid; gap: 4px; margin: 7px 0; }
+.name-form label { display: grid; min-width: 0; font-size: 12px; color: var(--faint); }
+.name-form input { width: 100%; min-width: 0; }
+button[aria-current="true"] { border-color: var(--accent); color: var(--accent); }
+#clause-tools { display: flex; flex-wrap: wrap; gap: 5px; padding: 7px 15px; border-bottom: 1px solid var(--border); }
+#clause-tools button { font-size: 12px; }
+#inspector .input-row + .input-row { margin-top: 7px; }
+.outcome-location { display: block; }
+.parameters { border: 1px solid var(--border); border-inline-start-width: 3px; border-radius: 6px; }
+.parameters, .terminal { border-inline-start-color: #f1cd8e; }
+.parameters b, .terminal { font-weight: 650; }
+.parameters b, .terminal > span:first-of-type { margin-top: 4px; }
+.clause-result { display: grid; gap: 6px; }
+.clause-result h3 { margin-bottom: 2px; }

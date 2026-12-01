@@ -5,6 +5,9 @@ Feature: Run a typed stream pipeline
   Scenario: Repeated CoT UIDs produce independently correlated UDP events
     Then the "udp" pipeline check succeeds
 
+  Scenario: Match outcomes and tail-call named pipelines in a typed CoT to VMF project
+    Then the "named-pipelines" pipeline check succeeds
+
   Scenario: Join an IPv4 multicast group and deliver a single message
     Then the "multicast" pipeline check succeeds
 

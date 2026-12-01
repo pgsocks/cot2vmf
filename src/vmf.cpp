@@ -196,8 +196,8 @@ static sp_status field_value(void *state, uint64_t, const sp_value *const *in,
 static sp_status codec_prepare(void **, sp_settings, const sp_value *const *in,
 	size_t, sp_diagnostic *diag)
 {
-	if (!layout_schema(in[0]))
-		return sp_fail(diag, "layout must bind at startup");
+	if (in[0] && !layout_schema(in[0]))
+		return sp_fail(diag, "invalid VMF layout object");
 	return SP_OK;
 }
 
@@ -756,6 +756,12 @@ static const sp_action actions[] = {
 		codec_prepare, nullptr, encode_d, nullptr},
 	{"vmf.decode", "Decode VMF", decode_in, 2, json, 1, profile, 1, 0,
 		decode_prepare, nullptr, decode, free}};
+
+bool sp_vmf_requires_layout(const sp_action *action)
+{
+	return action->prepare == codec_prepare ||
+	       action->prepare == decode_prepare;
+}
 
 sp_status sp_vmf_register(const sp_host_v2 *host)
 {

@@ -25,6 +25,8 @@ struct recorded {
 	char label[SP_LABEL_LIMIT + 1];
 	char status[24];
 	char diagnostic[256];
+	char pipeline[64];
+	size_t clause;
 };
 
 struct server {
@@ -111,6 +113,9 @@ static void record(void *context, const sp_outcome *outcome)
 	pthread_mutex_lock(&web->status_lock);
 	recorded *entry = web->recent + web->next;
 	entry->id = outcome->id;
+	entry->clause = outcome->clause;
+	snprintf(entry->pipeline, sizeof(entry->pipeline), "%s",
+		outcome->pipeline ? outcome->pipeline : "");
 	snprintf(entry->node, sizeof(entry->node), "%s", outcome->node);
 	snprintf(entry->label, sizeof(entry->label), "%s",
 		outcome->label ? outcome->label : "");
@@ -215,6 +220,12 @@ static int send_status(mg_connection *conn, server *web)
 			yyjson_mut_obj_add_strcpy(
 				doc, row, "label", entry->label);
 		yyjson_mut_obj_add_strcpy(doc, row, "status", entry->status);
+		if (*entry->pipeline)
+			yyjson_mut_obj_add_strcpy(
+				doc, row, "pipeline", entry->pipeline);
+		if (entry->clause)
+			yyjson_mut_obj_add_uint(
+				doc, row, "clause", entry->clause);
 		yyjson_mut_obj_add_strcpy(
 			doc, row, "diagnostic", entry->diagnostic);
 	}
