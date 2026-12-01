@@ -45,11 +45,14 @@
 			<p>Select a card to edit its settings and connections.</p>
 		</aside>
 	</main>
-	<section class="monitor" aria-label="Recent outcomes">
-		<div class="workspace-title"><h2>Recent outcomes</h2><span id="run-diagnostic"></span></div>
-		<div class="monitor-scroll">
+	<section class="monitor" aria-label="Event log">
+		<div class="monitor-controls">
+			<button id="monitor-toggle" type="button" aria-expanded="true" aria-controls="monitor-scroll" aria-label="Hide event log" title="Hide event log"></button>
+			<span id="run-diagnostic"></span>
+		</div>
+		<div id="monitor-scroll" class="monitor-scroll">
 			<table>
-				<thead><tr><th>Event</th><th>Card</th><th>Outcome</th><th>Diagnostic</th></tr></thead>
+				<thead><tr><th scope="col">Event</th><th scope="col">Card</th><th scope="col">Outcome</th><th scope="col">Diagnostic</th></tr></thead>
 				<tbody id="outcomes"></tbody>
 			</table>
 		</div>

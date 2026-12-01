@@ -289,12 +289,17 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await expect(cardTile(numberPath)).toContainText("Select XPath");
 		await name.fill("Unsaved name");
 		await setting("expression", "/event/@does_not_exist");
+		const log = page.getByRole("region", {name: "Event log"});
+		await log.getByRole("button", {name: "Hide event log"}).click();
+		await expect(log.getByRole("table")).toBeHidden();
 		await page.getByRole("button", {name: "Start saved flow", exact: true}).click();
 		await expect(page.locator("#state")).toHaveText("Running");
 		const xml = await fs.readFile(path.join(root, "examples/synthetic.xml"));
 		const guiDatagrams = Promise.all([packet(sinkC), packet(sinkD)]);
 		await send(sender, xml, sourcePort);
 		const gui = await guiDatagrams;
+		await log.getByRole("button", {name: "Show event log"}).click();
+		await expect(log.getByRole("columnheader", {name: "Event"})).toBeVisible();
 		await expect(page.locator("#outcomes").getByText("absent", {exact: true}).first()).toBeVisible();
 		const savedOutcome = page.getByRole("cell", {name: `Extract code (${numberPath})`, exact: true});
 		await expect(savedOutcome).toBeVisible();

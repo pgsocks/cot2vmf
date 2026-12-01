@@ -1066,6 +1066,15 @@ async function init() {
 	try { openFlow(await api("flow")); notice("Ready"); }
 	catch (error) { render(); notice(error.message, true); }
 	byId("filter").addEventListener("input", refreshPalette);
+	byId("monitor-toggle").addEventListener("click", event => {
+		const toggle = event.currentTarget;
+		const log = byId("monitor-scroll");
+		log.hidden = !log.hidden;
+		const label = log.hidden ? "Show event log" : "Hide event log";
+		toggle.setAttribute("aria-expanded", String(!log.hidden));
+		toggle.setAttribute("aria-label", label);
+		toggle.title = label;
+	});
 	byId("import").addEventListener("click", () => byId("file").click());
 	byId("file").addEventListener("change", async event => {
 		try {
