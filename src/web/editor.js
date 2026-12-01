@@ -16,6 +16,12 @@ const button = (label, fn, name) => {
 };
 const identifierPattern = "[A-Za-z_][A-Za-z0-9_\\-]*";
 const settingTypes = ["bool", "i64", "u64", "f64", "text", "xml", "octets", "bits", "json"];
+const integerBounds = {
+	i64: [-(1n << 63n), (1n << 63n) - 1n],
+	u64: [0n, (1n << 64n) - 1n],
+};
+const decimalInteger = /^-?\d+$/;
+const numericType = type => type === "f64" || Object.hasOwn(integerBounds, type);
 const groups = {core: "Logic", array: "Arrays", file: "Files", udp: "UDP",
 	multicast: "Multicast", tak: "TAK", cot: "CoT", xml: "XML", json: "JSON",
 	vmf: "VMF", "vmf.field": "VMF Fields", call: "Pipelines", record: "Records"};
@@ -36,7 +42,7 @@ const empty = () => ({format: "stream-pipeline/2", entry: {name: "main", nodes: 
 	records: {}, pipelines: {}});
 const parse = text => JSON.parse(text, (_, value, context) =>
 	typeof value === "number" && !Number.isSafeInteger(value) &&
-	context && /^-?\d+$/.test(context.source) ? JSON.rawJSON(context.source) : value);
+	context && decimalInteger.test(context.source) ? JSON.rawJSON(context.source) : value);
 const pretty = value => JSON.stringify(value, null, 2);
 const concrete = (type, card) => type.startsWith("$type") ?
 	(card?.settings?.type || "?") + type.slice(5) : type;
@@ -362,18 +368,91 @@ function picker(parent, title, values, value, choose) {
 	return labeled(parent, title, select);
 }
 
-function field(parent, title, key, type, value, change) {
+function readNumber(type, text) {
+	if (type === "f64" && !Number.isFinite(Number(text))) throw Error("Expected a finite number");
+	if (!decimalInteger.test(text)) {
+		if (type === "f64") return Number(text);
+		throw Error("Expected a whole number");
+	}
+	const integer = BigInt(text);
+	const bounds = integerBounds[type];
+	if (bounds && (integer < bounds[0] || integer > bounds[1]))
+		throw Error("Number outside the supported range");
+	return parse(String(integer));
+}
+
+function occurrenceInput(parent, title, key, value, change) {
+	const group = element("fieldset", undefined, "number-array");
+	group.append(element("legend", title));
+	const items = Array.isArray(value) ? value.slice() : [];
+	const redraw = () => { change(items.slice()); edit(); render(); };
+	items.forEach((item, index) => {
+		const row = element("div", undefined, "number-array-item");
+		const label = `${title} item ${index + 1}`;
+		field(row, label, `${key}.${index}`, "u64", item, next => {
+			items[index] = next;
+			change(items.slice());
+		}, true);
+		row.append(button("Remove", () => {
+			for (let i = index; i < items.length; ++i) {
+				const next = drafts.get(`${key}.${i + 1}`);
+				if (next === undefined) drafts.delete(`${key}.${i}`);
+				else drafts.set(`${key}.${i}`, next);
+			}
+			items.splice(index, 1);
+			redraw();
+		}, `Remove ${label}`));
+		group.append(row);
+	});
+	group.append(button("Add item", () => { items.push(0); redraw(); }, `Add ${title} item`));
+	parent.append(group);
+	return group;
+}
+
+function field(parent, title, key, type, value, change, required = false) {
 	const isText = type === "text" || type === "xml";
+	const isNumber = numericType(type);
 	const multiline = type === "json" || type === "bits" || type.endsWith("[]");
 	const input = element(multiline ? "textarea" : "input");
+	const bounds = isNumber && integerBounds[type];
+	const updateStepping = () => {
+		// Native stepping uses floats. Preserve exact large integers during edits.
+		if (bounds) input.toggleAttribute("data-exact-integer",
+			Math.abs(Number(input.value)) >= Number.MAX_SAFE_INTEGER);
+	};
+	if (isNumber) {
+		input.type = "number";
+		input.inputMode = type === "u64" ? "numeric" : "decimal";
+		input.step = bounds ? "1" : "any";
+		input.required = required;
+		if (bounds) {
+			input.min = String(bounds[0]);
+			input.max = String(bounds[1]);
+			input.addEventListener("keydown", event => {
+				if (!input.hasAttribute("data-exact-integer") ||
+					(event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+				event.preventDefault();
+				if (!decimalInteger.test(input.value)) return;
+				const next = BigInt(input.value) + (event.key === "ArrowUp" ? 1n : -1n);
+				if (next < bounds[0] || next > bounds[1]) return;
+				input.value = String(next);
+				input.dispatchEvent(new Event("input"));
+			});
+		}
+	}
 	input.value = drafts.get(key) ?? (value === undefined ? "" :
 		isText || type === "octets" ? value : pretty(value));
+	updateStepping();
 	if (drafts.has(key)) input.setAttribute("aria-invalid", "true");
 	input.addEventListener("input", () => {
 		edit();
+		updateStepping();
 		try {
 			const text = input.value;
+			if (isNumber && (input.validity.badInput || (required && !text)))
+				throw Error("Expected a number");
 			const val = !text && !isText ? undefined :
+				isNumber ? readNumber(type, text) :
 				isText || type === "octets" ? text : parse(text);
 			change(val);
 			drafts.delete(key);
@@ -419,8 +498,12 @@ function addSetting(form, card, setting) {
 			next => { setEntry(card.settings, key, next || undefined); edit(); });
 		return;
 	}
-	field(form, key, draftKey(card.id + ".settings." + key), setting.type, value,
-		next => setEntry(card.settings, key, next));
+	const draft = draftKey(card.id + ".settings." + key);
+	const change = next => setEntry(card.settings, key, next);
+	if (key === "occurrence" && setting.type === "u64[]")
+		occurrenceInput(form, key, draft, value, change);
+	else
+		field(form, key, draft, setting.type, value, change);
 }
 
 function defaultLiteral(type) {
@@ -1055,7 +1138,7 @@ function openFlow(value) {
 }
 
 function flowText() {
-	if (drafts.size) throw Error("Complete the highlighted JSON values first");
+	if (drafts.size) throw Error("Complete the highlighted values first");
 	return pretty(flow) + "\n";
 }
 

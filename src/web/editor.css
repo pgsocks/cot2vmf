@@ -102,6 +102,12 @@ aside { background: var(--panel); padding: 16px; overflow: auto; }
 #inspector input, #inspector select, #inspector textarea { width: 100%; min-width: 0; }
 #inspector textarea { min-height: 56px; resize: vertical; font-family: var(--mono); }
 #inspector [aria-invalid="true"], #inspector input:invalid { border-color: var(--error); }
+#inspector input[data-exact-integer] { appearance: textfield; }
+#inspector input[data-exact-integer]::-webkit-inner-spin-button { appearance: none; }
+.number-array { display: grid; gap: 6px; min-width: 0; margin: 0; border: 1px solid var(--border); border-radius: 6px; }
+.number-array legend { color: var(--faint); font-size: 12px; }
+.number-array-item { display: flex; gap: 6px; align-items: end; }
+.number-array-item label { flex: 1; }
 .config-heading, .element-head { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
 .config-heading button, .element-head button, .layout-tools button { font-size: 11px; }
 .input-row, .element { border: 1px solid var(--border); border-radius: 6px; padding: 7px; display: grid; gap: 7px; }

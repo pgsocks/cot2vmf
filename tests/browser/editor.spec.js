@@ -163,6 +163,9 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await page.getByRole("button", {name: "Validate", exact: true}).click();
 		await expect(notice).toContainText("missing setting");
 		await setting("address", host);
+		const portInput = config.getByRole("spinbutton", {name: "port", exact: true});
+		await expect(portInput).toHaveAttribute("min", "0");
+		await expect(portInput).toHaveAttribute("step", "1");
 		await setting("port", sourcePort);
 		const cot = await add("Normalize TAK datagram");
 		await connect("data", source, "data");
@@ -174,7 +177,7 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await config.getByRole("button", {name: "Add field", exact: true}).click();
 		const first = config.locator(".element").first();
 		await first.getByLabel("Field key").fill("code");
-		await first.getByLabel("Width in bits").fill("6");
+		await first.getByRole("spinbutton", {name: "Width in bits"}).fill("6");
 		await config.getByRole("button", {name: "Add field", exact: true}).click();
 		const second = config.locator(".element").nth(1);
 		await second.getByLabel("Field key").fill("note");
@@ -189,7 +192,7 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await third.getByLabel("Wire type").selectOption("bits");
 		await third.getByLabel("Width in bits").fill("5");
 		await third.getByRole("button", {name: "Wrap fixed repeat", exact: true}).click();
-		await third.getByLabel("count", {exact: true}).fill("2");
+		await third.getByRole("spinbutton", {name: "count", exact: true}).fill("2");
 
 		const numberPath = await add("Select XPath");
 		await setting("expression", "/event/detail/sample/@code");
@@ -223,7 +226,14 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		for (const [index, hex] of ["0a", "1f"].entries()) {
 			flags.push(await add("Bit Field"));
 			await setting("key", "flag");
-			await setting("occurrence", JSON.stringify([index]));
+			const append = config.getByRole("button", {name: "Add occurrence item", exact: true});
+			await append.click();
+			await config.getByRole("spinbutton", {name: "occurrence item 1", exact: true}).fill(String(index));
+			if (index === 1) {
+				await append.click();
+				await config.getByRole("button", {name: "Remove occurrence item 2", exact: true}).click();
+				await expect(config.getByRole("spinbutton", {name: "occurrence item 2", exact: true})).toHaveCount(0);
+			}
 			await choose("value binding", "literal");
 			await setting("value literal", JSON.stringify({hex, count: 5}));
 		}
@@ -251,10 +261,32 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 			await setting("port", socket.address().port);
 			await connect("data", encoding, "data");
 		}
-		await add("Constant");
+		const unsigned = await add("Constant");
 		await choose("type", "u64");
 		await choose("value binding", "literal");
-		await setting("value literal", "18446744073709551615");
+		const literal = config.getByRole("spinbutton", {name: "value literal", exact: true});
+		for (const invalid of ["1.5", "18446744073709551616"]) {
+			await literal.fill(invalid);
+			await expect(literal).toHaveAttribute("aria-invalid", "true");
+		}
+		await literal.fill("18446744073709551615");
+		await literal.press("ArrowDown");
+		await expect(literal).toHaveValue("18446744073709551614");
+		await literal.press("ArrowUp");
+		await expect(literal).toHaveValue("18446744073709551615");
+		const signed = await add("Constant");
+		await choose("type", "i64");
+		await choose("value binding", "literal");
+		await expect(literal).toHaveAttribute("step", "1");
+		await literal.fill("-9223372036854775808");
+		await add("Constant");
+		await choose("type", "f64");
+		await choose("value binding", "literal");
+		await expect(literal).toHaveAttribute("step", "any");
+		await literal.fill("9007199254740993");
+		await page.getByRole("button", {name: "Validate", exact: true}).click();
+		await expect(notice).toContainText(/invalid typed literal|Complete the highlighted/);
+		await literal.fill("-0.125");
 		await page.getByRole("button", {name: "Validate", exact: true}).click();
 		await expect(notice).toHaveText("Valid flow");
 		await page.getByRole("button", {name: "Save flow", exact: true}).click();
@@ -262,6 +294,8 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 
 		const savedText = await fs.readFile(target, "utf8");
 		expect(savedText).toContain("18446744073709551615");
+		expect(savedText).toContain("-9223372036854775808");
+		expect(savedText).toContain("-0.125");
 		const saved = JSON.parse(savedText);
 		expect(saved.format).toBe("stream-pipeline/1");
 		expect(saved.nodes.find(card => card.id === legacyField.id)).toEqual({...legacyField, inputs: {}});
@@ -280,6 +314,10 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await page.reload();
 		await expect(page.getByRole("button", {name: "Configure " + payload, exact: true})).toBeVisible();
 		await expect(cardTile(numberPath)).toContainText("Extract code");
+		for (const [id, value] of [[unsigned, "18446744073709551615"], [signed, "-9223372036854775808"]]) {
+			await cardTile(id).press("Enter");
+			await expect(literal).toHaveValue(value);
+		}
 		await page.locator("#file").setInputFiles(exported);
 		await expect(notice).toContainText("Imported flow");
 		await expect(cardTile(numberPath)).toContainText("Extract code");
