@@ -31,7 +31,8 @@ let lastStatus;
 const drafts = new Map();
 const clauseIds = new WeakMap();
 let nextClauseId = 0;
-const empty = () => ({format: "stream-pipeline/1", nodes: []});
+const empty = () => ({format: "stream-pipeline/2", entry: {name: "main", nodes: []},
+	records: {}, pipelines: {}});
 const parse = text => JSON.parse(text, (_, value, context) =>
 	typeof value === "number" && !Number.isSafeInteger(value) &&
 	context && /^-?\d+$/.test(context.source) ? JSON.rawJSON(context.source) : value);
@@ -681,7 +682,6 @@ function projectNavigation() {
 	const pipeline = pipelineHere();
 	const showActions = view.kind !== "record" && (view.kind !== "pipeline" || Boolean(clauseHere()));
 	project.hidden = !v2();
-	byId("upgrade").hidden = v2();
 	byId("action-title").hidden = byId("filter").hidden = !showActions;
 	byId("scope-title").textContent = v2() ?
 		view.kind === "entry" ? `Entry · ${flow.entry.name}` :
@@ -1076,14 +1076,6 @@ async function init() {
 		} finally {
 			event.target.value = "";
 		}
-	});
-	runClick("upgrade", async () => {
-		if (v2()) return;
-		if (drafts.size) throw Error("Complete the highlighted JSON values first");
-		flow = {format: "stream-pipeline/2", entry: {name: "main", nodes: nodes()},
-			records: {}, pipelines: {}};
-		edit();
-		render();
 	});
 	runClick("export", async () => {
 		const link = element("a");

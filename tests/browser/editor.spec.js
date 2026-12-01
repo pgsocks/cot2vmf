@@ -117,6 +117,7 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-editor-"));
 	const target = path.join(dir, "saved.json");
+	await fs.writeFile(target, JSON.stringify({format: "stream-pipeline/1", nodes: []}));
 	const httpPort = await freeHttp();
 	const service = spawn(runner, ["serve", target, "--port", String(httpPort)],
 		{stdio: ["ignore", "ignore", "inherit"]});
@@ -247,6 +248,7 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		const savedText = await fs.readFile(target, "utf8");
 		expect(savedText).toContain("18446744073709551615");
 		const saved = JSON.parse(savedText);
+		expect(saved.format).toBe("stream-pipeline/1");
 		expect(saved.nodes.find(card => card.id === numberPath)).toMatchObject({
 			action: "xml.xpath", label: "Extract code", inputs: {xml: ref(valid, "xml")},
 		});
@@ -347,12 +349,11 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 			await testInfo.attach(name, {path: image, contentType: "image/png"});
 		};
 
+		await expect(page.getByRole("heading", {name: "Entry · main"})).toBeVisible();
 		const source = await add("Receive UDP");
 		await fill("Card name", "Receive synthetic CoT");
 		await fill("address", host);
 		await fill("port", sourcePort);
-		await click("Upgrade to v2");
-		await expect(page.getByRole("heading", {name: "Entry · main"})).toBeVisible();
 		await click("Edit entry name");
 		await fill("Entry name", "demo");
 		await click("Apply name");

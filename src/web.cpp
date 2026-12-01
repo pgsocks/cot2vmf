@@ -242,7 +242,9 @@ static int load_saved(mg_connection *conn, server *web)
 {
 	if (access(web->path, F_OK) && errno == ENOENT)
 		return send_json(conn, 200,
-			"{\"format\":\"stream-pipeline/1\",\"nodes\":[]}");
+			"{\"format\":\"stream-pipeline/2\","
+			"\"entry\":{\"name\":\"main\",\"nodes\":[]},"
+			"\"records\":{},\"pipelines\":{}}");
 	size_t size = 0;
 	sp_diagnostic diag = {};
 	char *text = sp_read_file(web->path, &size, &diag);
