@@ -311,14 +311,47 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 	}
 });
 
+test("open an empty saved flow as a blank project", async ({page}) => {
+	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-empty-"));
+	const target = path.join(dir, "saved.json");
+	await fs.writeFile(target, "");
+	const httpPort = await freeHttp();
+	const service = spawn(runner, ["serve", target, "--port", String(httpPort)],
+		{stdio: ["ignore", "ignore", "inherit"]});
+	try {
+		const url = `http://${host}:${httpPort}`;
+		await waitHttp(url, service);
+		const notice = page.getByRole("status");
+		const expectBlankFile = async contents => {
+			await expect(notice).toHaveText("Ready");
+			await expect(page.getByRole("heading", {name: "Entry · main"})).toBeVisible();
+			expect(await fs.readFile(target, "utf8")).toBe(contents);
+		};
+		await page.goto(url);
+		await expectBlankFile("");
+		const whitespace = " \t\r\n";
+		await fs.writeFile(target, whitespace);
+		await page.reload();
+		await expectBlankFile(whitespace);
+		await fs.writeFile(target, "{");
+		await page.reload();
+		await expect(notice).toHaveAttribute("data-error", "true");
+		expect(await fs.readFile(target, "utf8")).toBe("{");
+	} finally {
+		await stop(service);
+		await fs.rm(dir, {recursive: true, force: true});
+	}
+});
+
 test("author and run a typed project with a recursive pipeline", async ({page}, testInfo) => {
 	await page.setViewportSize({width: 1440, height: 1230});
 	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-project-"));
-	const target = path.join(dir, "saved.json");
+	const target = path.join(dir, "flow.json");
 	const httpPort = await freeHttp();
-	const service = spawn(runner, ["serve", target, "--port", String(httpPort)],
-		{stdio: ["ignore", "ignore", "inherit"]});
+	const service = spawn(path.resolve(runner), ["serve", "--port", String(httpPort)],
+		{cwd: dir, stdio: ["ignore", "ignore", "inherit"]});
 	const sinkC = await udp();
 	const sinkD = await udp();
 	const sender = await udp();
@@ -350,6 +383,7 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		};
 
 		await expect(page.getByRole("heading", {name: "Entry · main"})).toBeVisible();
+		await expect(fs.stat(target)).rejects.toMatchObject({code: "ENOENT"});
 		const source = await add("Receive UDP");
 		await fill("Card name", "Receive synthetic CoT");
 		await fill("address", host);

@@ -240,16 +240,19 @@ static int send_status(mg_connection *conn, server *web)
 
 static int load_saved(mg_connection *conn, server *web)
 {
+	static const char empty_project[] = "{\"format\":\"stream-pipeline/2\","
+		"\"entry\":{\"name\":\"main\",\"nodes\":[]},"
+		"\"records\":{},\"pipelines\":{}}";
 	if (access(web->path, F_OK) && errno == ENOENT)
-		return send_json(conn, 200,
-			"{\"format\":\"stream-pipeline/2\","
-			"\"entry\":{\"name\":\"main\",\"nodes\":[]},"
-			"\"records\":{},\"pipelines\":{}}");
+		return send_json(conn, 200, empty_project);
 	size_t size = 0;
 	sp_diagnostic diag = {};
 	char *text = sp_read_file(web->path, &size, &diag);
-	int code = text ? respond(conn, 200, "application/json", text, size)
-			: reply(conn, 500, diag.text);
+	if (!text)
+		return reply(conn, 500, diag.text);
+	int code = strspn(text, " \t\r\n") == size
+			   ? send_json(conn, 200, empty_project)
+			   : respond(conn, 200, "application/json", text, size);
 	free(text);
 	return code;
 }

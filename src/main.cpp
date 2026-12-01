@@ -57,7 +57,8 @@ static int usage()
 	      "catalog\n"
 	      "       stream-pipeline [OPTIONS] validate FLOW\n"
 	      "       stream-pipeline [OPTIONS] run FLOW [--events COUNT]\n"
-	      "       stream-pipeline [OPTIONS] serve FLOW [--port PORT]\n",
+	      "       stream-pipeline [OPTIONS] serve [FLOW] [--port PORT]\n"
+	      "       serve uses ./flow.json when FLOW is omitted.\n",
 		stderr);
 	return 2;
 }
@@ -87,7 +88,9 @@ int main(int argc, char **argv)
 	bool validate = !strcmp(command, "validate");
 	bool run = !strcmp(command, "run");
 	bool serve = !strcmp(command, "serve");
-	const char *path = index < argc ? argv[index++] : nullptr;
+	const char *path = nullptr;
+	if (index < argc && !(serve && !strcmp(argv[index], "--port")))
+		path = argv[index++];
 	uint64_t maximum = 0;
 	uint64_t port = 8061;
 	if (index + 2 == argc && run && !strcmp(argv[index], "--events") &&
@@ -97,7 +100,8 @@ int main(int argc, char **argv)
 		positive(argv[index + 1], &port) && port <= 65535)
 		index += 2;
 	if (index != argc || (catalog && path) ||
-		(!catalog && (!path || !(validate || run || serve))))
+		((validate || run) && !path) ||
+		!(catalog || validate || run || serve))
 		return usage();
 
 	struct sigaction signals = {};
@@ -120,7 +124,8 @@ int main(int argc, char **argv)
 		}
 		free(output);
 	} else if (status == SP_OK && serve) {
-		exit_code = sp_serve(&registry, path, port, &interrupted);
+		const char *saved = path ? path : "flow.json";
+		exit_code = sp_serve(&registry, saved, port, &interrupted);
 	} else if (status == SP_OK) {
 		size_t size = 0;
 		char *text = sp_read_file(path, &size, &diag);
