@@ -117,7 +117,8 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-editor-"));
 	const target = path.join(dir, "saved.json");
-	await fs.writeFile(target, JSON.stringify({format: "stream-pipeline/1", nodes: []}));
+	const legacyField = {id: "legacy-field", action: "vmf.field", settings: {key: "legacy", type: "text"}};
+	await fs.writeFile(target, JSON.stringify({format: "stream-pipeline/1", nodes: [legacyField]}));
 	const httpPort = await freeHttp();
 	const service = spawn(runner, ["serve", target, "--port", String(httpPort)],
 		{stdio: ["ignore", "ignore", "inherit"]});
@@ -143,6 +144,20 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		const cardTile = id => page.getByRole("button", {name: "Configure " + id, exact: true});
 		const notice = page.getByRole("status");
 		const sourcePort = await freeUdp();
+
+		const vmfFields = page.locator("#palette > section").filter({
+			has: page.getByRole("heading", {name: "VMF Fields", exact: true}),
+		});
+		await expect(vmfFields.getByRole("button")).toHaveCount(6);
+		for (const label of ["Boolean Field", "Unsigned Integer Field", "Signed Integer Field",
+			"Text Field", "Bit Field", "Octet Field"])
+			await expect(vmfFields.getByRole("button", {name: label, exact: true})).toBeVisible();
+		await expect(palette.getByRole("button", {name: "VMF Field", exact: true})).toHaveCount(0);
+		const search = palette.getByRole("searchbox");
+		await search.fill("VMF Field");
+		await expect(vmfFields.getByRole("button")).toHaveCount(6);
+		await search.clear();
+		await expect(config.getByLabel("type", {exact: true})).toHaveValue("text");
 
 		const source = await add("Receive UDP");
 		await page.getByRole("button", {name: "Validate", exact: true}).click();
@@ -192,22 +207,22 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		const binding = config.getByLabel("value binding", {exact: true});
 		await expect(binding).toHaveValue(JSON.stringify(ref(numberPath, "text")));
 		await expect(binding.locator("option:checked")).toContainText("Extract code");
-		const field = await add("VMF Field");
+		const field = await add("Unsigned Integer Field");
 		await setting("key", "code");
-		await choose("type", "u64");
+		await expect(config.getByLabel("type", {exact: true})).toHaveCount(0);
+		await expect(config.getByLabel("value binding", {exact: true}).locator("option"))
+			.toHaveText(["Unbound", "Typed literal", `${cast} → value (u64)`]);
 		await connect("value", cast, "value");
 		const optionalPath = await add("Select XPath");
 		await setting("expression", "/event/detail/sample/@note");
 		await connect("xml", valid, "xml");
-		const optional = await add("VMF Field");
+		const optional = await add("Text Field");
 		await setting("key", "note");
-		await choose("type", "text");
 		await connect("value", optionalPath, "text");
 		const flags = [];
 		for (const [index, hex] of ["0a", "1f"].entries()) {
-			flags.push(await add("VMF Field"));
+			flags.push(await add("Bit Field"));
 			await setting("key", "flag");
-			await choose("type", "bits");
 			await setting("occurrence", JSON.stringify([index]));
 			await choose("value binding", "literal");
 			await setting("value literal", JSON.stringify({hex, count: 5}));
@@ -249,6 +264,10 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		expect(savedText).toContain("18446744073709551615");
 		const saved = JSON.parse(savedText);
 		expect(saved.format).toBe("stream-pipeline/1");
+		expect(saved.nodes.find(card => card.id === legacyField.id)).toEqual({...legacyField, inputs: {}});
+		expect(saved.nodes.find(card => card.id === field)).toMatchObject({
+			action: "vmf.field.u64", settings: {key: "code"},
+		});
 		expect(saved.nodes.find(card => card.id === numberPath)).toMatchObject({
 			action: "xml.xpath", label: "Extract code", inputs: {xml: ref(valid, "xml")},
 		});
@@ -464,9 +483,8 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		await connect("items", array, "array");
 		await choose("current binding", "literal");
 		await fill("current literal", 0);
-		const field = await add("VMF Field");
+		const field = await add("Unsigned Integer Field");
 		await fill("key", "code");
-		await choose("type", "u64");
 		await connect("value", last, "value");
 		const join = await add("Join");
 		await click("Add item input");

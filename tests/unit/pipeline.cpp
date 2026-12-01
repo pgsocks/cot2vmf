@@ -160,6 +160,83 @@ TEST(Registry, SameV2DescriptorsFromCStaticAndSharedClients)
 	sp_registry_destroy(&shared);
 }
 
+TEST(Registry, ExposesConcreteVmfFieldPorts)
+{
+	Graph run;
+	const char *types[] = {
+		"bool", "u64", "i64", "text", "bits", "octets"};
+	for (const char *type : types) {
+		string name = string("vmf.field.") + type;
+		SCOPED_TRACE(name);
+		const sp_action *card = nullptr;
+		for (size_t i = 0; i < run.registry.count; ++i)
+			if (name == run.registry.actions[i]->name)
+				card = run.registry.actions[i];
+		ASSERT_NE(nullptr, card);
+		ASSERT_EQ(1u, card->input_count);
+		EXPECT_STREQ("value", card->inputs[0].name);
+		EXPECT_STREQ(type, card->inputs[0].type);
+		EXPECT_TRUE(card->inputs[0].flags & SP_OPTIONAL);
+		ASSERT_EQ(1u, card->output_count);
+		EXPECT_STREQ("field", card->outputs[0].name);
+		EXPECT_STREQ("field", card->outputs[0].type);
+	}
+}
+
+TEST(Compiler, RejectsIncompatibleVmfFieldBindingsAndSettings)
+{
+	Graph run;
+	const char *mismatch = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"test.source"},
+		{"id":"field","action":"vmf.field.u64",
+		 "settings":{"key":"code"},
+		 "inputs":{"value":{"node":"source","output":"out"}}}
+	]})";
+	EXPECT_EQ(SP_ERROR, run.compile(mismatch));
+	EXPECT_NE(string::npos, string(run.diag.text).find("expected u64"));
+	const char *setting = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"test.source"},
+		{"id":"field","action":"vmf.field.u64",
+		 "settings":{"key":"code","type":"text"}}
+	]})";
+	EXPECT_EQ(SP_ERROR, run.compile(setting));
+	EXPECT_NE(string::npos,
+		string(run.diag.text).find("unknown or duplicate setting"));
+	EXPECT_EQ(0u, opened);
+}
+
+TEST(Events, AssignsTypedVmfFieldsAndAcceptsAbsentValues)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"test.source"},
+		{"id":"field","action":"vmf.field.text",
+		 "settings":{"key":"note","occurrence":[0]},
+		 "inputs":{"value":{"node":"source","output":"optional"}}},
+		{"id":"legacy","action":"vmf.field",
+		 "settings":{"key":"code","type":"text"},
+		 "inputs":{"value":{"node":"source","output":"out"}}},
+		{"id":"join","action":"core.join","inputs":{
+		 "item.0":{"node":"field","output":"field"},
+		 "item.1":{"node":"legacy","output":"field"}}},
+		{"id":"probe","action":"test.probe",
+		 "inputs":{"in":{"node":"join","output":"values"}}}
+	]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(3u, samples.size());
+	for (const auto &sample : samples) {
+		ASSERT_EQ(2u, sp_get_count(sample.value));
+		const sp_value *fixed = sp_get_item(sample.value, 0);
+		if (sample.id == 3)
+			EXPECT_STREQ("field", sp_value_type(fixed));
+		else
+			EXPECT_EQ(nullptr, fixed);
+		EXPECT_STREQ(
+			"field", sp_value_type(sp_get_item(sample.value, 1)));
+	}
+}
+
 TEST(Compiler, RejectsIncompatiblePortsAndCyclesBeforeOpen)
 {
 	Graph run;

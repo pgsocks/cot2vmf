@@ -726,15 +726,23 @@ static sp_status decode(void *state, uint64_t, const sp_value *const *in,
 static const sp_setting layout_settings[] = {{"message_number", "text", 1},
 	{"message_standard", "text", 1}, {"elements", "json", 1},
 	{"subtype", "u64", 0}};
-static const sp_setting field_settings[] = {
+static const sp_setting legacy_field_settings[] = {
 	{"key", "text", 1}, {"type", "text", 1}, {"occurrence", "u64[]", 0}};
+static const sp_setting field_settings[] = {
+	{"key", "text", 1}, {"occurrence", "u64[]", 0}};
 static const sp_setting profile[] = {{"profile", "text", 1}};
 static const sp_port layout[] = {{"layout", "layout", 0}};
 static const sp_port field[] = {{"field", "field", 0}};
 static const sp_port payload[] = {{"payload", "payload", 0}};
 static const sp_port data[] = {{"data", "octets", 0}};
 static const sp_port json[] = {{"value", "json", 0}};
-static const sp_port value[] = {{"value", "$type", SP_OPTIONAL}};
+static const sp_port generic_value[] = {{"value", "$type", SP_OPTIONAL}};
+static const sp_port bool_value[] = {{"value", "bool", SP_OPTIONAL}};
+static const sp_port u64_value[] = {{"value", "u64", SP_OPTIONAL}};
+static const sp_port i64_value[] = {{"value", "i64", SP_OPTIONAL}};
+static const sp_port text_value[] = {{"value", "text", SP_OPTIONAL}};
+static const sp_port bits_value[] = {{"value", "bits", SP_OPTIONAL}};
+static const sp_port octets_value[] = {{"value", "octets", SP_OPTIONAL}};
 static const sp_port assembly[] = {
 	{"layout", "layout", 0}, {"fields", "tuple", 0}};
 static const sp_port encode_in[] = {
@@ -745,9 +753,27 @@ static const sp_action actions[] = {
 	{"vmf.layout", "VMF Layout", nullptr, 0, layout, 1, layout_settings,
 		SP_COUNT(layout_settings), SP_STARTUP, layout_prepare, nullptr,
 		layout_value, layout_destroy},
-	{"vmf.field", "VMF Field", value, 1, field, 1, field_settings,
-		SP_COUNT(field_settings), 0, field_prepare, nullptr,
-		field_value, field_destroy},
+	{"vmf.field", "VMF Field", generic_value, 1, field, 1,
+		legacy_field_settings, SP_COUNT(legacy_field_settings), 0,
+		field_prepare, nullptr, field_value, field_destroy},
+	{"vmf.field.bool", "Boolean Field", bool_value, 1, field, 1,
+		field_settings, SP_COUNT(field_settings), 0, field_prepare,
+		nullptr, field_value, field_destroy},
+	{"vmf.field.u64", "Unsigned Integer Field", u64_value, 1, field, 1,
+		field_settings, SP_COUNT(field_settings), 0, field_prepare,
+		nullptr, field_value, field_destroy},
+	{"vmf.field.i64", "Signed Integer Field", i64_value, 1, field, 1,
+		field_settings, SP_COUNT(field_settings), 0, field_prepare,
+		nullptr, field_value, field_destroy},
+	{"vmf.field.text", "Text Field", text_value, 1, field, 1,
+		field_settings, SP_COUNT(field_settings), 0, field_prepare,
+		nullptr, field_value, field_destroy},
+	{"vmf.field.bits", "Bit Field", bits_value, 1, field, 1,
+		field_settings, SP_COUNT(field_settings), 0, field_prepare,
+		nullptr, field_value, field_destroy},
+	{"vmf.field.octets", "Octet Field", octets_value, 1, field, 1,
+		field_settings, SP_COUNT(field_settings), 0, field_prepare,
+		nullptr, field_value, field_destroy},
 	{"vmf.payload", "Assemble VMF payload", assembly, 2, payload, 1,
 		nullptr, 0, 0, codec_prepare, nullptr, assemble, nullptr},
 	{"vmf.encode-c", "Encode VMF C", encode_in, 2, data, 1, nullptr, 0, 0,

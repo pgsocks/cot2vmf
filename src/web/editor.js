@@ -17,7 +17,8 @@ const button = (label, fn, name) => {
 const identifierPattern = "[A-Za-z_][A-Za-z0-9_\\-]*";
 const settingTypes = ["bool", "i64", "u64", "f64", "text", "xml", "octets", "bits", "json"];
 const groups = {core: "Logic", array: "Arrays", file: "Files", udp: "UDP",
-	multicast: "Multicast", tak: "TAK", cot: "CoT", xml: "XML", json: "JSON", vmf: "VMF", call: "Pipelines", record: "Records"};
+	multicast: "Multicast", tak: "TAK", cot: "CoT", xml: "XML", json: "JSON",
+	vmf: "VMF", "vmf.field": "VMF Fields", call: "Pipelines", record: "Records"};
 const actions = new Map();
 const cards = new Map();
 const parameterAnchors = new Map();
@@ -120,7 +121,7 @@ function refreshPalette() {
 	palette.replaceChildren();
 	if (view.kind === "record" || !graph()) return;
 	const available = [...actions.values()].filter(action =>
-		view.kind !== "pipeline" || action.callable);
+		action.name !== "vmf.field" && (view.kind !== "pipeline" || action.callable));
 	if (v2()) {
 		if (Object.keys(records()).length) {
 			for (const name of ["record.make", "record.get"])
@@ -131,11 +132,12 @@ function refreshPalette() {
 				available.push({name: "call." + name, label: "Call " + name, call: name});
 	}
 	for (const action of available) {
-		if (!(`${action.label} ${action.name}`.toLowerCase().includes(search))) continue;
-		const group = groupOf(action.name);
+		const group = action.name.startsWith("vmf.field.") ? "vmf.field" : groupOf(action.name);
+		const heading = groups[group] || group;
+		if (!(`${action.label} ${action.name} ${heading}`.toLowerCase().includes(search))) continue;
 		if (!sections.has(group)) {
 			const section = element("section");
-			section.append(element("h3", groups[group] || group));
+			section.append(element("h3", heading));
 			sections.set(group, section);
 			palette.append(section);
 		}

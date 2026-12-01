@@ -250,50 +250,50 @@
             },
             {
               "id": "code-field",
-              "action": "vmf.field",
-              "settings": {"key": "code", "type": "u64"},
+              "action": "vmf.field.u64",
+              "settings": {"key": "code"},
               "inputs": {"value": {"var": "code"}},
               "label": "Assign code"
             },
             {
               "id": "count-field",
-              "action": "vmf.field",
-              "settings": {"key": "count", "type": "u64"},
+              "action": "vmf.field.u64",
+              "settings": {"key": "count"},
               "inputs": {"value": {"node": "count", "output": "length"}},
               "label": "Assign repeat count"
             },
             {
               "id": "first-field",
-              "action": "vmf.field",
-              "settings": {"key": "sample", "type": "u64", "occurrence": [0]},
+              "action": "vmf.field.u64",
+              "settings": {"key": "sample", "occurrence": [0]},
               "inputs": {"value": {"node": "first", "output": "value"}},
               "label": "Assign first sample"
             },
             {
               "id": "second-field",
-              "action": "vmf.field",
-              "settings": {"key": "sample", "type": "u64", "occurrence": [1]},
+              "action": "vmf.field.u64",
+              "settings": {"key": "sample", "occurrence": [1]},
               "inputs": {"value": {"node": "last", "output": "value"}},
               "label": "Assign last sample"
             },
             {
               "id": "note-field",
-              "action": "vmf.field",
-              "settings": {"key": "note", "type": "text"},
+              "action": "vmf.field.text",
+              "settings": {"key": "note"},
               "inputs": {"value": {"var": "note"}},
               "label": "Assign optional note"
             },
             {
               "id": "mask-field",
-              "action": "vmf.field",
-              "settings": {"key": "mask", "type": "bits"},
+              "action": "vmf.field.bits",
+              "settings": {"key": "mask"},
               "inputs": {"value": {"type": "bits", "value": {"hex": "15", "count": 5}}},
               "label": "Assign bit mask"
             },
             {
               "id": "tag-field",
-              "action": "vmf.field",
-              "settings": {"key": "tag", "type": "octets"},
+              "action": "vmf.field.octets",
+              "settings": {"key": "tag"},
               "inputs": {"value": {"type": "octets", "value": "abba"}},
               "label": "Assign octet tag"
             },
