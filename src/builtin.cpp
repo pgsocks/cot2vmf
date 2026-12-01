@@ -8,75 +8,41 @@
 #include <string.h>
 
 static sp_status forward(
-	sp_emit emit, void *context, size_t port, sp_value value)
+	sp_emit emit, void *context, size_t port, const sp_value *value)
 {
-	return value.data ? emit(context, port, value) : SP_OK;
+	return value ? emit(context, port, value) : SP_OK;
 }
 
-static sp_status constant(void *, uint64_t, const sp_value *in, size_t,
+static sp_status constant(void *, uint64_t, const sp_value *const *in, size_t,
 	sp_emit emit, void *context, sp_diagnostic *)
 {
 	return forward(emit, context, 0, in[0]);
 }
 
-static sp_status condition(void *, uint64_t, const sp_value *in, size_t,
-	sp_emit emit, void *context, sp_diagnostic *)
+static sp_status condition(void *, uint64_t, const sp_value *const *in,
+	size_t, sp_emit emit, void *context, sp_diagnostic *)
 {
-	bool test = in[0].data[0] == 't';
-	return forward(emit, context, test ? 0 : 1, in[1]);
+	return forward(emit, context, sp_get_bool(in[0]) ? 0 : 1, in[1]);
 }
 
-static sp_status fallback(void *, uint64_t, const sp_value *in, size_t count,
-	sp_emit emit, void *context, sp_diagnostic *)
+static sp_status fallback(void *, uint64_t, const sp_value *const *in,
+	size_t count, sp_emit emit, void *context, sp_diagnostic *)
 {
 	for (size_t i = 0; i < count; ++i)
-		if (in[i].data)
-			return forward(emit, context, 0, in[i]);
+		if (in[i])
+			return emit(context, 0, in[i]);
 	return SP_OK;
 }
 
-static sp_status collect(const sp_value *in, size_t count, sp_emit emit,
-	void *context, const char *type, bool tuple)
-{
-	yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
-	if (!doc)
-		return SP_ERROR;
-	yyjson_mut_val *array = yyjson_mut_arr(doc);
-	yyjson_mut_doc_set_root(doc, array);
-	for (size_t i = 0; array && i < count; ++i) {
-		yyjson_doc *input = sp_parse(in[i]);
-		yyjson_mut_val *value =
-			input ? yyjson_val_mut_copy(
-					doc, yyjson_doc_get_root(input))
-			      : yyjson_mut_null(doc);
-		yyjson_doc_free(input);
-		bool ok = false;
-		if (tuple && in[i].data) {
-			yyjson_mut_val *entry = yyjson_mut_obj(doc);
-			ok = yyjson_mut_obj_add_str(
-				     doc, entry, "type", in[i].type) &&
-			     yyjson_mut_obj_add_val(
-				     doc, entry, "value", value) &&
-			     yyjson_mut_arr_append(array, entry);
-		} else {
-			ok = yyjson_mut_arr_append(array, value);
-		}
-		if (!ok) {
-			yyjson_mut_doc_free(doc);
-			return SP_ERROR;
-		}
-	}
-	return sp_emit_mut(emit, context, 0, type, doc);
-}
-
-static sp_status join(void *, uint64_t, const sp_value *in, size_t count,
+static sp_status join(void *, uint64_t, const sp_value *const *in, size_t count,
 	sp_emit emit, void *context, sp_diagnostic *)
 {
-	return collect(in, count, emit, context, "tuple", true);
+	return sp_emit_owned(
+		emit, context, 0, sp_make_sequence("tuple", in, count));
 }
 
-static sp_status type_setting(void **state, sp_value settings, const sp_value *,
-	size_t, sp_diagnostic *diag)
+static sp_status type_setting(void **state, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
 	yyjson_doc *doc = sp_parse(settings);
 	const char *type =
@@ -87,46 +53,33 @@ static sp_status type_setting(void **state, sp_value settings, const sp_value *,
 	return *state ? SP_OK : sp_fail(diag, "invalid type");
 }
 
-static sp_status array(void *state, uint64_t, const sp_value *in, size_t count,
-	sp_emit emit, void *context, sp_diagnostic *)
+static sp_status array(void *state, uint64_t, const sp_value *const *in,
+	size_t count, sp_emit emit, void *context, sp_diagnostic *)
 {
 	char type[32];
-	snprintf(type, sizeof(type), "%s[]", static_cast<char *>(state));
-	return collect(in, count, emit, context, type, false);
+	snprintf(type, sizeof(type), "%s[]", static_cast<const char *>(state));
+	return sp_emit_owned(
+		emit, context, 0, sp_make_sequence(type, in, count));
 }
 
-static sp_status index_item(void *state, uint64_t, const sp_value *in, size_t,
-	sp_emit emit, void *context, sp_diagnostic *)
+static sp_status index_item(void *, uint64_t, const sp_value *const *in,
+	size_t, sp_emit emit, void *context, sp_diagnostic *)
 {
-	yyjson_doc *values = sp_parse(in[0]);
-	yyjson_doc *index = sp_parse(in[1]);
-	uint64_t at = yyjson_get_uint(yyjson_doc_get_root(index));
-	yyjson_val *value =
-		at <= SIZE_MAX ? yyjson_arr_get(yyjson_doc_get_root(values), at)
-			       : nullptr;
-	sp_status status = value ? sp_emit_json(emit, context, 0,
-					   static_cast<char *>(state), value)
-				 : SP_OK;
-	yyjson_doc_free(index);
-	yyjson_doc_free(values);
-	return status;
+	uint64_t index = sp_get_u64(in[1]);
+	if (index >= sp_get_count(in[0]))
+		return SP_OK;
+	return forward(emit, context, 0, sp_get_item(in[0], index));
 }
 
-static sp_status length(void *, uint64_t, const sp_value *in, size_t,
+static sp_status length(void *, uint64_t, const sp_value *const *in, size_t,
 	sp_emit emit, void *context, sp_diagnostic *)
 {
-	yyjson_doc *doc = sp_parse(in[0]);
-	size_t count = yyjson_arr_size(yyjson_doc_get_root(doc));
-	yyjson_doc_free(doc);
-	char text[32];
-	int size = snprintf(text, sizeof(text), "%zu", count);
-	return emit(context, 0, {"u64", text, static_cast<size_t>(size)});
+	return sp_emit_owned(
+		emit, context, 0, sp_make_u64(sp_get_count(in[0])));
 }
 
 static bool decimal_text(const char *text)
 {
-	if (!text)
-		return false;
 	if (*text == '+' || *text == '-')
 		++text;
 	bool digits = false;
@@ -155,135 +108,193 @@ static bool decimal_text(const char *text)
 	return !*text;
 }
 
-static yyjson_mut_val *to_number(
-	yyjson_mut_doc *out, yyjson_val *value, const char *to)
+enum number_type { NOT_NUMBER, SIGNED, UNSIGNED, REAL };
+
+static number_type numeric_type(const char *type)
 {
-	bool real = !strcmp(to, "f64");
-	bool sign = !strcmp(to, "i64");
-	if (yyjson_is_str(value)) {
-		const char *text = sp_string(value);
-		if (!decimal_text(text))
-			return nullptr;
-		char *end = nullptr;
-		errno = 0;
-		if (real) {
-			double number = strtod(text, &end);
-			return !errno && !*end && isfinite(number)
-				       ? yyjson_mut_real(out, number)
-				       : nullptr;
-		}
-		if (sign) {
-			int64_t number = strtoll(text, &end, 10);
-			return !errno && !*end ? yyjson_mut_sint(out, number)
-					       : nullptr;
-		}
+	if (!strcmp(type, "i64"))
+		return SIGNED;
+	if (!strcmp(type, "u64"))
+		return UNSIGNED;
+	if (!strcmp(type, "f64"))
+		return REAL;
+	return NOT_NUMBER;
+}
+
+static sp_value *cast_string(const sp_value *in, const char *to)
+{
+	sp_span span = sp_get_span(in);
+	const char *text = reinterpret_cast<const char *>(span.data);
+	if (!strcmp(to, "octets"))
+		return sp_make_octets(span.data, span.size);
+	if (!text || memchr(text, 0, span.size))
+		return nullptr;
+	if (!strcmp(to, "bool")) {
+		if (!strcmp(text, "true") || !strcmp(text, "false"))
+			return sp_make_bool(text[0] == 't');
+		return nullptr;
+	}
+	if (!decimal_text(text))
+		return nullptr;
+	char *end = nullptr;
+	errno = 0;
+	switch (numeric_type(to)) {
+	case REAL: {
+		double number = strtod(text, &end);
+		return !errno && !*end && isfinite(number) ? sp_make_f64(number)
+							: nullptr;
+	}
+	case SIGNED: {
+		int64_t number = strtoll(text, &end, 10);
+		return !errno && !*end ? sp_make_i64(number) : nullptr;
+	}
+	case UNSIGNED: {
 		if (*text == '-')
 			return nullptr;
 		uint64_t number = strtoull(text, &end, 10);
-		return !errno && !*end ? yyjson_mut_uint(out, number) : nullptr;
+		return !errno && !*end ? sp_make_u64(number) : nullptr;
 	}
-	if (!yyjson_is_num(value) && !yyjson_is_bool(value))
+	default:
 		return nullptr;
-	long double number =
-		yyjson_is_uint(value)
-			? static_cast<long double>(yyjson_get_uint(value))
-		: yyjson_is_sint(value)
-			? static_cast<long double>(yyjson_get_sint(value))
-		: yyjson_is_real(value) ? yyjson_get_real(value)
-					: yyjson_get_bool(value);
-	if (real) {
-		double narrowed = number;
-		return static_cast<long double>(narrowed) == number
-			       ? yyjson_mut_real(out, narrowed)
-			       : nullptr;
 	}
-	if (truncl(number) != number)
-		return nullptr;
-	if (sign)
-		return number >= -0x1p63L && number < 0x1p63L
-			       ? yyjson_mut_sint(
-					 out, static_cast<int64_t>(number))
-			       : nullptr;
-	return number >= 0 && number < 0x1p64L
-		       ? yyjson_mut_uint(out, static_cast<uint64_t>(number))
+}
+
+static sp_value *cast_signed(int64_t number, number_type to)
+{
+	if (to == UNSIGNED)
+		return number >= 0 ? sp_make_u64(number) : nullptr;
+	double exact = number;
+	return exact < 0x1p63 && static_cast<int64_t>(exact) == number
+		       ? sp_make_f64(exact)
 		       : nullptr;
 }
 
-static yyjson_mut_val *cast_value(yyjson_mut_doc *out, yyjson_val *value,
-	const char *from, const char *to)
+static sp_value *cast_unsigned(uint64_t number, number_type to)
 {
-	if (!strcmp(from, to))
-		return yyjson_val_mut_copy(out, value);
-	if (!strcmp(to, "text") &&
-		(yyjson_is_num(value) || yyjson_is_bool(value) ||
-			!strcmp(from, "xml"))) {
-		if (yyjson_is_str(value))
-			return yyjson_val_mut_copy(out, value);
-		size_t size;
-		char *text = yyjson_val_write(value, 0, &size);
-		yyjson_mut_val *result =
-			text ? yyjson_mut_strncpy(out, text, size) : nullptr;
-		free(text);
-		return result;
-	}
-	if (!strcmp(to, "bool") && !strcmp(from, "text")) {
-		const char *text = sp_string(value);
-		if (text && (!strcmp(text, "true") || !strcmp(text, "false")))
-			return yyjson_mut_bool(out, text[0] == 't');
-	}
-	if (!strcmp(to, "i64") || !strcmp(to, "u64") || !strcmp(to, "f64")) {
-		if (strcmp(from, "text") && strcmp(from, "bool") &&
-			strcmp(from, "i64") && strcmp(from, "u64") &&
-			strcmp(from, "f64"))
-			return nullptr;
-		return to_number(out, value, to);
-	}
-	if (!strcmp(to, "octets") && !strcmp(from, "text"))
-		return sp_hex(
-			out, yyjson_get_str(value), yyjson_get_len(value));
-	if (strcmp(from, "octets") && strcmp(from, "bits"))
+	if (to == SIGNED)
+		return number <= INT64_MAX ? sp_make_i64(number) : nullptr;
+	if (to == UNSIGNED)
+		return sp_make_u64(number);
+	double exact = number;
+	return exact < 0x1p64 && static_cast<uint64_t>(exact) == number
+		       ? sp_make_f64(exact)
+		       : nullptr;
+}
+
+static sp_value *cast_real(double number, number_type to)
+{
+	if (trunc(number) != number)
 		return nullptr;
-	uint8_t *bytes = nullptr;
-	size_t size, bits;
-	if (!sp_unpack(from, value, &bytes, &size, &bits))
+	if (to == SIGNED)
+		return number >= -0x1p63 && number < 0x1p63
+			       ? sp_make_i64(static_cast<int64_t>(number))
+			       : nullptr;
+	return number >= 0 && number < 0x1p64
+		       ? sp_make_u64(static_cast<uint64_t>(number))
+		       : nullptr;
+}
+
+static sp_value *cast_number(const sp_value *in, const char *from,
+	number_type to)
+{
+	if (!strcmp(from, "bool"))
+		return cast_unsigned(sp_get_bool(in), to);
+	switch (numeric_type(from)) {
+	case SIGNED:
+		return cast_signed(sp_get_i64(in), to);
+	case UNSIGNED:
+		return cast_unsigned(sp_get_u64(in), to);
+	case REAL:
+		return cast_real(sp_get_f64(in), to);
+	default:
 		return nullptr;
-	yyjson_mut_val *result = nullptr;
-	if (!strcmp(to, "bits")) {
-		result = yyjson_mut_obj(out);
-		if (!yyjson_mut_obj_add_uint(out, result, "count", bits) ||
-			!yyjson_mut_obj_add_val(
-				out, result, "hex", sp_hex(out, bytes, size)))
-			result = nullptr;
-	} else if (!(bits % 8)) {
-		if (!strcmp(to, "octets"))
-			result = sp_hex(out, bytes, size);
-		if (!strcmp(to, "text"))
-			result = yyjson_mut_strncpy(out,
-				reinterpret_cast<const char *>(bytes), size);
 	}
-	free(bytes);
+}
+
+static sp_value *format_scalar(const yyjson_val *value)
+{
+	size_t size;
+	char *text = yyjson_val_write(value, 0, &size);
+	if (!text)
+		return nullptr;
+	sp_value *result = sp_make_text(text, size);
+	free(text);
 	return result;
 }
 
-static sp_status cast(void *state, uint64_t, const sp_value *in, size_t,
+static sp_value *cast_text(const sp_value *in, const char *from)
+{
+	if (!strcmp(from, "xml")) {
+		const sp_xml *xml = sp_get_xml(in);
+		return xml ? sp_make_text(xml->text, xml->size) : nullptr;
+	}
+	if (!strcmp(from, "octets") ||
+		(!strcmp(from, "bits") && !(sp_get_bit_count(in) % 8))) {
+		sp_span span = sp_get_span(in);
+		return sp_make_text(
+			reinterpret_cast<const char *>(span.data), span.size);
+	}
+	if (!strcmp(from, "json")) {
+		yyjson_val *value = sp_get_json(in);
+		return yyjson_is_num(value) || yyjson_is_bool(value)
+			       ? format_scalar(value)
+			       : nullptr;
+	}
+
+	yyjson_val scalar = {};
+	if (!strcmp(from, "bool")) {
+		yyjson_set_bool(&scalar, sp_get_bool(in));
+	} else {
+		switch (numeric_type(from)) {
+		case SIGNED:
+			yyjson_set_sint(&scalar, sp_get_i64(in));
+			break;
+		case UNSIGNED:
+			yyjson_set_uint(&scalar, sp_get_u64(in));
+			break;
+		case REAL:
+			yyjson_set_real(&scalar, sp_get_f64(in));
+			break;
+		default:
+			return nullptr;
+		}
+	}
+	return format_scalar(&scalar);
+}
+
+static sp_value *cast_value(const sp_value *in, const char *from,
+	const char *to)
+{
+	if (!strcmp(to, "text"))
+		return cast_text(in, from);
+	if (!strcmp(from, "text"))
+		return cast_string(in, to);
+	number_type target = numeric_type(to);
+	if (target != NOT_NUMBER)
+		return cast_number(in, from, target);
+	if (!strcmp(from, "octets") && !strcmp(to, "bits")) {
+		sp_span span = sp_get_span(in);
+		return sp_make_bits(span.data, span.size * 8);
+	}
+	if (!strcmp(from, "bits") && !strcmp(to, "octets") &&
+		!(sp_get_bit_count(in) % 8)) {
+		sp_span span = sp_get_span(in);
+		return sp_make_octets(span.data, span.size);
+	}
+	return nullptr;
+}
+
+static sp_status cast(void *state, uint64_t, const sp_value *const *in, size_t,
 	sp_emit emit, void *context, sp_diagnostic *diag)
 {
 	const char *to = static_cast<const char *>(state);
-	yyjson_doc *input = sp_parse(in[0]);
-	yyjson_mut_doc *output = yyjson_mut_doc_new(nullptr);
-	yyjson_mut_val *value =
-		output ? cast_value(output, yyjson_doc_get_root(input),
-				 in[0].type, to)
-		       : nullptr;
-	yyjson_doc_free(input);
-	if (value) {
-		yyjson_mut_doc_set_root(output, value);
-		if (sp_emit_mut(emit, context, 0, to, output) == SP_OK)
-			return SP_OK;
-	} else {
-		yyjson_mut_doc_free(output);
-	}
-	return sp_fail(diag, "cannot cast %s to %s", in[0].type, to);
+	const char *from = sp_value_type(in[0]);
+	if (!strcmp(from, to))
+		return forward(emit, context, 0, in[0]);
+	if (sp_emit_owned(emit, context, 0, cast_value(in[0], from, to)) ==
+		SP_OK)
+		return SP_OK;
+	return sp_fail(diag, "cannot cast %s to %s", from, to);
 }
 
 static const sp_setting types[] = {{"type", "text", 1}};
@@ -313,11 +324,11 @@ static const sp_action actions[] = {
 	{"array.make", "Build array", items, 1, arrays, 1, types, 1, 0,
 		type_setting, nullptr, array, free},
 	{"array.index", "Array index", indexed, 2, one, 1, types, 1, 0,
-		type_setting, nullptr, index_item, free},
+		nullptr, nullptr, index_item, nullptr},
 	{"array.length", "Array length", arrays, 1, lengths, 1, types, 1, 0,
 		nullptr, nullptr, length, nullptr}};
 
-sp_status sp_builtin_register(const sp_host_v1 *host)
+sp_status sp_builtin_register(const sp_host_v2 *host)
 {
 	return sp_register(host, actions, SP_COUNT(actions));
 }

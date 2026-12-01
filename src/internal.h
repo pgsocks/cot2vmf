@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 #define SP_COUNT(a) (sizeof(a) / sizeof((a)[0]))
-#define SP_VALUE_LIMIT (8u * 1024u * 1024u)
+#define SP_VALUE_LIMIT SP_VALUE_MAX_BYTES
 #define SP_PORT_LIMIT 64u
 #define SP_LABEL_LIMIT 120u
 
@@ -34,28 +34,41 @@ typedef void (*sp_report)(void *user, const sp_outcome *outcome);
 typedef bool (*sp_stopping)(void *user);
 
 sp_status sp_fail(sp_diagnostic *diag, const char *format, ...);
-yyjson_doc *sp_parse(sp_value value);
+yyjson_doc *sp_parse(sp_settings settings);
 const char *sp_string(yyjson_val *value);
 bool sp_type(const char *type);
 bool sp_literal(const char *type, yyjson_val *value);
 bool sp_matches(const char *type, const char *actual);
 bool sp_item_type(const char *array, char *out, size_t capacity);
-sp_status sp_emit_json(sp_emit emit, void *context, size_t port,
-	const char *type, yyjson_val *value);
-sp_status sp_emit_mut(sp_emit emit, void *context, size_t port,
-	const char *type, yyjson_mut_doc *doc);
-sp_status sp_emit_string(sp_emit emit, void *context, size_t port,
-	const char *type, const char *text, size_t size);
+sp_status sp_emit_owned(
+	sp_emit emit, void *context, size_t port, sp_value *value);
+sp_value *sp_make_builtin_object(
+	const char *type, void *data, sp_destroy destroy);
+sp_value *sp_from_json(const char *type, yyjson_val *value, sp_diagnostic *diag,
+	size_t depth = 0);
+sp_value *sp_vmf_literal(
+	const char *type, yyjson_val *value, sp_diagnostic *diag, size_t depth);
+
+struct sp_xml {
+	const char *text;
+	size_t size;
+	void *document;
+};
+sp_value *sp_make_xml(const char *text, size_t size);
+const sp_xml *sp_get_xml(const sp_value *value);
+
+sp_value *sp_json_from_doc(yyjson_doc *doc);
+sp_value *sp_json_from_mut(yyjson_mut_doc *doc);
+yyjson_val *sp_get_json(const sp_value *value);
+sp_value *sp_json_child(const sp_value *parent, yyjson_val *child);
+
 yyjson_mut_val *sp_hex(yyjson_mut_doc *doc, const void *data, size_t size);
-bool sp_unhex(yyjson_val *value, uint8_t **bytes, size_t *size);
-bool sp_unpack(const char *type, yyjson_val *value, uint8_t **bytes,
-	size_t *size, size_t *bits);
 sp_status sp_register(
-	const sp_host_v1 *host, const sp_action *actions, size_t count);
-sp_status sp_builtin_register(const sp_host_v1 *host);
-sp_status sp_io_register(const sp_host_v1 *host);
-sp_status sp_xml_register(const sp_host_v1 *host);
-sp_status sp_vmf_register(const sp_host_v1 *host);
+	const sp_host_v2 *host, const sp_action *actions, size_t count);
+sp_status sp_builtin_register(const sp_host_v2 *host);
+sp_status sp_io_register(const sp_host_v2 *host);
+sp_status sp_xml_register(const sp_host_v2 *host);
+sp_status sp_vmf_register(const sp_host_v2 *host);
 
 sp_status sp_registry_init(
 	sp_registry *registry, bool json, sp_diagnostic *diag);

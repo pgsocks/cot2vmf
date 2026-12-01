@@ -29,18 +29,8 @@ struct tak_source {
 	tg_runtime *runtime;
 };
 
-static sp_status emit_octets(
-	sp_emit emit, void *context, const void *data, size_t size)
-{
-	yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
-	if (!doc)
-		return SP_ERROR;
-	yyjson_mut_doc_set_root(doc, sp_hex(doc, data, size));
-	return sp_emit_mut(emit, context, 0, "octets", doc);
-}
-
-static sp_status file_prepare(void **state, sp_value settings, const sp_value *,
-	size_t, sp_diagnostic *diag)
+static sp_status file_prepare(void **state, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
 	yyjson_doc *doc = sp_parse(settings);
 	const char *path =
@@ -60,8 +50,8 @@ static void file_destroy(void *state)
 	free(file);
 }
 
-static sp_status file_read(void *state, uint64_t, const sp_value *, size_t,
-	sp_emit emit, void *context, sp_diagnostic *diag)
+static sp_status file_read(void *state, uint64_t, const sp_value *const *,
+	size_t, sp_emit emit, void *context, sp_diagnostic *diag)
 {
 	auto *file = static_cast<file_state *>(state);
 	if (file->read)
@@ -71,13 +61,9 @@ static sp_status file_read(void *state, uint64_t, const sp_value *, size_t,
 	char *data = sp_read_file(file->path, &size, diag);
 	if (!data)
 		return SP_ERROR;
-	sp_status status =
-		size < SP_VALUE_LIMIT / 2
-			? emit_octets(emit, context, data, size)
-			: sp_fail(diag,
-				  "file exceeds the pipeline octet limit");
+	sp_value *value = sp_make_octets(data, size);
 	free(data);
-	return status;
+	return sp_emit_owned(emit, context, 0, value);
 }
 
 static bool write_all(int fd, const uint8_t *bytes, size_t size)
@@ -118,24 +104,18 @@ sp_status sp_write_file(
 	return ok ? SP_OK : SP_ERROR;
 }
 
-static sp_status file_write(void *state, uint64_t, const sp_value *in, size_t,
-	sp_emit, void *, sp_diagnostic *diag)
+static sp_status file_write(void *state, uint64_t, const sp_value *const *in,
+	size_t, sp_emit, void *, sp_diagnostic *diag)
 {
 	const auto *file = static_cast<const file_state *>(state);
-	yyjson_doc *doc = sp_parse(in[0]);
-	uint8_t *bytes;
-	size_t size;
-	bool valid = sp_unhex(yyjson_doc_get_root(doc), &bytes, &size);
-	yyjson_doc_free(doc);
-	if (!valid)
+	sp_span bytes = sp_get_span(in[0]);
+	if (!bytes.data)
 		return sp_fail(diag, "invalid octet data");
-	sp_status result = sp_write_file(file->path, bytes, size, diag);
-	free(bytes);
-	return result;
+	return sp_write_file(file->path, bytes.data, bytes.size, diag);
 }
 
 static sp_status make_endpoint(
-	void **state, sp_value settings, sp_diagnostic *diag, bool multicast)
+	void **state, sp_settings settings, sp_diagnostic *diag, bool multicast)
 {
 	auto *ep = static_cast<endpoint *>(calloc(1, sizeof(endpoint)));
 	if (!ep)
@@ -165,14 +145,14 @@ static sp_status make_endpoint(
 	return valid ? SP_OK : sp_fail(diag, "invalid IPv4 address or port");
 }
 
-static sp_status udp_prepare(void **state, sp_value settings, const sp_value *,
-	size_t, sp_diagnostic *diag)
+static sp_status udp_prepare(void **state, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
 	return make_endpoint(state, settings, diag, false);
 }
 
-static sp_status multicast_prepare(void **state, sp_value settings,
-	const sp_value *, size_t, sp_diagnostic *diag)
+static sp_status multicast_prepare(void **state, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
 	return make_endpoint(state, settings, diag, true);
 }
@@ -234,43 +214,38 @@ static sp_status receive(
 	}
 	if (static_cast<size_t>(size) > sizeof(bytes))
 		return sp_fail(diag, "truncated datagram");
-	if (xml)
-		return sp_emit_string(emit, context, 0, "xml",
-			reinterpret_cast<const char *>(bytes), size);
-	return emit_octets(emit, context, bytes, size);
+	if (!xml)
+		return sp_emit_owned(
+			emit, context, 0, sp_make_octets(bytes, size));
+	sp_value *value =
+		sp_make_xml(reinterpret_cast<const char *>(bytes), size);
+	return value ? sp_emit_owned(emit, context, 0, value)
+		     : sp_fail(diag, "invalid XML in Gateway output");
 }
 
-static sp_status udp_receive(void *state, uint64_t, const sp_value *, size_t,
-	sp_emit emit, void *context, sp_diagnostic *diag)
+static sp_status udp_receive(void *state, uint64_t, const sp_value *const *,
+	size_t, sp_emit emit, void *context, sp_diagnostic *diag)
 {
 	return receive(
 		static_cast<endpoint *>(state)->fd, false, emit, context, diag);
 }
 
-static sp_status udp_send(void *state, uint64_t, const sp_value *in, size_t,
-	sp_emit, void *, sp_diagnostic *diag)
+static sp_status udp_send(void *state, uint64_t, const sp_value *const *in,
+	size_t, sp_emit, void *, sp_diagnostic *diag)
 {
 	const auto *ep = static_cast<const endpoint *>(state);
-	yyjson_doc *doc = sp_parse(in[0]);
-	uint8_t *bytes;
-	size_t size;
-	bool valid = sp_unhex(yyjson_doc_get_root(doc), &bytes, &size);
-	yyjson_doc_free(doc);
-	if (!valid)
+	sp_span bytes = sp_get_span(in[0]);
+	if (!bytes.data)
 		return sp_fail(diag, "invalid octet data");
-	ssize_t sent = -1;
-	if (size <= 65507) {
-		do {
-			sent = sendto(ep->fd, bytes, size, 0,
-				reinterpret_cast<const sockaddr *>(
-					&ep->address),
-				sizeof(ep->address));
-		} while (sent < 0 && errno == EINTR);
-	}
-	free(bytes);
-	if (size > 65507)
+	if (bytes.size > 65507)
 		return sp_fail(diag, "UDP payload exceeds 65507 octets");
-	return sent == static_cast<ssize_t>(size)
+	ssize_t sent;
+	do {
+		sent = sendto(ep->fd, bytes.data, bytes.size, 0,
+			reinterpret_cast<const sockaddr *>(&ep->address),
+			sizeof(ep->address));
+	} while (sent < 0 && errno == EINTR);
+	return sent == static_cast<ssize_t>(bytes.size)
 		       ? SP_OK
 		       : sp_fail(diag, "UDP send: %s", strerror(errno));
 }
@@ -338,8 +313,8 @@ static sp_status gateway_config(yyjson_doc *settings, unsigned handoff,
 					 *detail.key ? " at " : "", detail.key);
 }
 
-static sp_status gateway_prepare(void **state, sp_value settings,
-	const sp_value *, size_t, sp_diagnostic *diag)
+static sp_status gateway_prepare(void **state, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
 	auto *source = static_cast<tak_source *>(calloc(1, sizeof(tak_source)));
 	if (!source)
@@ -380,7 +355,7 @@ static sp_status gateway_open(void *state, sp_diagnostic *diag)
 				 status, detail.key);
 }
 
-static sp_status gateway_receive(void *state, uint64_t, const sp_value *,
+static sp_status gateway_receive(void *state, uint64_t, const sp_value *const *,
 	size_t, sp_emit emit, void *context, sp_diagnostic *diag)
 {
 	auto *source = static_cast<tak_source *>(state);
@@ -429,7 +404,7 @@ static const sp_action actions[] = {
 		SP_COUNT(gateway), SP_SOURCE, gateway_prepare, gateway_open,
 		gateway_receive, gateway_destroy}};
 
-sp_status sp_io_register(const sp_host_v1 *host)
+sp_status sp_io_register(const sp_host_v2 *host)
 {
 	return sp_register(host, actions, SP_COUNT(actions));
 }

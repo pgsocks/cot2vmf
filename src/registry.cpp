@@ -69,12 +69,12 @@ sp_status sp_registry_init(
 	sp_registry *registry, bool json, sp_diagnostic *diag)
 {
 	*registry = {};
-	const sp_host_v1 host = {SP_ABI_V1, registry, add_action};
+	const sp_host_v2 host = {SP_ABI_V2, registry, add_action};
 	if (sp_builtin_register(&host) != SP_OK ||
 		sp_io_register(&host) != SP_OK ||
 		sp_xml_register(&host) != SP_OK ||
 		sp_vmf_register(&host) != SP_OK ||
-		(json && sp_json_register_v1(&host) != SP_OK))
+		(json && sp_json_register_v2(&host) != SP_OK))
 		return sp_fail(diag, "static registration failed");
 	return SP_OK;
 }
@@ -87,11 +87,16 @@ sp_status sp_registry_load(
 	void *module = dlopen(path, RTLD_LOCAL | RTLD_NOW);
 	if (!module)
 		return sp_fail(diag, "%s", dlerror());
-	const sp_host_v1 host = {SP_ABI_V1, registry, add_action};
+	const sp_host_v2 host = {SP_ABI_V2, registry, add_action};
 	auto entry = reinterpret_cast<sp_register_fn>(
-		dlsym(module, SP_MODULE_ENTRY_V1));
+		dlsym(module, SP_MODULE_ENTRY_V2));
+	if (!entry) {
+		dlclose(module);
+		return sp_fail(
+			diag, "module %s needs %s", path, SP_MODULE_ENTRY_V2);
+	}
 	size_t first = registry->count;
-	if (!entry || entry(&host) != SP_OK || first == registry->count) {
+	if (entry(&host) != SP_OK || first == registry->count) {
 		registry->count = first;
 		dlclose(module);
 		return sp_fail(diag, "registration failed for %s", path);

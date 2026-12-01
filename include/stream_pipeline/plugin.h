@@ -1,6 +1,7 @@
 #ifndef STREAM_PIPELINE_PLUGIN_H
 #define STREAM_PIPELINE_PLUGIN_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -8,18 +9,84 @@
 extern "C" {
 #endif
 
-#define SP_ABI_V1 1u
-#define SP_MODULE_ENTRY_V1 "sp_register_v1"
+#define SP_ABI_V2 2u
+#define SP_MODULE_ENTRY_V2 "sp_register_v2"
 
-/* A borrowed type name and UTF-8 JSON span. Null data denotes absence.
- * Bits contain {"hex":"...","count":N}, with the first bit in the low
- * position of the first octet. Octets use a hex string. Arrays are T[].
+/* Limits for byte payloads, type names, and nested sequences. */
+#define SP_VALUE_MAX_BYTES (8u * 1024u * 1024u)
+#define SP_TYPE_MAX_BYTES 31u
+#define SP_VALUE_MAX_DEPTH 512u
+
+/* Immutable, typed value. NULL is absence. An owned reference can outlive
+ * a callback. Release every owned reference before unloading its module.
  */
-typedef struct sp_value {
-	const char *type;
+typedef struct sp_value sp_value;
+
+/* Borrowed bytes. An empty valid span has non-NULL data. */
+typedef struct sp_span {
+	const uint8_t *data;
+	size_t size;
+} sp_span;
+
+/* Borrowed UTF-8 settings JSON, available only during prepare. */
+typedef struct sp_settings {
 	const char *data;
 	size_t size;
-} sp_value;
+} sp_settings;
+
+/* Constructors return one owned reference or NULL on failure. Text copies
+ * valid UTF-8, preserves embedded NULs, and appends a trailing NUL. Octets
+ * copy size bytes. Bits copy ceil(count/8) bytes, low bit first with zero
+ * unused high bits. Input data may be NULL for an empty span. f64 is finite.
+ */
+sp_value *sp_make_bool(bool value);
+sp_value *sp_make_i64(int64_t value);
+sp_value *sp_make_u64(uint64_t value);
+sp_value *sp_make_f64(double value);
+sp_value *sp_make_text(const char *data, size_t size);
+sp_value *sp_make_octets(const void *data, size_t size);
+sp_value *sp_make_bits(const void *data, size_t count);
+
+/* Copy the type string and retain each item. "tuple" permits heterogeneous
+ * items and NULL slots. T[] requires a present value of type T at every
+ * position. items may be NULL for count zero. The item pointer list must fit
+ * within SP_VALUE_MAX_BYTES. Nesting counts this sequence and is bounded by
+ * SP_VALUE_MAX_DEPTH.
+ */
+sp_value *sp_make_sequence(
+	const char *type, const sp_value *const *items, size_t count);
+
+/* Publish a non-NULL immutable object under a type shared by producer and
+ * consumer. Type names must have at least two dot-separated components,
+ * each starting with a lowercase ASCII letter and containing lowercase
+ * ASCII letters, digits, hyphens, and underscores.
+ * Copies type and transfers data ownership only on success. destroy is
+ * required and runs once when the last reference is released.
+ */
+sp_value *sp_make_object(
+	const char *type, void *data, void (*destroy)(void *data));
+
+/* Retain yields the same pointer and one owned reference. NULL is harmless.
+ * Independent owners may retain and release concurrently. The final owner
+ * invokes any object destructor on its thread.
+ */
+const sp_value *sp_value_retain(const sp_value *value);
+void sp_value_release(const sp_value *value);
+
+/* Accessors borrow until the last owned reference is released. On absence,
+ * a wrong representation, or an out-of-range index they return NULL, zero,
+ * or an empty span with NULL data as appropriate. A span's size is in bytes.
+ */
+const char *sp_value_type(const sp_value *value);
+bool sp_get_bool(const sp_value *value);
+int64_t sp_get_i64(const sp_value *value);
+uint64_t sp_get_u64(const sp_value *value);
+double sp_get_f64(const sp_value *value);
+sp_span sp_get_span(const sp_value *value);
+size_t sp_get_bit_count(const sp_value *value);
+size_t sp_get_count(const sp_value *value);
+const sp_value *sp_get_item(const sp_value *value, size_t index);
+const void *sp_get_object(const sp_value *value, const char *type);
 
 typedef enum sp_status {
 	SP_OK = 0,
@@ -33,7 +100,7 @@ typedef struct sp_diagnostic {
 	char text[256];
 } sp_diagnostic;
 
-/* An optional input receives a typed absence. An omitted output is absent.
+/* An optional input receives NULL on absence. An omitted output is absent.
  * An indexed port expands to name.0, name.1, ... in ascending order.
  * "$type" and "$type[]" resolve using the action's string setting "type".
  * "any" inputs accept any concrete type. Only input ports can be indexed.
@@ -57,19 +124,20 @@ enum sp_action_flag { SP_SOURCE = 1, SP_STARTUP = 2 };
 /* Parse settings and inspect startup inputs here. Perform no external I/O.
  * The runner calls destroy on any state returned, including after failure.
  * Settings and startup inputs are borrowed until the call returns. A dynamic
- * binding appears as typed absence. SP_STARTUP cards have only startup inputs.
+ * binding appears as NULL. SP_STARTUP cards have only startup inputs.
  */
-typedef sp_status (*sp_prepare)(void **state, sp_value settings,
-	const sp_value *inputs, size_t count, sp_diagnostic *diagnostic);
+typedef sp_status (*sp_prepare)(void **state, sp_settings settings,
+	const sp_value *const *inputs, size_t count, sp_diagnostic *diagnostic);
 
 /* Acquire external resources after all graph validation has succeeded. */
 typedef sp_status (*sp_open)(void *state, sp_diagnostic *diagnostic);
 
-/* The runner copies emitted values synchronously. Return SP_ERROR if emit
- * rejects a value. Push each output at most once. An error discards all
+/* The runner retains emitted values on success. The caller keeps ownership
+ * of its reference. Emit one non-NULL value per output at most once. Return
+ * SP_ERROR if emit rejects a value. An error discards all
  * outputs from the invocation. Emit and its context expire on return.
  */
-typedef sp_status (*sp_emit)(void *context, size_t port, sp_value value);
+typedef sp_status (*sp_emit)(void *context, size_t port, const sp_value *value);
 
 /* Borrow inputs for this call. A source polls without blocking indefinitely,
  * returning SP_IDLE with no event or SP_END when permanently exhausted.
@@ -77,8 +145,8 @@ typedef sp_status (*sp_emit)(void *context, size_t port, sp_value value);
  * SP_OK or SP_ERROR. event_id is zero at startup and positive during a run.
  */
 typedef sp_status (*sp_invoke)(void *state, uint64_t event_id,
-	const sp_value *inputs, size_t count, sp_emit emit, void *context,
-	sp_diagnostic *diagnostic);
+	const sp_value *const *inputs, size_t count, sp_emit emit,
+	void *context, sp_diagnostic *diagnostic);
 
 /* Release prepared state and any resources opened by it. */
 typedef void (*sp_destroy)(void *state);
@@ -103,16 +171,16 @@ typedef struct sp_action {
  * return an error if any descriptor is rejected. Registration and callbacks
  * for a run are serialized. The host never calls across a destroyed module.
  */
-typedef struct sp_host_v1 {
+typedef struct sp_host_v2 {
 	uint32_t abi_version;
 	void *context;
 	sp_status (*add_action)(void *context, const sp_action *action);
-} sp_host_v1;
+} sp_host_v2;
 
-typedef sp_status (*sp_register_fn)(const sp_host_v1 *host);
+typedef sp_status (*sp_register_fn)(const sp_host_v2 *host);
 
 /* Required entry point provided by each shared module. */
-sp_status sp_register_v1(const sp_host_v1 *host);
+sp_status sp_register_v2(const sp_host_v2 *host);
 
 #ifdef __cplusplus
 }

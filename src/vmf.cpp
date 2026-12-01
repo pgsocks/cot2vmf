@@ -7,59 +7,73 @@
 
 static const vmf_envelope_version profiles[] = {VMF_ENVELOPE_C, VMF_ENVELOPE_D};
 
-static sp_status load_schema(
-	sp_value value, vmf_schema_json_document **out, sp_diagnostic *diag)
+static void schema_destroy(void *object)
 {
-	if (!value.data)
-		return sp_fail(diag, "layout must bind at startup");
+	vmf_schema_json_destroy(
+		static_cast<vmf_schema_json_document *>(object));
+}
+
+static sp_value *load_schema(const char *data, size_t size, sp_diagnostic *diag)
+{
+	if (!data) {
+		sp_fail(diag, "could not build VMF schema");
+		return nullptr;
+	}
 	vmf_schema_json_options options = vmf_schema_json_default_options();
 	vmf_schema_json_error error = {};
-	vmf_status status = vmf_schema_json_load(
-		value.data, value.size, &options, out, &error);
-	if (status != VMF_OK)
-		return sp_fail(
-			diag, "VMF layout %s: %s", error.path, error.message);
-	const vmf_schema_set *set = vmf_schema_json_schemas(*out);
-	if (set->message_count != 1)
-		return sp_fail(diag, "layout needs exactly one message");
+	vmf_schema_json_document *document = nullptr;
+	if (vmf_schema_json_load(data, size, &options, &document, &error) !=
+		VMF_OK) {
+		sp_fail(diag, "VMF layout %s: %s", error.path, error.message);
+		return nullptr;
+	}
+	const vmf_schema_set *set = vmf_schema_json_schemas(document);
+	if (set->message_count != 1) {
+		sp_fail(diag, "layout needs exactly one message");
+		schema_destroy(document);
+		return nullptr;
+	}
 	for (vmf_envelope_version profile : profiles) {
 		vmf_error detail = {};
 		if (vmf_schema_set_validate_for_profile(set, profile,
-			    &options.limits, nullptr, &detail) != VMF_OK)
-			return sp_fail(diag,
-				"VMF profile %s rejected layout (%d)",
+			    &options.limits, nullptr, &detail) != VMF_OK) {
+			sp_fail(diag, "VMF profile %s rejected layout (%d)",
 				profile == VMF_ENVELOPE_C ? "C" : "D",
 				detail.status);
+			schema_destroy(document);
+			return nullptr;
+		}
 	}
-	return SP_OK;
+	sp_value *layout =
+		sp_make_builtin_object("layout", document, schema_destroy);
+	if (!layout)
+		schema_destroy(document);
+	return layout;
 }
 
-struct layout_state {
-	char *schema;
-	size_t size;
-};
-
-static sp_status layout_prepare(void **state, sp_value settings,
-	const sp_value *, size_t, sp_diagnostic *diag)
+static const vmf_schema_set *layout_schema(const sp_value *value)
 {
-	auto *layout =
-		static_cast<layout_state *>(calloc(1, sizeof(layout_state)));
-	if (!layout)
-		return SP_ERROR;
-	*state = layout;
+	const auto *document = static_cast<const vmf_schema_json_document *>(
+		sp_get_object(value, "layout"));
+	return document ? vmf_schema_json_schemas(document) : nullptr;
+}
+
+static sp_status layout_prepare(void **state, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
+{
 	yyjson_doc *input = sp_parse(settings);
-	yyjson_val *source = yyjson_doc_get_root(input);
 	yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
 	yyjson_mut_val *root = doc ? yyjson_mut_obj(doc) : nullptr;
 	yyjson_mut_doc_set_root(doc, root);
 	yyjson_mut_val *messages =
 		yyjson_mut_obj_add_arr(doc, root, "messages");
 	yyjson_mut_val *message = yyjson_mut_obj(doc);
-	bool ok = yyjson_mut_obj_add_str(doc, root, "format", "vmf-schema/1") &&
+	bool ok = input &&
+		  yyjson_mut_obj_add_str(doc, root, "format", "vmf-schema/1") &&
 		  yyjson_mut_arr_append(messages, message);
 	size_t i, count;
 	yyjson_val *key, *val;
-	yyjson_obj_foreach(source, i, count, key, val)
+	yyjson_obj_foreach(yyjson_doc_get_root(input), i, count, key, val)
 	{
 		yyjson_mut_val *target =
 			yyjson_equals_str(key, "message_standard") ? root
@@ -68,102 +82,139 @@ static sp_status layout_prepare(void **state, sp_value settings,
 		     yyjson_mut_obj_add(target, yyjson_val_mut_copy(doc, key),
 			     yyjson_val_mut_copy(doc, val));
 	}
-	if (ok)
-		layout->schema = yyjson_mut_write(doc, 0, &layout->size);
+	size_t size = 0;
+	char *schema = ok ? yyjson_mut_write(doc, 0, &size) : nullptr;
 	yyjson_mut_doc_free(doc);
 	yyjson_doc_free(input);
-	vmf_schema_json_document *compiled = nullptr;
-	sp_status status = load_schema(
-		{"layout", layout->schema, layout->size}, &compiled, diag);
-	vmf_schema_json_destroy(compiled);
-	return status;
+	*state = load_schema(schema, size, diag);
+	free(schema);
+	return *state ? SP_OK : SP_ERROR;
 }
 
 static void layout_destroy(void *state)
 {
-	auto *layout = static_cast<layout_state *>(state);
-	free(layout->schema);
-	free(layout);
+	sp_value_release(static_cast<const sp_value *>(state));
 }
 
-static sp_status layout_value(void *state, uint64_t, const sp_value *, size_t,
-	sp_emit emit, void *context, sp_diagnostic *)
+static sp_status layout_value(void *state, uint64_t, const sp_value *const *,
+	size_t, sp_emit emit, void *context, sp_diagnostic *)
 {
-	const auto *layout = static_cast<const layout_state *>(state);
-	return emit(context, 0, {"layout", layout->schema, layout->size});
+	return emit(context, 0, static_cast<const sp_value *>(state));
 }
 
-struct field_state {
-	yyjson_doc *settings;
+struct field_location {
+	const sp_value *key;
+	const sp_value *occurrence;
 };
 
-static sp_status field_prepare(void **state, sp_value settings,
-	const sp_value *, size_t, sp_diagnostic *diag)
+struct field_assignment {
+	field_location location;
+	const sp_value *value;
+};
+
+static void clear_location(field_location *location)
 {
-	auto *field =
-		static_cast<field_state *>(calloc(1, sizeof(field_state)));
-	if (!field)
-		return SP_ERROR;
-	*state = field;
-	field->settings = sp_parse(settings);
-	yyjson_val *root = yyjson_doc_get_root(field->settings);
-	const char *key = sp_string(yyjson_obj_get(root, "key"));
+	sp_value_release(location->occurrence);
+	sp_value_release(location->key);
+}
+
+static sp_status load_location(
+	yyjson_val *object, field_location *location, sp_diagnostic *diag)
+{
+	const char *key = sp_string(yyjson_obj_get(object, "key"));
+	yyjson_val *path = yyjson_obj_get(object, "occurrence");
 	if (!key || !*key ||
-		yyjson_arr_size(yyjson_obj_get(root, "occurrence")) >
-			VMF_AUTHOR_ERROR_PATH_CAPACITY)
+		(path && (!yyjson_is_arr(path) ||
+				 yyjson_arr_size(path) >
+					 VMF_AUTHOR_ERROR_PATH_CAPACITY)))
+		return sp_fail(diag, "invalid field key or occurrence");
+	location->key = sp_make_text(key, strlen(key));
+	location->occurrence =
+		path ? sp_from_json("u64[]", path, diag) : nullptr;
+	if (!location->key || (path && !location->occurrence))
 		return sp_fail(diag, "invalid field key or occurrence");
 	return SP_OK;
 }
 
+static sp_status field_prepare(void **state, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
+{
+	auto *location = static_cast<field_location *>(
+		calloc(1, sizeof(field_location)));
+	if (!location)
+		return SP_ERROR;
+	*state = location;
+	yyjson_doc *doc = sp_parse(settings);
+	sp_status status =
+		load_location(yyjson_doc_get_root(doc), location, diag);
+	yyjson_doc_free(doc);
+	return status;
+}
+
 static void field_destroy(void *state)
 {
-	auto *field = static_cast<field_state *>(state);
-	yyjson_doc_free(field->settings);
-	free(field);
+	auto *location = static_cast<field_location *>(state);
+	clear_location(location);
+	free(location);
 }
 
-static sp_status field_value(void *state, uint64_t, const sp_value *in, size_t,
-	sp_emit emit, void *context, sp_diagnostic *)
+static void assignment_destroy(void *object)
 {
-	if (!in[0].data)
-		return SP_OK;
-	auto *field = static_cast<field_state *>(state);
-	yyjson_mut_doc *doc = yyjson_doc_mut_copy(field->settings, nullptr);
-	yyjson_doc *value = sp_parse(in[0]);
-	if (!doc ||
-		!yyjson_mut_obj_add_val(doc, yyjson_mut_doc_get_root(doc),
-			"value",
-			yyjson_val_mut_copy(doc, yyjson_doc_get_root(value)))) {
-		yyjson_mut_doc_free(doc);
-		yyjson_doc_free(value);
-		return SP_ERROR;
-	}
-	yyjson_doc_free(value);
-	return sp_emit_mut(emit, context, 0, "field", doc);
+	auto *assignment = static_cast<field_assignment *>(object);
+	sp_value_release(assignment->value);
+	clear_location(&assignment->location);
+	free(assignment);
 }
 
-struct codec_state {
-	vmf_schema_json_document *document;
+static sp_value *make_assignment(
+	const field_location *location, const sp_value *value)
+{
+	auto *assignment = static_cast<field_assignment *>(
+		malloc(sizeof(field_assignment)));
+	if (!assignment)
+		return nullptr;
+	assignment->location = {sp_value_retain(location->key),
+		sp_value_retain(location->occurrence)};
+	assignment->value = sp_value_retain(value);
+	sp_value *field =
+		sp_make_builtin_object("field", assignment, assignment_destroy);
+	if (!field)
+		assignment_destroy(assignment);
+	return field;
+}
+
+static sp_status field_value(void *state, uint64_t, const sp_value *const *in,
+	size_t, sp_emit emit, void *context, sp_diagnostic *)
+{
+	if (!in[0])
+		return SP_OK;
+	const auto *location = static_cast<const field_location *>(state);
+	return sp_emit_owned(
+		emit, context, 0, make_assignment(location, in[0]));
+}
+
+static sp_status codec_prepare(void **, sp_settings, const sp_value *const *in,
+	size_t, sp_diagnostic *diag)
+{
+	if (!layout_schema(in[0]))
+		return sp_fail(diag, "layout must bind at startup");
+	return SP_OK;
+}
+
+struct decode_state {
 	vmf_envelope_version profile;
 };
 
-static sp_status codec_prepare(
-	void **state, sp_value, const sp_value *in, size_t, sp_diagnostic *diag)
+static sp_status decode_prepare(void **state, sp_settings settings,
+	const sp_value *const *in, size_t count, sp_diagnostic *diag)
 {
+	if (codec_prepare(nullptr, settings, in, count, diag) != SP_OK)
+		return SP_ERROR;
 	auto *codec =
-		static_cast<codec_state *>(calloc(1, sizeof(codec_state)));
+		static_cast<decode_state *>(calloc(1, sizeof(decode_state)));
 	if (!codec)
 		return SP_ERROR;
 	*state = codec;
-	return load_schema(in[0], &codec->document, diag);
-}
-
-static sp_status decode_prepare(void **state, sp_value settings,
-	const sp_value *in, size_t count, sp_diagnostic *diag)
-{
-	if (codec_prepare(state, settings, in, count, diag) != SP_OK)
-		return SP_ERROR;
-	auto *codec = static_cast<codec_state *>(*state);
 	yyjson_doc *doc = sp_parse(settings);
 	const char *profile =
 		sp_string(yyjson_obj_get(yyjson_doc_get_root(doc), "profile"));
@@ -174,13 +225,6 @@ static sp_status decode_prepare(void **state, sp_value settings,
 	yyjson_doc_free(doc);
 	return codec->profile ? SP_OK
 			      : sp_fail(diag, "expected C or D profile");
-}
-
-static void codec_destroy(void *state)
-{
-	auto *codec = static_cast<codec_state *>(state);
-	vmf_schema_json_destroy(codec->document);
-	free(codec);
 }
 
 static const char *field_type(vmf_field_kind kind)
@@ -205,96 +249,88 @@ static const char *field_type(vmf_field_kind kind)
 }
 
 struct assignments {
-	vmf_author_field fields[SP_PORT_LIMIT];
-	vmf_repeat_occurrence paths[SP_PORT_LIMIT]
-				   [VMF_AUTHOR_ERROR_PATH_CAPACITY];
-	uint8_t *bytes[SP_PORT_LIMIT];
+	vmf_author_field *fields;
+	vmf_repeat_occurrence *paths;
 	size_t count;
 };
 
-static void assign_clear(assignments *entries)
+static void clear_assignments(assignments *entries)
 {
-	for (size_t i = 0; i < entries->count; ++i)
-		free(entries->bytes[i]);
+	free(entries->paths);
+	free(entries->fields);
 }
 
-static bool pack_field(
-	vmf_author_field *field, yyjson_val *value, uint8_t **storage)
+static void pack_field(vmf_author_field *field, const sp_value *value)
 {
-	size_t size, bits;
 	switch (field->kind) {
 	case VMF_FIELD_BOOL:
-		field->value.boolean = {yyjson_get_bool(value)};
+		field->value.boolean = {sp_get_bool(value)};
 		break;
 	case VMF_FIELD_UNSIGNED:
-		field->value.unsigned_integer = {yyjson_get_uint(value)};
+		field->value.unsigned_integer = {sp_get_u64(value)};
 		break;
 	case VMF_FIELD_SIGNED:
-		field->value.signed_integer = {yyjson_get_sint(value)};
+		field->value.signed_integer = {sp_get_i64(value)};
 		break;
 	case VMF_FIELD_ENUM:
-		field->value.enumeration = {yyjson_get_uint(value)};
+		field->value.enumeration = {sp_get_u64(value)};
 		break;
 	case VMF_FIELD_SCALED:
-		field->value.scaled = {yyjson_get_uint(value)};
+		field->value.scaled = {sp_get_u64(value)};
 		break;
-	case VMF_FIELD_TEXT:
-		field->value.text = {
-			yyjson_get_str(value), yyjson_get_len(value), true};
-		break;
-	case VMF_FIELD_OCTETS:
-	case VMF_FIELD_BITS:
-		if (!sp_unpack(field_type(field->kind), value, storage, &size,
-			    &bits))
-			return false;
-		if (field->kind == VMF_FIELD_OCTETS)
-			field->value.octets = {*storage, size, true};
-		else
-			field->value.bits = {*storage, bits, true};
+	case VMF_FIELD_TEXT: {
+		sp_span text = sp_get_span(value);
+		field->value.text = {reinterpret_cast<const char *>(text.data),
+			text.size, true};
 		break;
 	}
-	return true;
+	case VMF_FIELD_OCTETS: {
+		sp_span data = sp_get_span(value);
+		field->value.octets = {data.data, data.size, true};
+		break;
+	}
+	case VMF_FIELD_BITS: {
+		sp_span data = sp_get_span(value);
+		field->value.bits = {data.data, sp_get_bit_count(value), true};
+		break;
+	}
+	}
 }
 
-static sp_status assign_field(const vmf_schema_set *set, yyjson_val *item,
-	assignments *entries, sp_diagnostic *diag)
+static sp_status assign_field(const vmf_schema_set *set,
+	const field_assignment *item, assignments *entries, size_t path_offset,
+	sp_diagnostic *diag)
 {
-	const char *key = sp_string(yyjson_obj_get(item, "key"));
-	const char *type = sp_string(yyjson_obj_get(item, "type"));
-	yyjson_val *value = yyjson_obj_get(item, "value");
-	yyjson_val *path = yyjson_obj_get(item, "occurrence");
-	if (!key || !type || !value || (path && !sp_literal("u64[]", path)))
-		return sp_fail(diag, "invalid VMF field assignment");
+	sp_span name = sp_get_span(item->location.key);
+	const char *key = reinterpret_cast<const char *>(name.data);
 	const vmf_message_schema *message = set->messages;
 	const vmf_index_schema *index =
-		vmf_schema_find_key(message, {key, strlen(key)});
+		vmf_schema_find_key(message, {key, name.size});
 	vmf_index_info info = {};
 	if (!index ||
 		vmf_schema_index_info(set, message, index, &info) != VMF_OK)
 		return sp_fail(diag, "VMF field %s is outside the layout", key);
-	if (strcmp(type, field_type(info.kind)) || !sp_literal(type, value))
+	const char *type = sp_value_type(item->value);
+	if (strcmp(type, field_type(info.kind)))
 		return sp_fail(diag, "VMF field %s expects %s", key,
 			field_type(info.kind));
-	size_t depth = yyjson_arr_size(path);
-	if (depth != index->repeat_code.count ||
-		depth > VMF_AUTHOR_ERROR_PATH_CAPACITY)
+	size_t depth = sp_get_count(item->location.occurrence);
+	if (depth != index->repeat_code.count)
 		return sp_fail(diag,
 			"VMF field %s needs %zu occurrence indexes", key,
 			index->repeat_code.count);
-	size_t n = entries->count++;
-	vmf_author_field *field = entries->fields + n;
-	auto *occurrence = entries->paths[n];
+	vmf_author_field *field = entries->fields + entries->count;
+	vmf_repeat_occurrence *occurrence =
+		depth ? entries->paths + path_offset : nullptr;
 	for (size_t i = 0; i < depth; ++i)
 		occurrence[i] = {index->repeat_code.parts[i].id,
-			yyjson_get_uint(yyjson_arr_get(path, i))};
-	field->address = {
-		0, message, index, {}, depth ? occurrence : nullptr, depth};
-	field->kind = info.kind;
-	if (!pack_field(field, value, entries->bytes + n) ||
-		vmf_author_validate_field(set, field, nullptr) != VMF_OK)
+			sp_get_u64(sp_get_item(item->location.occurrence, i))};
+	*field = {{0, message, index, {}, occurrence, depth}, info.kind, {}};
+	pack_field(field, item->value);
+	if (vmf_author_validate_field(set, field, nullptr) != VMF_OK)
 		return sp_fail(
 			diag, "VMF field %s has invalid value or address", key);
-	for (size_t i = 0; i < n; ++i) {
+	for (size_t i = 0; i < entries->count; ++i) {
 		const vmf_author_address &other = entries->fields[i].address;
 		if (other.index != index)
 			continue;
@@ -306,61 +342,140 @@ static sp_status assign_field(const vmf_schema_set *set, yyjson_val *item,
 			return sp_fail(
 				diag, "duplicate VMF field %s occurrence", key);
 	}
+	++entries->count;
 	return SP_OK;
 }
 
-static sp_status assign_tuple(const vmf_schema_set *set, yyjson_val *tuple,
+static sp_status assign_tuple(const vmf_schema_set *set, const sp_value *tuple,
 	assignments *entries, sp_diagnostic *diag)
 {
-	if (!yyjson_is_arr(tuple) || yyjson_arr_size(tuple) > SP_PORT_LIMIT)
+	size_t count = sp_get_count(tuple);
+	const char *type = sp_value_type(tuple);
+	if (!type || strcmp(type, "tuple") || count > SP_PORT_LIMIT)
 		return sp_fail(diag, "invalid VMF field tuple");
-	size_t i, count;
-	yyjson_val *entry;
-	yyjson_arr_foreach(tuple, i, count, entry)
-	{
-		if (yyjson_is_null(entry))
+	const field_assignment *items[SP_PORT_LIMIT];
+	size_t fields = 0;
+	size_t paths = 0;
+	for (size_t i = 0; i < count; ++i) {
+		const sp_value *entry = sp_get_item(tuple, i);
+		if (!entry)
 			continue;
-		const char *type = sp_string(yyjson_obj_get(entry, "type"));
-		if (!type || strcmp(type, "field"))
+		const auto *item = static_cast<const field_assignment *>(
+			sp_get_object(entry, "field"));
+		if (!item)
 			return sp_fail(diag, "VMF payload expects field cards");
-		if (assign_field(set, yyjson_obj_get(entry, "value"), entries,
-			    diag) != SP_OK)
+		items[fields++] = item;
+		paths += sp_get_count(item->location.occurrence);
+	}
+	if (!fields)
+		return SP_OK;
+	entries->fields = static_cast<vmf_author_field *>(
+		malloc(fields * sizeof(vmf_author_field)));
+	if (paths)
+		entries->paths = static_cast<vmf_repeat_occurrence *>(
+			malloc(paths * sizeof(vmf_repeat_occurrence)));
+	if (!entries->fields || (paths && !entries->paths))
+		return SP_ERROR;
+	size_t offset = 0;
+	for (size_t i = 0; i < fields; ++i) {
+		if (assign_field(set, items[i], entries, offset, diag) != SP_OK)
 			return SP_ERROR;
+		offset += sp_get_count(items[i]->location.occurrence);
 	}
 	return SP_OK;
 }
 
-static sp_status assemble(void *state, uint64_t, const sp_value *in, size_t,
-	sp_emit emit, void *context, sp_diagnostic *diag)
+struct payload_value {
+	const sp_value *layout;
+	const sp_value *tuple;
+	assignments entries;
+};
+
+static void payload_destroy(void *object)
 {
-	auto *codec = static_cast<codec_state *>(state);
-	const vmf_schema_set *set = vmf_schema_json_schemas(codec->document);
-	yyjson_doc *input = sp_parse(in[1]);
-	yyjson_val *tuple = yyjson_doc_get_root(input);
-	assignments entries = {};
-	sp_status status = assign_tuple(set, tuple, &entries, diag);
-	assign_clear(&entries);
-	if (status == SP_OK) {
-		yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
-		yyjson_mut_val *root = doc ? yyjson_mut_obj(doc) : nullptr;
-		yyjson_mut_doc_set_root(doc, root);
-		if (yyjson_mut_obj_add_val(doc, root, "fields",
-			    yyjson_val_mut_copy(doc, tuple)))
-			status = sp_emit_mut(emit, context, 0, "payload", doc);
-		else {
-			yyjson_mut_doc_free(doc);
-			status = SP_ERROR;
-		}
-	}
-	yyjson_doc_free(input);
-	return status;
+	auto *payload = static_cast<payload_value *>(object);
+	clear_assignments(&payload->entries);
+	sp_value_release(payload->tuple);
+	sp_value_release(payload->layout);
+	free(payload);
 }
 
-static sp_status encode(void *state, const sp_value *in, sp_emit emit,
-	void *context, sp_diagnostic *diag, vmf_envelope_version profile)
+static sp_value *make_payload(
+	const sp_value *layout, const sp_value *tuple, sp_diagnostic *diag)
 {
-	auto *codec = static_cast<codec_state *>(state);
-	const vmf_schema_set *set = vmf_schema_json_schemas(codec->document);
+	auto *payload =
+		static_cast<payload_value *>(calloc(1, sizeof(payload_value)));
+	if (!payload)
+		return nullptr;
+	payload->layout = sp_value_retain(layout);
+	payload->tuple = sp_value_retain(tuple);
+	if (layout && assign_tuple(layout_schema(layout), tuple,
+			      &payload->entries, diag) != SP_OK) {
+		payload_destroy(payload);
+		return nullptr;
+	}
+	sp_value *value =
+		sp_make_builtin_object("payload", payload, payload_destroy);
+	if (!value)
+		payload_destroy(payload);
+	return value;
+}
+
+static sp_status assemble(void *, uint64_t, const sp_value *const *in, size_t,
+	sp_emit emit, void *context, sp_diagnostic *diag)
+{
+	return sp_emit_owned(
+		emit, context, 0, make_payload(in[0], in[1], diag));
+}
+
+sp_value *sp_vmf_literal(
+	const char *type, yyjson_val *value, sp_diagnostic *diag, size_t depth)
+{
+	if (!strcmp(type, "layout")) {
+		size_t size = 0;
+		char *schema = yyjson_val_write(value, 0, &size);
+		sp_value *layout = load_schema(schema, size, diag);
+		free(schema);
+		return layout;
+	}
+	if (!strcmp(type, "field")) {
+		field_location location = {};
+		sp_value *field = nullptr;
+		if (load_location(value, &location, diag) == SP_OK) {
+			const char *kind =
+				sp_string(yyjson_obj_get(value, "type"));
+			if (kind) {
+				sp_value *input = sp_from_json(kind,
+					yyjson_obj_get(value, "value"), diag,
+					depth + 1);
+				if (input)
+					field = make_assignment(
+						&location, input);
+				sp_value_release(input);
+			}
+		}
+		clear_location(&location);
+		return field;
+	}
+	if (!strcmp(type, "payload")) {
+		sp_value *fields = sp_from_json("tuple",
+			yyjson_obj_get(value, "fields"), diag, depth + 1);
+		sp_value *payload =
+			fields ? make_payload(nullptr, fields, diag) : nullptr;
+		sp_value_release(fields);
+		return payload;
+	}
+	return nullptr;
+}
+
+static sp_status encode(const sp_value *const *in, sp_emit emit, void *context,
+	sp_diagnostic *diag, vmf_envelope_version profile)
+{
+	const vmf_schema_set *set = layout_schema(in[0]);
+	const auto *payload = static_cast<const payload_value *>(
+		sp_get_object(in[1], "payload"));
+	if (!set || !payload)
+		return sp_fail(diag, "invalid VMF layout or payload object");
 	vmf_author_options options = vmf_author_options_for_schemas(set);
 	options.codec.profile = profile;
 	vmf_message_header message = {};
@@ -378,16 +493,19 @@ static sp_status encode(void *state, const sp_value *in, sp_emit emit,
 	vmf_envelope_event envelope = {static_cast<uint8_t>(profile), &header,
 		vmf_header_layout(profile).size, VMF_LENGTH_UNKNOWN,
 		VMF_LENGTH_UNKNOWN};
-	yyjson_doc *input = sp_parse(in[1]);
-	assignments entries = {};
-	sp_status status = assign_tuple(set,
-		yyjson_obj_get(yyjson_doc_get_root(input), "fields"), &entries,
-		diag);
+	assignments rebound = {};
+	const assignments *entries = &payload->entries;
+	sp_status status = SP_OK;
+	/* Cached addresses borrow the layout they were bound against. */
+	if (payload->layout != in[0]) {
+		status = assign_tuple(set, payload->tuple, &rebound, diag);
+		entries = &rebound;
+	}
 	vmf_author_result *result = nullptr;
 	if (status == SP_OK) {
 		vmf_author_error failure = {};
-		code = vmf_author_encode(&options, &envelope, entries.fields,
-			entries.count, nullptr, 0, &result, &failure);
+		code = vmf_author_encode(&options, &envelope, entries->fields,
+			entries->count, nullptr, 0, &result, &failure);
 		if (code != VMF_OK)
 			status = sp_fail(diag, "VMF encode failed (%d)%s%.*s",
 				code, failure.index ? " at " : "",
@@ -396,33 +514,25 @@ static sp_status encode(void *state, const sp_value *in, sp_emit emit,
 					      : 0,
 				failure.index ? failure.index->key.data : "");
 	}
-	if (status == SP_OK) {
-		yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
-		if (!doc) {
-			status = SP_ERROR;
-		} else {
-			yyjson_mut_doc_set_root(
-				doc, sp_hex(doc, vmf_author_result_data(result),
-					     vmf_author_result_size(result)));
-			status = sp_emit_mut(emit, context, 0, "octets", doc);
-		}
-	}
+	if (status == SP_OK)
+		status = sp_emit_owned(emit, context, 0,
+			sp_make_octets(vmf_author_result_data(result),
+				vmf_author_result_size(result)));
 	vmf_author_result_destroy(result);
-	assign_clear(&entries);
-	yyjson_doc_free(input);
+	clear_assignments(&rebound);
 	return status;
 }
 
-static sp_status encode_c(void *state, uint64_t, const sp_value *in, size_t,
+static sp_status encode_c(void *, uint64_t, const sp_value *const *in, size_t,
 	sp_emit emit, void *context, sp_diagnostic *diag)
 {
-	return encode(state, in, emit, context, diag, VMF_ENVELOPE_C);
+	return encode(in, emit, context, diag, VMF_ENVELOPE_C);
 }
 
-static sp_status encode_d(void *state, uint64_t, const sp_value *in, size_t,
+static sp_status encode_d(void *, uint64_t, const sp_value *const *in, size_t,
 	sp_emit emit, void *context, sp_diagnostic *diag)
 {
-	return encode(state, in, emit, context, diag, VMF_ENVELOPE_D);
+	return encode(in, emit, context, diag, VMF_ENVELOPE_D);
 }
 
 struct decoded {
@@ -569,20 +679,16 @@ static bool decoded_event(decoded *out, const vmf_event *event)
 			       key->standard_version.value));
 }
 
-static sp_status decode(void *state, uint64_t, const sp_value *in, size_t,
-	sp_emit emit, void *context, sp_diagnostic *diag)
+static sp_status decode(void *state, uint64_t, const sp_value *const *in,
+	size_t, sp_emit emit, void *context, sp_diagnostic *diag)
 {
-	const auto *codec = static_cast<const codec_state *>(state);
-	const vmf_schema_set *set = vmf_schema_json_schemas(codec->document);
+	const auto *codec = static_cast<const decode_state *>(state);
+	const vmf_schema_set *set = layout_schema(in[0]);
+	if (!set)
+		return sp_fail(diag, "invalid VMF layout object");
 	vmf_options options = vmf_options_for_schemas(set);
 	options.profile = codec->profile;
-	yyjson_doc *input = sp_parse(in[1]);
-	uint8_t *bytes;
-	size_t size;
-	bool valid = sp_unhex(yyjson_doc_get_root(input), &bytes, &size);
-	yyjson_doc_free(input);
-	if (!valid)
-		return sp_fail(diag, "invalid VMF octets");
+	sp_span bytes = sp_get_span(in[1]);
 	vmf_decoder *reader = nullptr;
 	vmf_status code = vmf_decoder_create(&options, &reader, nullptr);
 	if (code == VMF_OK)
@@ -593,7 +699,7 @@ static sp_status decode(void *state, uint64_t, const sp_value *in, size_t,
 	yyjson_mut_doc_set_root(output.doc, output.root);
 	output.fields =
 		yyjson_mut_obj_add_arr(output.doc, output.root, "fields");
-	vmf_input data = {bytes, size, 0, true};
+	vmf_input data = {bytes.data, bytes.size, 0, true};
 	while (code == VMF_OK && output.fields) {
 		vmf_event event = {};
 		code = vmf_decoder_next(reader, &data, &event);
@@ -607,11 +713,11 @@ static sp_status decode(void *state, uint64_t, const sp_value *in, size_t,
 			break;
 	}
 	free(output.chunk);
-	free(bytes);
 	vmf_decoder_destroy(reader);
-	if (code == VMF_OK && output.fields && data.used == size &&
+	if (code == VMF_OK && output.fields && data.used == bytes.size &&
 		yyjson_mut_obj_get(output.root, "identity"))
-		return sp_emit_mut(emit, context, 0, "json", output.doc);
+		return sp_emit_owned(
+			emit, context, 0, sp_json_from_mut(output.doc));
 	yyjson_mut_doc_free(output.doc);
 	return sp_fail(
 		diag, "VMF decode failed (%d) at byte %zu", code, data.used);
@@ -643,15 +749,15 @@ static const sp_action actions[] = {
 		SP_COUNT(field_settings), 0, field_prepare, nullptr,
 		field_value, field_destroy},
 	{"vmf.payload", "Assemble VMF payload", assembly, 2, payload, 1,
-		nullptr, 0, 0, codec_prepare, nullptr, assemble, codec_destroy},
+		nullptr, 0, 0, codec_prepare, nullptr, assemble, nullptr},
 	{"vmf.encode-c", "Encode VMF C", encode_in, 2, data, 1, nullptr, 0, 0,
-		codec_prepare, nullptr, encode_c, codec_destroy},
+		codec_prepare, nullptr, encode_c, nullptr},
 	{"vmf.encode-d", "Encode VMF D", encode_in, 2, data, 1, nullptr, 0, 0,
-		codec_prepare, nullptr, encode_d, codec_destroy},
+		codec_prepare, nullptr, encode_d, nullptr},
 	{"vmf.decode", "Decode VMF", decode_in, 2, json, 1, profile, 1, 0,
-		decode_prepare, nullptr, decode, codec_destroy}};
+		decode_prepare, nullptr, decode, free}};
 
-sp_status sp_vmf_register(const sp_host_v1 *host)
+sp_status sp_vmf_register(const sp_host_v2 *host)
 {
 	return sp_register(host, actions, SP_COUNT(actions));
 }

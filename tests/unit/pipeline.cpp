@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -16,23 +17,69 @@ using std::vector;
 
 struct item {
 	uint64_t id;
-	string value;
+	const sp_value *value;
 };
 
 vector<item> samples;
 unsigned opened;
+unsigned destroyed;
 
-sp_status source(void *, uint64_t id, const sp_value *, size_t, sp_emit emit,
-	void *context, sp_diagnostic *)
+void clear_samples()
+{
+	for (const auto &sample : samples)
+		sp_value_release(sample.value);
+	samples.clear();
+}
+
+string text(const sp_value *value)
+{
+	sp_span span = sp_get_span(value);
+	return span.data ?
+		string(reinterpret_cast<const char *>(span.data), span.size) :
+		string();
+}
+
+sp_status source(void *, uint64_t id, const sp_value *const *, size_t,
+	sp_emit emit, void *context, sp_diagnostic *)
 {
 	if (id > 3)
 		return SP_END;
-	const char *value = id == 2 ? "\"invalid\"" : "\"17\"";
-	if (emit(context, 0, {"text", value, strlen(value)}) != SP_OK)
+	const char *value = id == 2 ? "invalid" : "17";
+	if (sp_emit_owned(emit, context, 0,
+		    sp_make_text(value, strlen(value))) != SP_OK)
 		return SP_ERROR;
 	if (id == 3)
-		return emit(context, 1, {"text", "\"yes\"", 5});
+		return sp_emit_owned(emit, context, 1, sp_make_text("yes", 3));
 	return SP_OK;
+}
+
+void destroy_record(void *data)
+{
+	++destroyed;
+	free(data);
+}
+
+sp_status record_source(void *, uint64_t id, const sp_value *const *,
+	size_t, sp_emit emit, void *context, sp_diagnostic *)
+{
+	if (id > 1)
+		return SP_END;
+	auto *number = static_cast<uint64_t *>(malloc(sizeof(uint64_t)));
+	if (!number)
+		return SP_ERROR;
+	*number = 42;
+	sp_value *value = sp_make_object("test.record", number, destroy_record);
+	if (!value)
+		free(number);
+	return sp_emit_owned(emit, context, 0, value);
+}
+
+sp_status failed_source(void *state, uint64_t id, const sp_value *const *in,
+	size_t count, sp_emit emit, void *context, sp_diagnostic *diag)
+{
+	sp_status result = record_source(state, id, in, count, emit, context,
+		diag);
+	return result == SP_OK ? SP_ERROR : result;
 }
 
 sp_status on_open(void *, sp_diagnostic *)
@@ -41,21 +88,27 @@ sp_status on_open(void *, sp_diagnostic *)
 	return SP_OK;
 }
 
-sp_status sample(void *, uint64_t id, const sp_value *in, size_t, sp_emit,
-	void *, sp_diagnostic *)
+sp_status sample(void *, uint64_t id, const sp_value *const *in, size_t,
+	sp_emit, void *, sp_diagnostic *)
 {
-	samples.push_back(
-		{id, in[0].data ? string(in[0].data, in[0].size) : string()});
+	samples.push_back({id, sp_value_retain(in[0])});
 	return SP_OK;
 }
 
 const sp_port source_ports[] = {{"out", "text", 0}, {"optional", "text", 0}};
+const sp_port record_ports[] = {{"out", "test.record", 0}};
 const sp_port probe_ports[] = {{"in", "any", SP_OPTIONAL}};
 const sp_action fixture[] = {
 	{"test.source", "Source", nullptr, 0, source_ports, 2, nullptr, 0,
 		SP_SOURCE, nullptr, on_open, source, nullptr},
 	{"test.probe", "Probe", probe_ports, 1, nullptr, 0, nullptr, 0, 0,
-		nullptr, nullptr, sample, nullptr}};
+		nullptr, nullptr, sample, nullptr},
+	{"test.record-source", "Record source", nullptr, 0, record_ports,
+		1, nullptr, 0, SP_SOURCE, nullptr, nullptr, record_source,
+		nullptr},
+	{"test.failed-source", "Failed source", nullptr, 0, record_ports,
+		1, nullptr, 0, SP_SOURCE, nullptr, nullptr, failed_source,
+		nullptr}};
 
 struct Graph {
 	sp_registry registry = {};
@@ -67,12 +120,13 @@ struct Graph {
 		EXPECT_EQ(SP_OK, sp_registry_init(&registry, true, &diag));
 		for (const auto &action : fixture)
 			registry.actions[registry.count++] = &action;
-		samples.clear();
 		opened = 0;
+		destroyed = 0;
 	}
 	~Graph()
 	{
 		sp_graph_destroy(graph);
+		clear_samples();
 		sp_registry_destroy(&registry);
 	}
 	sp_status compile(const char *json)
@@ -86,7 +140,7 @@ struct Graph {
 	}
 };
 
-TEST(Registry, SameV1DescriptorsFromCStaticAndSharedClients)
+TEST(Registry, SameV2DescriptorsFromCStaticAndSharedClients)
 {
 	EXPECT_TRUE(sp_check_c_header());
 	sp_registry linked, shared;
@@ -205,7 +259,7 @@ TEST(Events, ReportsSnapshotCardLabelsWithStableNodeIds)
 	EXPECT_EQ("result", reports[1].node);
 	EXPECT_TRUE(reports[1].label.empty());
 	ASSERT_EQ(1u, samples.size());
-	EXPECT_EQ("\"17\"", samples[0].value);
+	EXPECT_EQ("17", text(samples[0].value));
 }
 
 TEST(Events, RunsJoinAfterAbsenceAndIsolatesFailedBranches)
@@ -229,16 +283,26 @@ TEST(Events, RunsJoinAfterAbsenceAndIsolatesFailedBranches)
 	EXPECT_EQ(1u, opened);
 	ASSERT_EQ(5u, samples.size());
 	EXPECT_EQ(1u, samples[0].id);
-	EXPECT_EQ("\"17\"", samples[0].value);
+	EXPECT_EQ("17", text(samples[0].value));
 	EXPECT_EQ(1u, samples[1].id);
-	EXPECT_EQ(R"([{"type":"u64","value":17},null])", samples[1].value);
+	const sp_value *first = samples[1].value;
+	EXPECT_STREQ("tuple", sp_value_type(first));
+	ASSERT_EQ(2u, sp_get_count(first));
+	EXPECT_STREQ("u64", sp_value_type(sp_get_item(first, 0)));
+	EXPECT_EQ(17u, sp_get_u64(sp_get_item(first, 0)));
+	EXPECT_EQ(nullptr, sp_get_item(first, 1));
 	EXPECT_EQ(2u, samples[2].id);
-	EXPECT_EQ("\"invalid\"", samples[2].value);
+	EXPECT_EQ("invalid", text(samples[2].value));
 	EXPECT_EQ(3u, samples[3].id);
-	EXPECT_EQ("\"17\"", samples[3].value);
-	EXPECT_EQ(
-		R"([{"type":"u64","value":17},{"type":"text","value":"yes"}])",
-		samples[4].value);
+	EXPECT_EQ("17", text(samples[3].value));
+	EXPECT_EQ(3u, samples[4].id);
+	const sp_value *last = samples[4].value;
+	EXPECT_STREQ("tuple", sp_value_type(last));
+	ASSERT_EQ(2u, sp_get_count(last));
+	EXPECT_STREQ("u64", sp_value_type(sp_get_item(last, 0)));
+	EXPECT_EQ(17u, sp_get_u64(sp_get_item(last, 0)));
+	EXPECT_STREQ("text", sp_value_type(sp_get_item(last, 1)));
+	EXPECT_EQ("yes", text(sp_get_item(last, 1)));
 }
 
 TEST(Events, RoutesConditionsAndBuildsIndexesAndMeasuresArrays)
@@ -276,9 +340,156 @@ TEST(Events, RoutesConditionsAndBuildsIndexesAndMeasuresArrays)
 	EXPECT_EQ(SP_OK, run.run());
 	ASSERT_EQ(6u, samples.size());
 	for (size_t i = 0; i < samples.size(); i += 2) {
-		EXPECT_EQ("\"fallback\"", samples[i].value);
-		EXPECT_EQ("2", samples[i + 1].value);
+		EXPECT_STREQ("text", sp_value_type(samples[i].value));
+		EXPECT_EQ("fallback", text(samples[i].value));
+		EXPECT_STREQ("u64", sp_value_type(samples[i + 1].value));
+		EXPECT_EQ(2u, sp_get_u64(samples[i + 1].value));
 	}
+}
+
+TEST(Events, SharesNativeObjectsAcrossBranchesAndJoinSlots)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"test.record-source"},
+		{"id":"direct","action":"test.probe",
+		 "inputs":{"in":{"node":"source","output":"out"}}},
+		{"id":"join","action":"core.join","inputs":{
+		 "item.0":{"node":"source","output":"out"},
+		 "item.1":{"node":"source","output":"out"}}},
+		{"id":"joined","action":"test.probe",
+		 "inputs":{"in":{"node":"join","output":"values"}}}
+	]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(2u, samples.size());
+	const sp_value *record = samples[0].value;
+	const sp_value *tuple = samples[1].value;
+	ASSERT_EQ(2u, sp_get_count(tuple));
+	EXPECT_EQ(record, sp_get_item(tuple, 0));
+	EXPECT_EQ(record, sp_get_item(tuple, 1));
+	EXPECT_EQ(nullptr, sp_get_item(tuple, 2));
+	EXPECT_EQ(nullptr, sp_get_object(record, "test.other"));
+	sp_value_release(record);
+	samples[0].value = nullptr;
+	EXPECT_EQ(0u, destroyed);
+	const auto *number = static_cast<const uint64_t *>(
+		sp_get_object(sp_get_item(tuple, 0), "test.record"));
+	ASSERT_NE(nullptr, number);
+	EXPECT_EQ(42u, *number);
+	clear_samples();
+	EXPECT_EQ(1u, destroyed);
+}
+
+TEST(Events, ReleasesAValueEmittedByAFailedInvocation)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"test.failed-source"},
+		{"id":"dependent","action":"test.probe",
+		 "inputs":{"in":{"node":"source","output":"out"}}}
+	]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	EXPECT_EQ(SP_ERROR, run.run());
+	EXPECT_TRUE(samples.empty());
+	EXPECT_EQ(1u, destroyed);
+}
+
+TEST(Compiler, MaterializesExactBitsAndIntegerArraysAtStartup)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"test.source"},
+		{"id":"bits","action":"core.constant",
+		 "settings":{"type":"bits"},
+		 "inputs":{"value":{"type":"bits","value":{
+		 "hex":"8501","count":9}}}},
+		{"id":"numbers","action":"core.constant",
+		 "settings":{"type":"u64[]"},
+		 "inputs":{"value":{"type":"u64[]","value":[
+		 0,18446744073709551615]}}},
+		{"id":"join","action":"core.join","inputs":{
+		 "item.0":{"node":"bits","output":"value"},
+		 "item.1":{"node":"numbers","output":"value"},
+		 "item.2":{"node":"source","output":"out"}}},
+		{"id":"probe","action":"test.probe",
+		 "inputs":{"in":{"node":"join","output":"values"}}}
+	]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(3u, samples.size());
+	const sp_value *bits = sp_get_item(samples.front().value, 0);
+	const sp_value *numbers = sp_get_item(samples.front().value, 1);
+	EXPECT_STREQ("bits", sp_value_type(bits));
+	EXPECT_EQ(9u, sp_get_bit_count(bits));
+	sp_span bytes = sp_get_span(bits);
+	ASSERT_EQ(2u, bytes.size);
+	ASSERT_NE(nullptr, bytes.data);
+	EXPECT_EQ(0x85u, bytes.data[0]);
+	EXPECT_EQ(0x01u, bytes.data[1]);
+	EXPECT_STREQ("u64[]", sp_value_type(numbers));
+	ASSERT_EQ(2u, sp_get_count(numbers));
+	EXPECT_STREQ("u64", sp_value_type(sp_get_item(numbers, 0)));
+	EXPECT_EQ(0u, sp_get_u64(sp_get_item(numbers, 0)));
+	EXPECT_EQ(UINT64_MAX, sp_get_u64(sp_get_item(numbers, 1)));
+	for (const auto &sample : samples) {
+		EXPECT_EQ(bits, sp_get_item(sample.value, 0));
+		EXPECT_EQ(numbers, sp_get_item(sample.value, 1));
+	}
+}
+
+TEST(Compiler, RejectsIntegerLiteralsThatWouldRoundToF64)
+{
+	Graph run;
+	auto compile = [&run](const char *number) {
+		string flow = R"({"format":"stream-pipeline/1","nodes":[
+			{"id":"source","action":"test.source"},
+			{"id":"probe","action":"test.probe",
+			 "inputs":{"in":{"type":"f64","value":)";
+		flow += number;
+		flow += "}}}]}";
+		return run.compile(flow.c_str());
+	};
+	ASSERT_EQ(SP_ERROR, compile("9007199254740993")) << run.diag.text;
+	EXPECT_EQ(0u, opened);
+	ASSERT_EQ(SP_OK, compile("9007199254740992")) << run.diag.text;
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(3u, samples.size());
+	for (const auto &sample : samples) {
+		EXPECT_STREQ("f64", sp_value_type(sample.value));
+		EXPECT_EQ(0x1p53, sp_get_f64(sample.value));
+	}
+}
+
+TEST(Values, ReservedObjectTypeLeavesOwnershipWithCaller)
+{
+	unsigned calls = 0;
+	auto destroy = [](void *data) {
+		++*static_cast<unsigned *>(data);
+	};
+	sp_value *value = sp_make_object("json", &calls, destroy);
+	EXPECT_EQ(nullptr, value);
+	sp_value_release(value);
+	EXPECT_EQ(0u, calls);
+}
+
+TEST(Values, SequenceNestingStopsAtThePublicDepthLimit)
+{
+	sp_value *sequence = sp_make_sequence("tuple", nullptr, 0);
+	ASSERT_NE(nullptr, sequence);
+	for (size_t depth = 1; depth < SP_VALUE_MAX_DEPTH; ++depth) {
+		const sp_value *entries[] = {sequence};
+		sp_value *next = sp_make_sequence("tuple", entries, 1);
+		sp_value_release(sequence);
+		ASSERT_NE(nullptr, next) << "depth " << depth + 1;
+		sequence = next;
+	}
+
+	const sp_value *entries[] = {sequence};
+	sp_value *past_limit = sp_make_sequence("tuple", entries, 1);
+	EXPECT_EQ(nullptr, past_limit);
+	sp_value_release(past_limit);
+	sp_value_release(sequence);
 }
 
 TEST(Xml, RejectsDtdBeforeXPathCanObserveIt)

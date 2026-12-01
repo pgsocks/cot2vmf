@@ -1,9 +1,10 @@
 find_package(Threads REQUIRED)
 
-add_library(sp_values STATIC value.cpp)
+# All modules use the same implementation for the ABI's opaque value handles.
+add_library(sp_values SHARED native_value.cpp value.cpp)
 target_include_directories(sp_values PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(sp_values PUBLIC yyjson)
-set_target_properties(sp_values PROPERTIES CXX_VISIBILITY_PRESET hidden)
+set_target_properties(sp_values PROPERTIES SOVERSION 2)
 
 add_library(stream_json_static STATIC json_plugin.cpp)
 target_link_libraries(stream_json_static PRIVATE sp_values)
@@ -12,10 +13,10 @@ target_compile_definitions(stream_json PRIVATE SP_SHARED_MODULE)
 target_link_libraries(stream_json PRIVATE sp_values)
 target_link_options(stream_json PRIVATE "LINKER:--exclude-libs,ALL")
 set_target_properties(stream_json PROPERTIES
-	PREFIX "" CXX_VISIBILITY_PRESET hidden
+	PREFIX "" CXX_VISIBILITY_PRESET hidden INSTALL_RPATH "$ORIGIN"
 )
 
-add_library(sp_runner STATIC graph.cpp registry.cpp builtin.cpp io.cpp
+add_library(sp_runner STATIC config_value.cpp graph.cpp registry.cpp builtin.cpp io.cpp
 	xml.cpp vmf.cpp)
 target_link_libraries(sp_runner PUBLIC sp_values PRIVATE
 	stream_json_static tak_gateway cot::cot vmf::schema_json
@@ -36,8 +37,10 @@ target_include_directories(stream-pipeline PRIVATE "${CMAKE_CURRENT_BINARY_DIR}"
 target_link_libraries(stream-pipeline PRIVATE
 	sp_runner civetweb-c-library Threads::Threads
 )
+set_target_properties(stream-pipeline PROPERTIES
+	INSTALL_RPATH "$ORIGIN/../lib/stream-pipeline")
 
-install(TARGETS stream-pipeline stream_json
+install(TARGETS stream-pipeline stream_json sp_values
 	RUNTIME DESTINATION bin LIBRARY DESTINATION lib/stream-pipeline)
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/stream_pipeline"
 	DESTINATION include)

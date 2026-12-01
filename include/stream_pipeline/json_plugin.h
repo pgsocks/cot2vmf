@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 /* Register the three JSON actions from the static JSON archive. */
-sp_status sp_json_register_v1(const sp_host_v1 *host);
+sp_status sp_json_register_v2(const sp_host_v2 *host);
 
 #ifdef __cplusplus
 }

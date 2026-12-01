@@ -10,7 +10,7 @@
 #include <unistd.h>
 
 struct result {
-	sp_value value;
+	const sp_value *value;
 	bool failed;
 };
 
@@ -52,9 +52,8 @@ struct sp_graph {
 
 static void clear_result(result *slot)
 {
-	free(const_cast<char *>(slot->value.data));
-	slot->value.data = nullptr;
-	slot->value.size = 0;
+	sp_value_release(slot->value);
+	slot->value = nullptr;
 	slot->failed = false;
 }
 
@@ -200,7 +199,6 @@ static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 				    card->types[j]))
 				return sp_fail(
 					diag, "%s: invalid type setting", id);
-			card->out[j].value.type = card->types[j];
 		}
 		source |= (action->flags & SP_SOURCE) != 0;
 	}
@@ -216,7 +214,6 @@ static sp_status bind_input(sp_graph *graph, node *card, const sp_port *port,
 	if (!resolve_type(card, port->type, bind->type))
 		return sp_fail(diag, "%s: invalid type setting", card->id);
 	bind->optional = (port->flags & SP_OPTIONAL) != 0;
-	bind->literal.value.type = bind->type;
 	if (!value) {
 		if (bind->optional)
 			return SP_OK;
@@ -229,12 +226,12 @@ static sp_status bind_input(sp_graph *graph, node *card, const sp_port *port,
 			!sp_literal(type, literal))
 			return sp_fail(diag, "%s.%s: invalid typed literal",
 				card->id, name);
-		snprintf(bind->type, sizeof(bind->type), "%s", type);
-		size_t size;
-		char *data = yyjson_val_write(literal, 0, &size);
-		if (!data)
-			return sp_fail(diag, "could not copy literal");
-		bind->literal.value = {bind->type, data, size};
+		sp_diagnostic detail = {};
+		bind->literal.value = sp_from_json(type, literal, &detail);
+		if (!bind->literal.value)
+			return sp_fail(diag, "%s.%s: invalid typed literal%s%s",
+				card->id, name, *detail.text ? ": " : "",
+				detail.text);
 		return SP_OK;
 	}
 	const char *id = sp_string(yyjson_obj_get(value, "node"));
@@ -246,7 +243,7 @@ static sp_status bind_input(sp_graph *graph, node *card, const sp_port *port,
 	for (size_t i = 0; i < producer->action->output_count; ++i) {
 		if (strcmp(output, producer->action->outputs[i].name))
 			continue;
-		const char *type = producer->out[i].value.type;
+		const char *type = producer->types[i];
 		if (!sp_matches(bind->type, type))
 			return sp_fail(diag, "%s.%s: expected %s, got %s",
 				card->id, name, bind->type, type);
@@ -254,7 +251,6 @@ static sp_status bind_input(sp_graph *graph, node *card, const sp_port *port,
 			!(producer->action->flags & SP_STARTUP))
 			return sp_fail(diag, "%s.%s: needs a startup value",
 				card->id, name);
-		snprintf(bind->type, sizeof(bind->type), "%s", type);
 		bind->producer = producer;
 		bind->upstream = producer->out + i;
 		return SP_OK;
@@ -334,28 +330,13 @@ static sp_status order_nodes(sp_graph *graph, sp_diagnostic *diag)
 	return SP_OK;
 }
 
-static sp_status capture(void *context, size_t port, sp_value value)
+static sp_status capture(void *context, size_t port, const sp_value *value)
 {
 	auto *card = static_cast<node *>(context);
-	if (port >= card->action->output_count)
+	if (port >= card->action->output_count || card->out[port].value ||
+		!sp_matches(card->types[port], sp_value_type(value)))
 		return SP_ERROR;
-	result *slot = card->out + port;
-	if (slot->value.data || !value.type || !value.data ||
-		!sp_matches(slot->value.type, value.type) ||
-		value.size > SP_VALUE_LIMIT)
-		return SP_ERROR;
-	yyjson_doc *doc = sp_parse(value);
-	bool valid = sp_literal(value.type, yyjson_doc_get_root(doc));
-	yyjson_doc_free(doc);
-	if (!valid)
-		return SP_ERROR;
-	char *data = static_cast<char *>(malloc(value.size + 1));
-	if (!data)
-		return SP_ERROR;
-	memcpy(data, value.data, value.size);
-	data[value.size] = 0;
-	slot->value.data = data;
-	slot->value.size = value.size;
+	card->out[port].value = sp_value_retain(value);
 	return SP_OK;
 }
 
@@ -363,7 +344,7 @@ static sp_status prepare_nodes(sp_graph *graph, sp_diagnostic *diag)
 {
 	for (size_t i = 0; i < graph->count; ++i) {
 		node *card = graph->order[i];
-		sp_value inputs[SP_PORT_LIMIT];
+		const sp_value *inputs[SP_PORT_LIMIT];
 		card->event_dependent = card->action->flags & SP_SOURCE;
 		for (size_t j = 0; j < card->input_count; ++j) {
 			const binding *bind = card->in + j;
@@ -374,7 +355,7 @@ static sp_status prepare_nodes(sp_graph *graph, sp_diagnostic *diag)
 			if (producer && (producer->action->flags & SP_STARTUP))
 				inputs[j] = bind->upstream->value;
 			if ((card->action->flags & SP_STARTUP) &&
-				!bind->optional && !inputs[j].data)
+				!bind->optional && !inputs[j])
 				return sp_fail(diag, "%s: absent startup input",
 					card->id);
 		}
@@ -389,7 +370,7 @@ static sp_status prepare_nodes(sp_graph *graph, sp_diagnostic *diag)
 			if (card->settings && !data)
 				return sp_fail(diag, "could not copy settings");
 			status = card->action->prepare(&card->state,
-				{"json", data ? data : "{}", size}, inputs,
+				{data ? data : "{}", size}, inputs,
 				card->input_count, &detail);
 			free(data);
 		}
@@ -493,7 +474,7 @@ static bool dispatch(sp_graph *graph, uint64_t id, sp_report report, void *user)
 		node *card = graph->order[i];
 		if (card->action->flags & (SP_STARTUP | SP_SOURCE))
 			continue;
-		sp_value inputs[SP_PORT_LIMIT];
+		const sp_value *inputs[SP_PORT_LIMIT];
 		const char *blocked = nullptr;
 		bool absent = false;
 		card->active = !card->event_dependent;
@@ -507,7 +488,7 @@ static bool dispatch(sp_graph *graph, uint64_t id, sp_report report, void *user)
 					bind->producer->event_dependent;
 			if (slot->failed)
 				blocked = "an input failed";
-			absent |= !bind->optional && !slot->value.data;
+			absent |= !bind->optional && !slot->value;
 		}
 		if (!card->active)
 			continue;
@@ -532,7 +513,7 @@ static bool dispatch(sp_graph *graph, uint64_t id, sp_report report, void *user)
 		} else {
 			bool emitted = !card->action->output_count;
 			for (size_t j = 0; j < card->action->output_count; ++j)
-				emitted |= card->out[j].value.data != nullptr;
+				emitted |= card->out[j].value != nullptr;
 			show(report, user, id, card, emitted ? "ok" : "absent",
 				detail.text);
 		}

@@ -1,0 +1,345 @@
+#include "internal.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum representation {
+	BOOLEAN,
+	SIGNED,
+	UNSIGNED,
+	REAL,
+	TEXT,
+	OCTETS,
+	BITS,
+	SEQUENCE,
+	OBJECT
+};
+
+struct sp_value {
+	mutable size_t references;
+	char type[SP_TYPE_MAX_BYTES + 1];
+	representation form;
+	unsigned depth;
+	union {
+		bool boolean;
+		int64_t signed_number;
+		uint64_t unsigned_number;
+		double real;
+		struct {
+			size_t size;
+			size_t bits;
+		} bytes;
+		struct {
+			size_t count;
+		} sequence;
+		struct {
+			void *data;
+			sp_destroy destroy;
+		} object;
+	} as;
+};
+
+bool sp_item_type(const char *array, char *out, size_t capacity)
+{
+	if (!array)
+		return false;
+	size_t len = strlen(array);
+	if (len < 3 || strcmp(array + len - 2, "[]") || len - 2 >= capacity)
+		return false;
+	memcpy(out, array, len - 2);
+	out[len - 2] = 0;
+	return true;
+}
+
+static bool qualified_type(const char *type)
+{
+	bool dotted = false;
+	bool start = true;
+	for (const char *p = type; *p; ++p) {
+		char c = *p;
+		bool letter = c >= 'a' && c <= 'z';
+		if (start && !letter)
+			return false;
+		if (c == '.') {
+			dotted = true;
+			start = true;
+		} else {
+			if (!letter && !(c >= '0' && c <= '9') && c != '_' &&
+				c != '-')
+				return false;
+			start = false;
+		}
+	}
+	return dotted && !start;
+}
+
+bool sp_type(const char *type)
+{
+	static const char *const names[] = {"bool", "i64", "u64", "f64", "text",
+		"octets", "bits", "xml", "json", "tuple", "layout", "field",
+		"payload"};
+	if (!type || strlen(type) >= sizeof(sp_value::type))
+		return false;
+	for (const char *name : names)
+		if (!strcmp(type, name))
+			return true;
+	char item[32];
+	return qualified_type(type) ||
+	       (sp_item_type(type, item, sizeof(item)) && sp_type(item));
+}
+
+bool sp_matches(const char *type, const char *actual)
+{
+	return actual && (!strcmp(type, "any") || !strcmp(type, actual));
+}
+
+static sp_value *allocate(const char *type, representation form, size_t extra)
+{
+	if (extra > SIZE_MAX - sizeof(sp_value))
+		return nullptr;
+	auto *value = static_cast<sp_value *>(malloc(sizeof(sp_value) + extra));
+	if (!value)
+		return nullptr;
+	value->references = 1;
+	strcpy(value->type, type);
+	value->form = form;
+	value->depth = 0;
+	return value;
+}
+
+static bool has_form(const sp_value *value, representation form)
+{
+	return value && value->form == form;
+}
+
+const sp_value *sp_value_retain(const sp_value *value)
+{
+	if (value)
+		__atomic_add_fetch(&value->references, 1, __ATOMIC_RELAXED);
+	return value;
+}
+
+void sp_value_release(const sp_value *value)
+{
+	if (!value ||
+		__atomic_sub_fetch(&value->references, 1, __ATOMIC_ACQ_REL))
+		return;
+	if (value->form == SEQUENCE) {
+		auto items =
+			reinterpret_cast<const sp_value *const *>(value + 1);
+		for (size_t i = 0; i < value->as.sequence.count; ++i)
+			sp_value_release(items[i]);
+	}
+	if (value->form == OBJECT)
+		value->as.object.destroy(value->as.object.data);
+	free(const_cast<sp_value *>(value));
+}
+
+const char *sp_value_type(const sp_value *value)
+{
+	return value ? value->type : nullptr;
+}
+
+sp_value *sp_make_bool(bool number)
+{
+	sp_value *value = allocate("bool", BOOLEAN, 0);
+	if (value)
+		value->as.boolean = number;
+	return value;
+}
+
+sp_value *sp_make_i64(int64_t number)
+{
+	sp_value *value = allocate("i64", SIGNED, 0);
+	if (value)
+		value->as.signed_number = number;
+	return value;
+}
+
+sp_value *sp_make_u64(uint64_t number)
+{
+	sp_value *value = allocate("u64", UNSIGNED, 0);
+	if (value)
+		value->as.unsigned_number = number;
+	return value;
+}
+
+sp_value *sp_make_f64(double number)
+{
+	if (!isfinite(number))
+		return nullptr;
+	sp_value *value = allocate("f64", REAL, 0);
+	if (value)
+		value->as.real = number;
+	return value;
+}
+
+bool sp_get_bool(const sp_value *value)
+{
+	return has_form(value, BOOLEAN) && value->as.boolean;
+}
+
+int64_t sp_get_i64(const sp_value *value)
+{
+	return has_form(value, SIGNED) ? value->as.signed_number : 0;
+}
+
+uint64_t sp_get_u64(const sp_value *value)
+{
+	return has_form(value, UNSIGNED) ? value->as.unsigned_number : 0;
+}
+
+double sp_get_f64(const sp_value *value)
+{
+	return has_form(value, REAL) ? value->as.real : 0;
+}
+
+static bool utf8_valid(const uint8_t *data, size_t size)
+{
+	for (size_t i = 0; i < size;) {
+		uint8_t byte = data[i++];
+		if (byte < 0x80)
+			continue;
+		if (byte < 0xc2 || byte > 0xf4)
+			return false;
+		unsigned rest = byte < 0xe0 ? 1 : byte < 0xf0 ? 2 : 3;
+		uint8_t low = byte == 0xe0 ? 0xa0 : byte == 0xf0 ? 0x90 : 0x80;
+		uint8_t high = byte == 0xed ? 0x9f : byte == 0xf4 ? 0x8f : 0xbf;
+		if (rest > size - i || data[i] < low || data[i] > high)
+			return false;
+		++i;
+		for (unsigned j = 1; j < rest; ++j)
+			if ((data[i++] & 0xc0) != 0x80)
+				return false;
+	}
+	return true;
+}
+
+static sp_value *make_bytes(const char *type, representation form,
+	const void *data, size_t size, size_t bits)
+{
+	if ((!data && size) || size > SP_VALUE_LIMIT)
+		return nullptr;
+	sp_value *value = allocate(type, form, size + 1);
+	if (!value)
+		return nullptr;
+	value->as.bytes = {size, bits};
+	auto *bytes = reinterpret_cast<uint8_t *>(value + 1);
+	if (size)
+		memcpy(bytes, data, size);
+	bytes[size] = 0;
+	return value;
+}
+
+sp_value *sp_make_text(const char *data, size_t size)
+{
+	if ((!data && size) || size > SP_VALUE_LIMIT ||
+		!utf8_valid(reinterpret_cast<const uint8_t *>(data), size))
+		return nullptr;
+	return make_bytes("text", TEXT, data, size, 0);
+}
+
+sp_value *sp_make_octets(const void *data, size_t size)
+{
+	return make_bytes("octets", OCTETS, data, size, 0);
+}
+
+sp_value *sp_make_bits(const void *data, size_t count)
+{
+	size_t size = count / 8 + (count % 8 != 0);
+	if ((!data && size) || size > SP_VALUE_LIMIT)
+		return nullptr;
+	if (count % 8 &&
+		(static_cast<const uint8_t *>(data)[size - 1] >> (count % 8)))
+		return nullptr;
+	return make_bytes("bits", BITS, data, size, count);
+}
+
+sp_span sp_get_span(const sp_value *value)
+{
+	if (!value || (value->form != TEXT && value->form != OCTETS &&
+			      value->form != BITS))
+		return {};
+	return {reinterpret_cast<const uint8_t *>(value + 1),
+		value->as.bytes.size};
+}
+
+size_t sp_get_bit_count(const sp_value *value)
+{
+	return has_form(value, BITS) ? value->as.bytes.bits : 0;
+}
+
+sp_value *sp_make_sequence(
+	const char *type, const sp_value *const *items, size_t count)
+{
+	if (!sp_type(type) || (!items && count) ||
+		count > SP_VALUE_LIMIT / sizeof(*items))
+		return nullptr;
+	bool tuple = !strcmp(type, "tuple");
+	char item[32];
+	if (!tuple && !sp_item_type(type, item, sizeof(item)))
+		return nullptr;
+	unsigned depth = 1;
+	for (size_t i = 0; i < count; ++i) {
+		const sp_value *member = items[i];
+		if (!tuple && (!member || strcmp(member->type, item)))
+			return nullptr;
+		if (member && member->depth >= depth)
+			depth = member->depth + 1;
+	}
+	if (depth > SP_VALUE_MAX_DEPTH)
+		return nullptr;
+	sp_value *value = allocate(type, SEQUENCE, count * sizeof(*items));
+	if (!value)
+		return nullptr;
+	value->as.sequence.count = count;
+	value->depth = depth;
+	auto **stored = reinterpret_cast<const sp_value **>(value + 1);
+	for (size_t i = 0; i < count; ++i)
+		stored[i] = sp_value_retain(items[i]);
+	return value;
+}
+
+size_t sp_get_count(const sp_value *value)
+{
+	return has_form(value, SEQUENCE) ? value->as.sequence.count : 0;
+}
+
+const sp_value *sp_get_item(const sp_value *value, size_t index)
+{
+	if (!has_form(value, SEQUENCE) || index >= value->as.sequence.count)
+		return nullptr;
+	auto items = reinterpret_cast<const sp_value *const *>(value + 1);
+	return items[index];
+}
+
+static sp_value *make_object(const char *type, void *data, sp_destroy destroy)
+{
+	if (!type || strlen(type) >= sizeof(sp_value::type) || !data ||
+		!destroy)
+		return nullptr;
+	sp_value *value = allocate(type, OBJECT, 0);
+	if (value)
+		value->as.object = {data, destroy};
+	return value;
+}
+
+sp_value *sp_make_object(const char *type, void *data, sp_destroy destroy)
+{
+	return type && qualified_type(type) ? make_object(type, data, destroy)
+					    : nullptr;
+}
+
+sp_value *sp_make_builtin_object(
+	const char *type, void *data, sp_destroy destroy)
+{
+	return make_object(type, data, destroy);
+}
+
+const void *sp_get_object(const sp_value *value, const char *type)
+{
+	return has_form(value, OBJECT) && type && !strcmp(value->type, type)
+		       ? value->as.object.data
+		       : nullptr;
+}

@@ -5,24 +5,22 @@
 #include <stdlib.h>
 #include <string.h>
 
-static sp_status parse(void *, uint64_t, const sp_value *in, size_t,
+static sp_status parse(void *, uint64_t, const sp_value *const *in, size_t,
 	sp_emit emit, void *context, sp_diagnostic *diag)
 {
-	yyjson_doc *text = sp_parse(in[0]);
-	yyjson_val *string = yyjson_doc_get_root(text);
-	const char *data = yyjson_get_str(string);
+	sp_span text = sp_get_span(in[0]);
 	yyjson_doc *json =
-		data ? yyjson_read(data, yyjson_get_len(string), 0) : nullptr;
-	sp_status status = json ? sp_emit_json(emit, context, 0, "json",
-					  yyjson_doc_get_root(json))
-				: sp_fail(diag, "invalid JSON");
-	yyjson_doc_free(json);
-	yyjson_doc_free(text);
-	return status;
+		text.data
+			? yyjson_read(reinterpret_cast<const char *>(text.data),
+				  text.size, 0)
+			: nullptr;
+	if (!json)
+		return sp_fail(diag, "invalid JSON");
+	return sp_emit_owned(emit, context, 0, sp_json_from_doc(json));
 }
 
-static sp_status prepare_pointer(void **state, sp_value settings,
-	const sp_value *, size_t, sp_diagnostic *diag)
+static sp_status prepare_pointer(void **state, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
 	yyjson_doc *doc = sp_parse(settings);
 	const char *ptr =
@@ -37,22 +35,26 @@ static sp_status prepare_pointer(void **state, sp_value settings,
 	return *state ? SP_OK : sp_fail(diag, "invalid JSON Pointer");
 }
 
-static sp_status select_value(void *state, uint64_t, const sp_value *in, size_t,
-	sp_emit emit, void *context, sp_diagnostic *)
+static sp_status select_value(void *state, uint64_t, const sp_value *const *in,
+	size_t, sp_emit emit, void *context, sp_diagnostic *)
 {
-	yyjson_doc *doc = sp_parse(in[0]);
 	yyjson_val *value = yyjson_ptr_get(
-		yyjson_doc_get_root(doc), static_cast<const char *>(state));
-	sp_status status =
-		value ? sp_emit_json(emit, context, 0, "json", value) : SP_OK;
-	yyjson_doc_free(doc);
-	return status;
+		sp_get_json(in[0]), static_cast<const char *>(state));
+	return value ? sp_emit_owned(
+			       emit, context, 0, sp_json_child(in[0], value))
+		     : SP_OK;
 }
 
-static sp_status serialize(void *, uint64_t, const sp_value *in, size_t,
+static sp_status serialize(void *, uint64_t, const sp_value *const *in, size_t,
 	sp_emit emit, void *context, sp_diagnostic *)
 {
-	return sp_emit_string(emit, context, 0, "text", in[0].data, in[0].size);
+	size_t size;
+	char *json = yyjson_val_write(sp_get_json(in[0]), 0, &size);
+	if (!json)
+		return SP_ERROR;
+	sp_value *text = sp_make_text(json, size);
+	free(json);
+	return sp_emit_owned(emit, context, 0, text);
 }
 
 static const sp_port json[] = {{"value", "json", 0}};
@@ -67,10 +69,10 @@ static const sp_action actions[] = {
 		nullptr, nullptr, serialize, nullptr}};
 
 #ifdef SP_SHARED_MODULE
-extern "C" __attribute__((visibility("default"))) sp_status sp_register_v1(
-	const sp_host_v1 *host)
+extern "C" __attribute__((visibility("default"))) sp_status sp_register_v2(
+	const sp_host_v2 *host)
 #else
-sp_status sp_json_register_v1(const sp_host_v1 *host)
+sp_status sp_json_register_v2(const sp_host_v2 *host)
 #endif
 {
 	return sp_register(host, actions, SP_COUNT(actions));
