@@ -373,7 +373,7 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 	}
 });
 
-test("save an IPv4 multicast card with a blank interface", async ({page}) => {
+test("save an IPv4 multicast card with an automatic, IPv4, or named interface", async ({page}) => {
 	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-multicast-"));
 	const target = path.join(dir, "saved.json");
@@ -411,7 +411,12 @@ test("save an IPv4 multicast card with a blank interface", async ({page}) => {
 		await expect(notice).toHaveText("Flow saved");
 		const explicit = JSON.parse(await fs.readFile(target, "utf8"));
 		expect(explicit.entry.nodes[0].settings.interface).toBe(host);
-		await iface.fill("invalid-interface");
+		await iface.fill("lo");
+		await save.click();
+		await expect(notice).toHaveText("Flow saved");
+		const named = JSON.parse(await fs.readFile(target, "utf8"));
+		expect(named.entry.nodes[0].settings.interface).toBe("lo");
+		await iface.fill("eth/0");
 		await save.click();
 		await expect(notice).toContainText("invalid IPv4 multicast interface");
 	} finally {

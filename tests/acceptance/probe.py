@@ -210,29 +210,31 @@ def named_pipelines(runner, root):
 
 def multicast(runner, root):
     group = "239.255.76.81"
-    with bound_udp() as reservation:
-        port = reservation.getsockname()[1]
-    destination = root / "multicast.xml"
-    path = flow_file(root, [
-        card("multicast", "multicast.receive", {"group": group, "port": port,
-             "interface": HOST}),
-        card("save", "file.write", {"path": str(destination)},
-             data=output("multicast", "data")),
-    ])
+    payload = FIXTURE.read_bytes()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
         sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
                           socket.inet_aton(HOST))
         sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
-        with active(runner, path, "--events", "1") as proc:
-            wait_udp(proc, group, port)
-            # Binding precedes the membership request, so send until delivered.
-            for _ in range(100):
-                sender.sendto(FIXTURE.read_bytes(), (group, port))
-                if proc.poll() is not None:
-                    break
-                time.sleep(.02)
-            complete(proc)
-    assert destination.read_bytes() == FIXTURE.read_bytes()
+        for interface in (HOST, "lo"):
+            with bound_udp() as reservation:
+                port = reservation.getsockname()[1]
+            destination = root / f"multicast-{interface}.xml"
+            path = flow_file(root, [
+                card("multicast", "multicast.receive", {"group": group, "port": port,
+                     "interface": interface}),
+                card("save", "file.write", {"path": str(destination)},
+                     data=output("multicast", "data")),
+            ])
+            with active(runner, path, "--events", "1") as proc:
+                wait_udp(proc, group, port)
+                # Binding precedes the membership request, so send until delivered.
+                for _ in range(100):
+                    sender.sendto(payload, (group, port))
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(.02)
+                complete(proc)
+            assert destination.read_bytes() == payload, interface
 
 
 def varint(number):

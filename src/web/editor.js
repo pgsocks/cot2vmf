@@ -506,7 +506,7 @@ function addSetting(form, card, setting) {
 	}
 	const input = field(form, key, draft, setting.type, value, change);
 	if (card.action === "multicast.receive" && key === "interface")
-		input.placeholder = "Automatic (optional)";
+		input.placeholder = "Automatic, IPv4 address, or name";
 }
 
 function defaultLiteral(type) {

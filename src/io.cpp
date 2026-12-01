@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,7 +15,8 @@
 struct endpoint {
 	int fd;
 	sockaddr_in address;
-	ip_mreq membership;
+	ip_mreqn membership;
+	char interface_name[IF_NAMESIZE];
 	bool multicast;
 };
 
@@ -114,6 +116,24 @@ static sp_status file_write(void *state, uint64_t, const sp_value *const *in,
 	return sp_write_file(file->path, bytes.data, bytes.size, diag);
 }
 
+static bool parse_multicast_interface(endpoint *ep, yyjson_val *value)
+{
+	ep->membership.imr_address.s_addr = htonl(INADDR_ANY);
+	if (!value)
+		return true;
+	const char *name = sp_string(value);
+	if (!name)
+		return false;
+	if (!*name ||
+		inet_pton(AF_INET, name, &ep->membership.imr_address) == 1)
+		return true;
+	if (strlen(name) >= sizeof(ep->interface_name) || !strcmp(name, ".") ||
+		!strcmp(name, "..") || strpbrk(name, "/: \t\n\r\f\v"))
+		return false;
+	strcpy(ep->interface_name, name);
+	return true;
+}
+
 static sp_status make_endpoint(
 	void **state, sp_settings settings, sp_diagnostic *diag, bool multicast)
 {
@@ -138,11 +158,8 @@ static sp_status make_endpoint(
 		error = "invalid IPv4 address or port";
 	} else if (multicast) {
 		yyjson_val *interface = yyjson_obj_get(root, "interface");
-		const char *iface = sp_string(interface);
 		ep->membership.imr_multiaddr = ep->address.sin_addr;
-		ep->membership.imr_interface.s_addr = htonl(INADDR_ANY);
-		if (interface && (!iface || (*iface && inet_pton(AF_INET, iface,
-					&ep->membership.imr_interface) != 1)))
+		if (!parse_multicast_interface(ep, interface))
 			error = "invalid IPv4 multicast interface";
 	}
 	yyjson_doc_free(doc);
@@ -177,6 +194,13 @@ static sp_status udp_send_open(void *state, sp_diagnostic *diag)
 static sp_status udp_receive_open(void *state, sp_diagnostic *diag)
 {
 	auto *ep = static_cast<endpoint *>(state);
+	if (*ep->interface_name) {
+		unsigned index = if_nametoindex(ep->interface_name);
+		if (!index)
+			return sp_fail(diag, "multicast interface %s: %s",
+				ep->interface_name, strerror(errno));
+		ep->membership.imr_ifindex = index;
+	}
 	if (udp_send_open(state, diag) != SP_OK)
 		return SP_ERROR;
 	if (ep->multicast) {
