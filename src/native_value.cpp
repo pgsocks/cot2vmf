@@ -54,9 +54,10 @@ bool sp_item_type(const char *array, char *out, size_t capacity)
 	return true;
 }
 
-static bool qualified_type(const char *type)
+bool sp_type_name(const char *type)
 {
-	bool dotted = false;
+	if (!type || strlen(type) > SP_TYPE_MAX_BYTES)
+		return false;
 	bool start = true;
 	for (const char *p = type; *p; ++p) {
 		char c = *p;
@@ -64,7 +65,6 @@ static bool qualified_type(const char *type)
 		if (start && !letter)
 			return false;
 		if (c == '.') {
-			dotted = true;
 			start = true;
 		} else {
 			if (!letter && !(c >= '0' && c <= '9') && c != '_' &&
@@ -73,25 +73,31 @@ static bool qualified_type(const char *type)
 			start = false;
 		}
 	}
-	return dotted && !start;
+	return !start;
 }
 
-bool sp_type(const char *type)
+bool sp_core_type(const char *type)
 {
 	static const char *const names[] = {"bool", "i64", "u64", "f64", "text",
-		"octets", "bits", "xml", "json", "tuple", "layout", "field",
-		"payload"};
-	if (!type || strlen(type) >= sizeof(sp_value::type))
+		"octets", "bits", "tuple"};
+	if (!type)
 		return false;
 	for (const char *name : names)
 		if (!strcmp(type, name))
 			return true;
+	return false;
+}
+
+bool sp_type(const char *type)
+{
+	if (!type || strlen(type) > SP_TYPE_MAX_BYTES || !strcmp(type, "any"))
+		return false;
 	size_t length = strlen(type);
 	if (length > 8 && !strncmp(type, "record<", 7) &&
 		type[length - 1] == '>')
 		return true; /* The project compiler resolves declared names. */
 	char item[32];
-	return qualified_type(type) ||
+	return sp_type_name(type) ||
 	       (sp_item_type(type, item, sizeof(item)) && sp_type(item));
 }
 
@@ -353,8 +359,17 @@ static sp_value *make_object(const char *type, void *data, sp_destroy destroy)
 
 sp_value *sp_make_object(const char *type, void *data, sp_destroy destroy)
 {
-	return type && qualified_type(type) ? make_object(type, data, destroy)
-					    : nullptr;
+	return sp_type_name(type) && strchr(type, '.') ?
+		make_object(type, data, destroy) : nullptr;
+}
+
+sp_value *sp_make_typed_object(
+	const sp_type_descriptor *type, void *data, sp_destroy destroy)
+{
+	if (!type || !sp_type_name(type->name) || sp_core_type(type->name) ||
+		!strcmp(type->name, "any"))
+		return nullptr;
+	return make_object(type->name, data, destroy);
 }
 
 sp_value *sp_make_builtin_object(

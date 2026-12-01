@@ -59,6 +59,9 @@ void destroy_record(void *data)
 	free(data);
 }
 
+const sp_type_descriptor record_type = {
+	"test.record", SP_LITERAL_NONE, nullptr};
+
 sp_status record_source(void *, uint64_t id, const sp_value *const *,
 	size_t, sp_emit emit, void *context, sp_diagnostic *)
 {
@@ -68,7 +71,8 @@ sp_status record_source(void *, uint64_t id, const sp_value *const *,
 	if (!number)
 		return SP_ERROR;
 	*number = 42;
-	sp_value *value = sp_make_object("test.record", number, destroy_record);
+	sp_value *value =
+		sp_make_typed_object(&record_type, number, destroy_record);
 	if (!value)
 		free(number);
 	return sp_emit_owned(emit, context, 0, value);
@@ -118,6 +122,7 @@ struct Graph {
 	Graph()
 	{
 		EXPECT_EQ(SP_OK, sp_registry_init(&registry, true, &diag));
+		registry.types[registry.type_count++] = &record_type;
 		for (const auto &action : fixture)
 			registry.actions[registry.count++] = &action;
 		opened = 0;
@@ -140,7 +145,7 @@ struct Graph {
 	}
 };
 
-TEST(Registry, SameV2DescriptorsFromCStaticAndSharedClients)
+TEST(Registry, SameV3DescriptorsFromCStaticAndSharedClients)
 {
 	EXPECT_TRUE(sp_check_c_header());
 	sp_registry linked, shared;
@@ -154,10 +159,102 @@ TEST(Registry, SameV2DescriptorsFromCStaticAndSharedClients)
 	EXPECT_STREQ(static_catalog, shared_catalog);
 	free(static_catalog);
 	free(shared_catalog);
+	char *static_types = sp_types_catalog(&linked);
+	char *shared_types = sp_types_catalog(&shared);
+	EXPECT_STREQ(static_types, shared_types);
+	free(static_types);
+	free(shared_types);
+	const char *types[] = {"xml", "json", "layout", "field", "payload"};
+	for (const char *type : types)
+		EXPECT_NE(nullptr, sp_registry_find_type(&linked, type))
+			<< type;
 	EXPECT_EQ(SP_ERROR, sp_registry_load(&shared, JSON_MODULE, &diag));
 	EXPECT_EQ(linked.count, shared.count);
+	EXPECT_EQ(linked.type_count, shared.type_count);
 	sp_registry_destroy(&linked);
 	sp_registry_destroy(&shared);
+}
+
+TEST(Registry, MaterializesRegisteredValuesThroughNestedLiterals)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/2",
+	 "entry":{"name":"main","nodes":[
+		{"id":"source","action":"test.source"},
+		{"id":"pick","action":"array.index",
+		 "settings":{"type":"fixture.reading"},
+		 "inputs":{"array":{"type":"fixture.reading[]",
+		  "value":[[18446744073709551615]]},
+		  "index":{"type":"u64","value":0}}},
+		{"id":"read","call":"unwrap","inputs":{"item":{
+		 "node":"pick","output":"value"}}},
+		{"id":"probe","action":"test.probe","inputs":{"in":{
+		 "node":"read","output":"value"}}}
+	 ]},
+	 "records":{"sample":{"reading":{"type":"fixture.reading"}}},
+	 "pipelines":{"unwrap":{"inputs":{"item":{"type":"fixture.reading"}},
+	  "result":{"type":"u64"},"clauses":[
+		{"nodes":[{"id":"inspect","action":"fixture.read",
+		 "inputs":{"reading":{"var":"item"}}}],
+		 "return":{"node":"inspect","output":"number"}}
+	  ]}}})";
+	EXPECT_FALSE(sp_registry_type(&run.registry, "fixture.reading[]"));
+	EXPECT_EQ(SP_ERROR, run.compile(flow));
+	EXPECT_EQ(0u, opened);
+	sp_status loaded = sp_registry_load(&run.registry, TYPE_MODULE,
+		&run.diag);
+	ASSERT_EQ(SP_OK, loaded) << run.diag.text;
+	EXPECT_TRUE(sp_registry_type(&run.registry, "fixture.reading[]"));
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(3u, samples.size());
+	for (const auto &sample : samples) {
+		EXPECT_STREQ("u64", sp_value_type(sample.value));
+		EXPECT_EQ(UINT64_MAX, sp_get_u64(sample.value));
+	}
+}
+
+TEST(Registry, RollsBackActionsAndTypesOnConflict)
+{
+	Graph run;
+	sp_status loaded = sp_registry_load(&run.registry, TYPE_MODULE,
+		&run.diag);
+	ASSERT_EQ(SP_OK, loaded) << run.diag.text;
+	const sp_type_descriptor *reading =
+		sp_registry_find_type(&run.registry, "fixture.reading");
+	ASSERT_NE(nullptr, reading);
+	const size_t actions = run.registry.count;
+	const size_t types = run.registry.type_count;
+	const size_t modules = run.registry.module_count;
+	loaded = sp_registry_load(&run.registry, CONFLICT_MODULE, &run.diag);
+	EXPECT_EQ(SP_ERROR, loaded);
+	EXPECT_EQ(actions, run.registry.count);
+	EXPECT_EQ(types, run.registry.type_count);
+	EXPECT_EQ(modules, run.registry.module_count);
+	EXPECT_FALSE(sp_registry_type(&run.registry, "fixture.rollback"));
+	EXPECT_EQ(reading,
+		sp_registry_find_type(&run.registry, "fixture.reading"));
+}
+
+TEST(Registry, ResolvesOpaqueTypesFromAbiV2Modules)
+{
+	Graph run;
+	EXPECT_FALSE(sp_registry_type(&run.registry, "fixture.legacy"));
+	sp_status loaded = sp_registry_load(&run.registry, LEGACY_MODULE,
+		&run.diag);
+	ASSERT_EQ(SP_OK, loaded) << run.diag.text;
+	EXPECT_TRUE(sp_registry_type(&run.registry, "fixture.legacy[]"));
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"fixture.legacy-source"},
+		{"id":"probe","action":"test.probe",
+		 "inputs":{"in":{"node":"source","output":"value"}}}
+	]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(1u, samples.size());
+	const auto *number = static_cast<const sp_value *>(
+		sp_get_object(samples[0].value, "fixture.legacy"));
+	EXPECT_EQ(17u, sp_get_u64(number));
 }
 
 TEST(Registry, ExposesConcreteVmfFieldPorts)

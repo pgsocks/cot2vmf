@@ -91,6 +91,7 @@ struct sp_pipeline {
 };
 
 struct sp_project {
+	const sp_registry *registry;
 	const char *entry_name;
 	yyjson_val *entry_nodes;
 	sp_record *records;
@@ -99,11 +100,11 @@ struct sp_project {
 	size_t pipeline_count;
 };
 
-/* Project metadata borrows the parsed JSON document. Clause graphs are
- * compiled and destroyed by the caller. On failure *out remains NULL.
+/* Project metadata borrows the registry and parsed JSON document. Clause
+ * graphs are compiled and destroyed by the caller. On failure *out is NULL.
  */
-sp_status sp_project_build(
-	yyjson_val *root, sp_project **out, sp_diagnostic *diag);
+sp_status sp_project_build(const sp_registry *registry, yyjson_val *root,
+	sp_project **out, sp_diagnostic *diag);
 void sp_project_destroy(sp_project *project);
 
 const sp_pipeline *sp_project_pipeline(

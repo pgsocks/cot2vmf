@@ -69,6 +69,18 @@ static const sp_action actions[] = {
 		nullptr, nullptr, serialize, nullptr}};
 
 #ifdef SP_SHARED_MODULE
+extern "C" __attribute__((visibility("default"))) sp_status sp_register_v3(
+	const sp_host_v3 *host)
+#else
+sp_status sp_json_register_v3(const sp_host_v3 *host)
+#endif
+{
+	if (sp_json_register_type(host) != SP_OK)
+		return SP_ERROR;
+	return sp_register(host, actions, SP_COUNT(actions));
+}
+
+#ifdef SP_SHARED_MODULE
 extern "C" __attribute__((visibility("default"))) sp_status sp_register_v2(
 	const sp_host_v2 *host)
 #else

@@ -51,6 +51,22 @@ static void destroy_xml(void *object)
 	free(xml);
 }
 
+static sp_value *parse_xml_literal(
+	sp_settings json, const sp_literal_reader *, sp_diagnostic *diag)
+{
+	yyjson_doc *doc = sp_parse(json);
+	yyjson_val *root = yyjson_doc_get_root(doc);
+	sp_value *value =
+		sp_make_xml(yyjson_get_str(root), yyjson_get_len(root));
+	yyjson_doc_free(doc);
+	if (!value)
+		sp_fail(diag, "invalid XML or forbidden document type");
+	return value;
+}
+
+static const sp_type_descriptor xml_type = {
+	"xml", SP_LITERAL_TEXT, parse_xml_literal};
+
 sp_value *sp_make_xml(const char *text, size_t size)
 {
 	if (!text || !size || size > SP_VALUE_LIMIT || memchr(text, 0, size))
@@ -67,7 +83,7 @@ sp_value *sp_make_xml(const char *text, size_t size)
 		return nullptr;
 	}
 	*xml = {copy, size, doc};
-	sp_value *value = sp_make_builtin_object("xml", xml, destroy_xml);
+	sp_value *value = sp_make_typed_object(&xml_type, xml, destroy_xml);
 	if (!value)
 		destroy_xml(xml);
 	return value;
@@ -281,12 +297,16 @@ static const sp_action actions[] = {
 	{"tak.datagram", "Normalize TAK datagram", bytes, 1, xml, 1, nullptr, 0,
 		0, nullptr, nullptr, tak_datagram, nullptr}};
 
-sp_status sp_xml_register(const sp_host_v2 *host)
+sp_status sp_xml_register(const sp_host_v3 *host)
 {
+	if (!host || host->abi_version != SP_ABI_V3 || !host->add_type)
+		return SP_ERROR;
 #if LIBXML_VERSION < 21400
 	/* The runner owns this process and uses the loader for every parse. */
 	xmlInitParser();
 	xmlSetExternalEntityLoader(deny_entity);
 #endif
+	if (host->add_type(host->context, &xml_type) != SP_OK)
+		return SP_ERROR;
 	return sp_register(host, actions, SP_COUNT(actions));
 }

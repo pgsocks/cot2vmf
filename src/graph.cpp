@@ -55,6 +55,7 @@ struct node {
 };
 
 struct sp_graph {
+	const sp_registry *registry;
 	yyjson_doc *document;
 	sp_project *project;
 	const sp_pipeline *definition;
@@ -156,16 +157,20 @@ static node *find_node(sp_graph *graph, const char *id)
 	return nullptr;
 }
 
-static sp_status check_settings(node *card, sp_diagnostic *diag)
+static sp_status check_settings(
+	const sp_registry *registry, node *card, sp_diagnostic *diag)
 {
 	size_t seen = 0;
 	for (size_t i = 0; i < card->action->setting_count; ++i) {
 		const sp_setting *setting = card->action->settings + i;
+		if (!sp_registry_type(registry, setting->type))
+			return sp_fail(diag, "%s: unknown setting type %s",
+				card->id, setting->type);
 		yyjson_val *value =
 			yyjson_obj_get(card->settings, setting->name);
 		if (!value && !setting->required)
 			continue;
-		if (!sp_literal(setting->type, value))
+		if (!sp_literal(registry, setting->type, value))
 			return sp_fail(diag,
 				"%s: invalid or missing setting %s", card->id,
 				setting->name);
@@ -192,7 +197,7 @@ static bool valid_label(const char *label)
 static bool scope_type(const sp_graph *graph, const char *type)
 {
 	return graph->project ? sp_project_type(graph->project, type)
-			      : (sp_type(type) && strncmp(type, "record<", 7));
+			      : sp_registry_type(graph->registry, type);
 }
 
 static bool generated_ports(node *card, size_t count, const char *type)
@@ -316,7 +321,7 @@ static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 			if (graph->clause && !sp_callable(card->action))
 				return sp_fail(
 					diag, "%s: %s is entry-only", id, name);
-			if (check_settings(card, diag) != SP_OK)
+			if (check_settings(registry, card, diag) != SP_OK)
 				return SP_ERROR;
 		}
 		const sp_action *action = card->action;
@@ -354,7 +359,8 @@ static sp_status connect_binding(sp_graph *graph, binding *bind,
 			return sp_fail(diag, "%s.%s: invalid typed literal",
 				card_id, name);
 		sp_diagnostic detail = {};
-		bind->literal.value = sp_from_json(type, literal, &detail);
+		bind->literal.value =
+			sp_from_json(graph->registry, type, literal, &detail);
 		if (!bind->literal.value)
 			return sp_fail(diag, "%s.%s: invalid typed literal%s%s",
 				card_id, name, *detail.text ? ": " : "",
@@ -403,16 +409,13 @@ static sp_status connect_binding(sp_graph *graph, binding *bind,
 }
 
 static sp_status bind_input(sp_graph *graph, node *card, const sp_port *port,
-	const char *name, yyjson_val *value, sp_diagnostic *diag)
+	const char *type, const char *name, yyjson_val *value,
+	sp_diagnostic *diag)
 {
 	if (card->input_count == SP_PORT_LIMIT)
 		return sp_fail(diag, "%s: too many inputs", card->id);
 	size_t index = card->input_count++;
 	binding *bind = card->in + index;
-	char type[32];
-	if (!resolve_type(card, port->type, type) ||
-		(strcmp(type, "any") && !scope_type(graph, type)))
-		return sp_fail(diag, "%s: invalid type setting", card->id);
 	bind->mode = card->target ? card->target->inputs[index].mode
 		     : (port->flags & SP_OPTIONAL) ? SP_OPTIONAL_ARGUMENT
 						   : SP_REQUIRED_ARGUMENT;
@@ -427,12 +430,18 @@ static sp_status bind_nodes(sp_graph *graph, sp_diagnostic *diag)
 		size_t seen = 0;
 		for (size_t j = 0; j < card->action->input_count; ++j) {
 			const sp_port *port = card->action->inputs + j;
+			char type[32];
+			if (!resolve_type(card, port->type, type) ||
+				(strcmp(type, "any") &&
+					!scope_type(graph, type)))
+				return sp_fail(diag, "%s: invalid type setting",
+					card->id);
 			if (!(port->flags & SP_INDEXED)) {
 				yyjson_val *val = yyjson_obj_get(
 					card->inputs, port->name);
 				seen += val != nullptr;
-				if (bind_input(graph, card, port, port->name,
-					    val, diag) != SP_OK)
+				if (bind_input(graph, card, port, type,
+					    port->name, val, diag) != SP_OK)
 					return SP_ERROR;
 				continue;
 			}
@@ -446,8 +455,8 @@ static sp_status bind_nodes(sp_graph *graph, sp_diagnostic *diag)
 				if (!value)
 					break;
 				++seen;
-				if (bind_input(graph, card, port, name, value,
-					    diag) != SP_OK)
+				if (bind_input(graph, card, port, type, name,
+					    value, diag) != SP_OK)
 					return SP_ERROR;
 			}
 			if (!n && !(port->flags & SP_OPTIONAL))
@@ -601,6 +610,7 @@ static sp_status compile_term(sp_graph *graph, sp_diagnostic *diag)
 static sp_status compile_cards(const sp_registry *registry, sp_graph *graph,
 	yyjson_val *nodes, sp_diagnostic *diag)
 {
+	graph->registry = registry;
 	graph->count = yyjson_arr_size(nodes);
 	if (graph->count) {
 		graph->nodes =
@@ -681,7 +691,8 @@ sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
 	const char *format = sp_string(yyjson_obj_get(root, "format"));
 	sp_status status;
 	if (format && !strcmp(format, "stream-pipeline/2")) {
-		status = sp_project_build(root, &graph->project, diag);
+		status = sp_project_build(
+			registry, root, &graph->project, diag);
 		if (status == SP_OK)
 			status = compile_project_graphs(registry, graph, diag);
 	} else {

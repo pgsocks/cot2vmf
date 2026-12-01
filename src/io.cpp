@@ -432,7 +432,7 @@ static const sp_action actions[] = {
 		SP_COUNT(gateway), SP_SOURCE, gateway_prepare, gateway_open,
 		gateway_receive, gateway_destroy}};
 
-sp_status sp_io_register(const sp_host_v2 *host)
+sp_status sp_io_register(const sp_host_v3 *host)
 {
 	return sp_register(host, actions, SP_COUNT(actions));
 }

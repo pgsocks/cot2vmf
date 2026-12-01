@@ -305,8 +305,10 @@ static int get(mg_connection *conn, server *web, const char *path)
 	if (!strcmp(path, "/editor.js"))
 		return respond(conn, 200, "text/javascript; charset=utf-8", js,
 			sizeof(js) - 1);
-	if (!strcmp(path, "/api/catalog")) {
-		char *text = sp_catalog(web->registry);
+	bool catalog = !strcmp(path, "/api/catalog");
+	if (catalog || !strcmp(path, "/api/types")) {
+		char *text = catalog ? sp_catalog(web->registry) :
+				       sp_types_catalog(web->registry);
 		int code = text ? send_json(conn, 200, text)
 				: reply(conn, 500, "Could not read catalog");
 		free(text);

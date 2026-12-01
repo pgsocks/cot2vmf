@@ -11,6 +11,8 @@ extern "C" {
 
 #define SP_ABI_V2 2u
 #define SP_MODULE_ENTRY_V2 "sp_register_v2"
+#define SP_ABI_V3 3u
+#define SP_MODULE_ENTRY_V3 "sp_register_v3"
 
 /* Limits for byte payloads, type names, and nested sequences. */
 #define SP_VALUE_MAX_BYTES (8u * 1024u * 1024u)
@@ -28,7 +30,7 @@ typedef struct sp_span {
 	size_t size;
 } sp_span;
 
-/* Borrowed UTF-8 settings JSON, available only during prepare. */
+/* Borrowed UTF-8 JSON, available only for the duration of a callback. */
 typedef struct sp_settings {
 	const char *data;
 	size_t size;
@@ -99,6 +101,47 @@ typedef enum sp_status {
 typedef struct sp_diagnostic {
 	char text[256];
 } sp_diagnostic;
+
+/* Decode a complete nested literal using the host's concrete types. The
+ * reader and its context expire when the enclosing parse_literal returns.
+ * decode borrows type and json and returns one owned value or NULL.
+ */
+typedef struct sp_literal_reader {
+	void *context;
+	sp_value *(*decode)(void *context, const char *type, sp_settings json,
+		sp_diagnostic *diagnostic);
+} sp_literal_reader;
+
+/* NONE accepts only values from other cards. JSON accepts a JSON value.
+ * TEXT accepts a JSON string and is shown as text in the editor.
+ */
+typedef enum sp_literal_form {
+	SP_LITERAL_NONE = 0,
+	SP_LITERAL_JSON = 1,
+	SP_LITERAL_TEXT = 2
+} sp_literal_form;
+
+/* Type names are composed of lowercase ASCII components separated by dots.
+ * Each component starts with a letter and may contain digits, hyphens, and
+ * underscores. The host rejects reserved names and conflicting descriptors.
+ * parse_literal is NULL for NONE and required otherwise. It borrows the
+ * encoded JSON and reader, performs no external I/O, and returns an owned
+ * value of this type or NULL. It may report an error in diagnostic.
+ */
+typedef struct sp_type_descriptor {
+	const char *name;
+	sp_literal_form literal_form;
+	sp_value *(*parse_literal)(sp_settings json,
+		const sp_literal_reader *reader, sp_diagnostic *diagnostic);
+} sp_type_descriptor;
+
+/* Publish a non-NULL immutable object under a descriptor registered by
+ * your module. Copies the name and transfers data ownership on success.
+ * destroy is required and runs once when the last reference is released.
+ * On failure, the caller retains ownership and NULL is returned.
+ */
+sp_value *sp_make_typed_object(const sp_type_descriptor *type, void *data,
+	void (*destroy)(void *data));
 
 /* An optional input receives NULL on absence. An omitted output is absent.
  * An indexed port expands to name.0, name.1, ... in ascending order.
@@ -179,8 +222,25 @@ typedef struct sp_host_v2 {
 
 typedef sp_status (*sp_register_fn)(const sp_host_v2 *host);
 
-/* Required entry point provided by each shared module. */
+/* Entry point provided by an ABI v2 shared module. */
 sp_status sp_register_v2(const sp_host_v2 *host);
+
+/* The host borrows registered type and action descriptors until shutdown.
+ * Adding the same type descriptor again succeeds. Return an error if any
+ * descriptor is rejected. The table and its context expire on return.
+ * The host discards a failed registration.
+ */
+typedef struct sp_host_v3 {
+	uint32_t abi_version;
+	void *context;
+	sp_status (*add_action)(void *context, const sp_action *action);
+	sp_status (*add_type)(void *context, const sp_type_descriptor *type);
+} sp_host_v3;
+
+typedef sp_status (*sp_register_fn_v3)(const sp_host_v3 *host);
+
+/* Entry point provided by an ABI v3 shared module. */
+sp_status sp_register_v3(const sp_host_v3 *host);
 
 #ifdef __cplusplus
 }

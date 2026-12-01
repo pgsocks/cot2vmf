@@ -290,8 +290,13 @@ def tak(runner, root, encoder, protobuf):
 
 def plugins(runner, root, module):
     linked = json.loads(run(runner, "catalog"))
+    types = json.loads(run(runner, "types"))
     options = ["--no-static-json", "--module", module]
     assert linked == json.loads(run(runner, *options, "catalog"))
+    assert types == json.loads(run(runner, *options, "types"))
+    assert {"json", "xml", "layout", "field", "payload"} <= {
+        type_["name"] for type_ in types
+    }
     for suffix, args in [("linked", []), ("shared", options)]:
         source = root / "source.json"
         source.write_text('{"a/b":[0,18446744073709551615]}')

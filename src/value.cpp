@@ -2,7 +2,6 @@
 
 #include <stdarg.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 sp_status sp_fail(sp_diagnostic *diag, const char *format, ...)
@@ -37,61 +36,6 @@ sp_status sp_emit_owned(
 	return status;
 }
 
-struct json_view {
-	yyjson_val *root;
-	yyjson_doc *document;
-	const sp_value *parent;
-};
-
-static void destroy_json(void *data)
-{
-	auto *view = static_cast<json_view *>(data);
-	yyjson_doc_free(view->document);
-	sp_value_release(view->parent);
-	free(view);
-}
-
-static sp_value *make_json(
-	yyjson_val *root, yyjson_doc *doc, const sp_value *parent)
-{
-	auto *view = root ? static_cast<json_view *>(malloc(sizeof(json_view)))
-			  : nullptr;
-	if (!view) {
-		yyjson_doc_free(doc);
-		return nullptr;
-	}
-	*view = {root, doc, sp_value_retain(parent)};
-	sp_value *value = sp_make_builtin_object("json", view, destroy_json);
-	if (!value)
-		destroy_json(view);
-	return value;
-}
-
-sp_value *sp_json_from_doc(yyjson_doc *doc)
-{
-	return make_json(yyjson_doc_get_root(doc), doc, nullptr);
-}
-
-sp_value *sp_json_from_mut(yyjson_mut_doc *doc)
-{
-	yyjson_doc *copy =
-		doc ? yyjson_mut_doc_imut_copy(doc, nullptr) : nullptr;
-	yyjson_mut_doc_free(doc);
-	return sp_json_from_doc(copy);
-}
-
-yyjson_val *sp_get_json(const sp_value *value)
-{
-	auto *view =
-		static_cast<const json_view *>(sp_get_object(value, "json"));
-	return view ? view->root : nullptr;
-}
-
-sp_value *sp_json_child(const sp_value *parent, yyjson_val *child)
-{
-	return make_json(child, nullptr, parent);
-}
-
 yyjson_mut_val *sp_hex(yyjson_mut_doc *doc, const void *data, size_t size)
 {
 	if (size > SP_VALUE_LIMIT / 2)
@@ -115,6 +59,17 @@ sp_status sp_register(
 	const sp_host_v2 *host, const sp_action *actions, size_t count)
 {
 	if (!host || host->abi_version != SP_ABI_V2 || !host->add_action)
+		return SP_ERROR;
+	for (size_t i = 0; i < count; ++i)
+		if (host->add_action(host->context, actions + i) != SP_OK)
+			return SP_ERROR;
+	return SP_OK;
+}
+
+sp_status sp_register(
+	const sp_host_v3 *host, const sp_action *actions, size_t count)
+{
+	if (!host || host->abi_version != SP_ABI_V3 || !host->add_action)
 		return SP_ERROR;
 	for (size_t i = 0; i < count; ++i)
 		if (host->add_action(host->context, actions + i) != SP_OK)

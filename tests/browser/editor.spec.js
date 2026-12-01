@@ -476,7 +476,15 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 	try {
 		const url = `http://${host}:${httpPort}`;
 		await waitHttp(url, service);
+		const types = page.waitForResponse(response => response.url() === url + "/api/types");
 		await page.goto(url);
+		const metadata = await types;
+		expect(metadata.ok()).toBeTruthy();
+		expect(await metadata.json()).toEqual(expect.arrayContaining([
+			{name: "json", literal: "json"},
+			{name: "xml", literal: "text"},
+			{name: "field", literal: "json"},
+		]));
 		const click = name => page.getByRole("button", {name, exact: true}).click();
 		const palette = page.locator("#palette");
 		const config = page.getByRole("complementary", {name: "Card configuration"});
@@ -575,6 +583,13 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		await connect("Return", record, "value");
 
 		await click("Entry demo");
+		const constant = await add("Constant");
+		await choose("type", "field");
+		await choose("value binding", "literal");
+		const assignment = {key: "code", occurrence: [], type: "u64", value: 17};
+		const fieldLiteral = config.getByLabel("value literal", {exact: true});
+		await expect(fieldLiteral).toHaveJSProperty("tagName", "TEXTAREA");
+		await fieldLiteral.fill(JSON.stringify(assignment));
 		const cot = await add("Normalize TAK datagram");
 		await connect("data", source, "data");
 		const valid = await add("Validate CoT");
@@ -638,6 +653,9 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 				{patterns: {items: {tag: "cons", head: "first", tail: "rest"}},
 					tailcall: {pipeline: "last", inputs: {items: {var: "rest"}, current: {var: "first"}}}},
 			],
+		});
+		expect(saved.entry.nodes.find(card => card.id === constant).inputs.value).toEqual({
+			type: "field", value: assignment,
 		});
 		expect(saved.entry.nodes.find(card => card.id === last)).toEqual({
 			id: last, call: "last", inputs: {items: ref(array, "array"), current: {type: "u64", value: 0}},

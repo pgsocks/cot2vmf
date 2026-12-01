@@ -7,6 +7,37 @@
 #include <stdlib.h>
 #include <string.h>
 
+struct registration {
+	sp_registry *registry;
+	bool failed;
+};
+
+const sp_type_descriptor *sp_registry_find_type(
+	const sp_registry *registry, const char *name)
+{
+	if (!registry || !name)
+		return nullptr;
+	for (size_t i = 0; i < registry->type_count; ++i)
+		if (!strcmp(name, registry->types[i]->name))
+			return registry->types[i];
+	return nullptr;
+}
+
+bool sp_registry_type(const sp_registry *registry, const char *name)
+{
+	if (!name || strlen(name) > SP_TYPE_MAX_BYTES)
+		return false;
+	char item[SP_TYPE_MAX_BYTES + 1];
+	if (sp_item_type(name, item, sizeof(item)))
+		return sp_registry_type(registry, item);
+	if (sp_core_type(name) || sp_registry_find_type(registry, name))
+		return true;
+	for (size_t i = 0; registry && i < registry->legacy_count; ++i)
+		if (!strcmp(name, registry->legacy_types[i]))
+			return true;
+	return false;
+}
+
 bool sp_callable(const sp_action *action)
 {
 	return !(action->flags & SP_SOURCE) && !action->open &&
@@ -39,9 +70,8 @@ static bool ports_valid(const sp_port *ports, size_t count, bool input)
 	return true;
 }
 
-static sp_status add_action(void *context, const sp_action *action)
+static sp_status record_action(sp_registry *registry, const sp_action *action)
 {
-	auto *registry = static_cast<sp_registry *>(context);
 	if (!action || !action->name || !*action->name || !action->label ||
 		!action->invoke ||
 		registry->count == SP_COUNT(registry->actions) ||
@@ -71,17 +101,94 @@ static sp_status add_action(void *context, const sp_action *action)
 	return SP_OK;
 }
 
+static sp_status add_action(void *context, const sp_action *action)
+{
+	auto *transaction = static_cast<registration *>(context);
+	if (transaction->failed)
+		return SP_ERROR;
+	sp_status result = record_action(transaction->registry, action);
+	transaction->failed = result != SP_OK;
+	return result;
+}
+
+static sp_status record_type(
+	sp_registry *registry, const sp_type_descriptor *type)
+{
+	if (!type || !sp_type_name(type->name) || sp_core_type(type->name) ||
+		!strcmp(type->name, "any"))
+		return SP_ERROR;
+	sp_literal_form form = type->literal_form;
+	if (form < SP_LITERAL_NONE || form > SP_LITERAL_TEXT ||
+		(!!type->parse_literal != (form != SP_LITERAL_NONE)))
+		return SP_ERROR;
+	const sp_type_descriptor *registered =
+		sp_registry_find_type(registry, type->name);
+	if (registered)
+		return registered == type ? SP_OK : SP_ERROR;
+	if (sp_registry_type(registry, type->name) ||
+		registry->type_count == SP_COUNT(registry->types))
+		return SP_ERROR;
+	registry->types[registry->type_count++] = type;
+	return SP_OK;
+}
+
+static sp_status add_type(void *context, const sp_type_descriptor *type)
+{
+	auto *transaction = static_cast<registration *>(context);
+	if (transaction->failed)
+		return SP_ERROR;
+	sp_status result = record_type(transaction->registry, type);
+	transaction->failed = result != SP_OK;
+	return result;
+}
+
+static bool remember_legacy_type(sp_registry *registry, const char *name)
+{
+	char item[SP_TYPE_MAX_BYTES + 1];
+	if (sp_item_type(name, item, sizeof(item)))
+		return remember_legacy_type(registry, item);
+	if (!strchr(name, '.') || !sp_type_name(name) ||
+		sp_registry_type(registry, name))
+		return true;
+	if (registry->legacy_count == SP_COUNT(registry->legacy_types))
+		return false;
+	strcpy(registry->legacy_types[registry->legacy_count++], name);
+	return true;
+}
+
+static sp_status add_legacy_action(void *context, const sp_action *action)
+{
+	if (add_action(context, action) != SP_OK)
+		return SP_ERROR;
+	auto *transaction = static_cast<registration *>(context);
+	sp_registry *registry = transaction->registry;
+	bool ok = true;
+	for (size_t i = 0; i < action->input_count && ok; ++i)
+		ok = remember_legacy_type(registry, action->inputs[i].type);
+	for (size_t i = 0; i < action->output_count && ok; ++i)
+		ok = remember_legacy_type(registry, action->outputs[i].type);
+	for (size_t i = 0; i < action->setting_count && ok; ++i)
+		ok = remember_legacy_type(registry, action->settings[i].type);
+	transaction->failed = !ok;
+	return ok ? SP_OK : SP_ERROR;
+}
+
 sp_status sp_registry_init(
 	sp_registry *registry, bool json, sp_diagnostic *diag)
 {
 	*registry = {};
-	const sp_host_v2 host = {SP_ABI_V2, registry, add_action};
-	if (sp_builtin_register(&host) != SP_OK ||
+	registration transaction = {registry, false};
+	const sp_host_v3 host = {SP_ABI_V3, &transaction, add_action, add_type};
+	if (sp_json_register_type(&host) != SP_OK ||
+		sp_builtin_register(&host) != SP_OK ||
 		sp_io_register(&host) != SP_OK ||
 		sp_xml_register(&host) != SP_OK ||
 		sp_vmf_register(&host) != SP_OK ||
-		(json && sp_json_register_v2(&host) != SP_OK))
+		(json && sp_json_register_v3(&host) != SP_OK) ||
+		transaction.failed) {
+		*registry = {};
 		return sp_fail(diag, "static registration failed");
+	}
 	return SP_OK;
 }
 
@@ -93,17 +200,35 @@ sp_status sp_registry_load(
 	void *module = dlopen(path, RTLD_LOCAL | RTLD_NOW);
 	if (!module)
 		return sp_fail(diag, "%s", dlerror());
-	const sp_host_v2 host = {SP_ABI_V2, registry, add_action};
-	auto entry = reinterpret_cast<sp_register_fn>(
+	auto entry = reinterpret_cast<sp_register_fn_v3>(
+		dlsym(module, SP_MODULE_ENTRY_V3));
+	auto legacy = entry ? nullptr : reinterpret_cast<sp_register_fn>(
 		dlsym(module, SP_MODULE_ENTRY_V2));
-	if (!entry) {
+	if (!entry && !legacy) {
 		dlclose(module);
-		return sp_fail(
-			diag, "module %s needs %s", path, SP_MODULE_ENTRY_V2);
+		return sp_fail(diag, "module %s needs %s or %s", path,
+			SP_MODULE_ENTRY_V3, SP_MODULE_ENTRY_V2);
 	}
-	size_t first = registry->count;
-	if (entry(&host) != SP_OK || first == registry->count) {
-		registry->count = first;
+	registration transaction = {registry, false};
+	const size_t action_count = registry->count;
+	const size_t type_count = registry->type_count;
+	const size_t legacy_count = registry->legacy_count;
+	sp_status result;
+	if (entry) {
+		const sp_host_v3 host = {SP_ABI_V3, &transaction, add_action,
+			add_type};
+		result = entry(&host);
+	} else {
+		const sp_host_v2 host = {
+			SP_ABI_V2, &transaction, add_legacy_action};
+		result = legacy(&host);
+	}
+	bool changed = action_count != registry->count ||
+		type_count != registry->type_count;
+	if (result != SP_OK || transaction.failed || !changed) {
+		registry->count = action_count;
+		registry->type_count = type_count;
+		registry->legacy_count = legacy_count;
 		dlclose(module);
 		return sp_fail(diag, "registration failed for %s", path);
 	}
@@ -116,6 +241,8 @@ void sp_registry_destroy(sp_registry *registry)
 	while (registry->module_count)
 		dlclose(registry->modules[--registry->module_count]);
 	registry->count = 0;
+	registry->type_count = 0;
+	registry->legacy_count = 0;
 }
 
 static void catalog_ports(yyjson_mut_doc *doc, yyjson_mut_val *array,
@@ -172,6 +299,37 @@ char *sp_catalog(const sp_registry *registry)
 		}
 	}
 	char *text = yyjson_mut_write(doc, 0, nullptr);
+	yyjson_mut_doc_free(doc);
+	return text;
+}
+
+static bool catalog_type(yyjson_mut_doc *doc, yyjson_mut_val *array,
+	const char *name, const char *literal)
+{
+	yyjson_mut_val *item = yyjson_mut_obj(doc);
+	return item && yyjson_mut_arr_append(array, item) &&
+	       yyjson_mut_obj_add_str(doc, item, "name", name) &&
+	       yyjson_mut_obj_add_str(doc, item, "literal", literal);
+}
+
+char *sp_types_catalog(const sp_registry *registry)
+{
+	static const char *const forms[] = {"none", "json", "text"};
+	yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
+	if (!doc)
+		return nullptr;
+	yyjson_mut_val *array = yyjson_mut_arr(doc);
+	yyjson_mut_doc_set_root(doc, array);
+	bool ok = array != nullptr;
+	for (size_t i = 0; i < registry->type_count && ok; ++i) {
+		const sp_type_descriptor *type = registry->types[i];
+		ok = catalog_type(doc, array, type->name,
+			forms[type->literal_form]);
+	}
+	for (size_t i = 0; i < registry->legacy_count && ok; ++i)
+		ok = catalog_type(doc, array, registry->legacy_types[i],
+			"none");
+	char *text = ok ? yyjson_mut_write(doc, 0, nullptr) : nullptr;
 	yyjson_mut_doc_free(doc);
 	return text;
 }

@@ -1,7 +1,7 @@
 find_package(Threads REQUIRED)
 
 # All modules use the same implementation for the ABI's opaque value handles.
-add_library(sp_values SHARED native_value.cpp value.cpp)
+add_library(sp_values SHARED native_value.cpp value.cpp json_value.cpp)
 target_include_directories(sp_values PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(sp_values PUBLIC yyjson)
 set_target_properties(sp_values PROPERTIES SOVERSION 2)

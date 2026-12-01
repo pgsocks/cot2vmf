@@ -97,7 +97,7 @@ bool sp_project_type(const sp_project *project, const char *type)
 		return sp_project_type(project, item);
 	if (!strncmp(type, "record<", 7))
 		return sp_project_record(project, type) != nullptr;
-	return sp_type(type);
+	return sp_registry_type(project ? project->registry : nullptr, type);
 }
 
 static void close_edges(bool *edges, size_t count)
@@ -888,8 +888,8 @@ void sp_project_destroy(sp_project *project)
 	free(project);
 }
 
-sp_status sp_project_build(
-	yyjson_val *root, sp_project **out, sp_diagnostic *diag)
+sp_status sp_project_build(const sp_registry *registry, yyjson_val *root,
+	sp_project **out, sp_diagnostic *diag)
 {
 	static const char *const keys[] = {
 		"format", "entry", "records", "pipelines"};
@@ -911,6 +911,7 @@ sp_status sp_project_build(
 		static_cast<sp_project *>(calloc(1, sizeof(sp_project)));
 	if (!project)
 		return sp_fail(diag, "could not allocate project");
+	project->registry = registry;
 	project->entry_name = name;
 	project->entry_nodes = nodes;
 	yyjson_val *pipelines = yyjson_obj_get(root, "pipelines");

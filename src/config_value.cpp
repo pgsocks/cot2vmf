@@ -58,12 +58,8 @@ static bool float_literal(yyjson_val *value)
 	return yyjson_is_real(value);
 }
 
-bool sp_literal(const char *type, yyjson_val *value)
+static bool core_literal(const char *type, yyjson_val *value)
 {
-	if (!value)
-		return false;
-	if (!strcmp(type, "json"))
-		return true;
 	if (!strcmp(type, "bool"))
 		return yyjson_is_bool(value);
 	if (!strcmp(type, "i64"))
@@ -74,25 +70,41 @@ bool sp_literal(const char *type, yyjson_val *value)
 		return yyjson_is_uint(value);
 	if (!strcmp(type, "f64"))
 		return float_literal(value);
-	if (!strcmp(type, "text") || !strcmp(type, "xml"))
+	if (!strcmp(type, "text"))
 		return yyjson_is_str(value);
 	if (!strcmp(type, "octets"))
 		return hex_valid(value);
 	if (!strcmp(type, "bits"))
 		return bits_valid(value);
-	if (!strcmp(type, "layout") || !strcmp(type, "field") ||
-		!strcmp(type, "payload"))
-		return yyjson_is_obj(value);
-	if (!strcmp(type, "tuple"))
-		return yyjson_is_arr(value);
-	char item[32];
-	if (!sp_item_type(type, item, sizeof(item)) || !yyjson_is_arr(value))
+	return !strcmp(type, "tuple") && yyjson_is_arr(value);
+}
+
+bool sp_literal(
+	const sp_registry *registry, const char *type, yyjson_val *value)
+{
+	if (!value || !type)
 		return false;
-	size_t index, max;
-	yyjson_val *child;
-	yyjson_arr_foreach(value, index, max,
-		child) if (!sp_literal(item, child)) return false;
-	return true;
+	if (!sp_registry_type(registry, type))
+		return false;
+	if (core_literal(type, value))
+		return true;
+	char item[32];
+	if (sp_item_type(type, item, sizeof(item))) {
+		if (!yyjson_is_arr(value))
+			return false;
+		size_t index, max;
+		yyjson_val *child;
+		yyjson_arr_foreach(value, index, max, child)
+		{
+			if (!sp_literal(registry, item, child))
+				return false;
+		}
+		return true;
+	}
+	sp_value *parsed = sp_from_json(registry, type, value, nullptr);
+	bool valid = parsed != nullptr;
+	sp_value_release(parsed);
+	return valid;
 }
 
 static bool unhex(yyjson_val *value, uint8_t **bytes, size_t *size)
@@ -113,9 +125,15 @@ static bool unhex(yyjson_val *value, uint8_t **bytes, size_t *size)
 	return true;
 }
 
-static sp_value *sequence(
-	const char *type, yyjson_val *values, sp_diagnostic *diag, size_t depth)
+static sp_value *sequence(const sp_registry *registry, const char *type,
+	const char *element_type, yyjson_val *values, sp_diagnostic *diag,
+	size_t depth)
 {
+	if (!yyjson_is_arr(values))
+		return nullptr;
+	if (element_type && strncmp(element_type, "record<", 7) &&
+		!sp_registry_type(registry, element_type))
+		return nullptr;
 	size_t count = yyjson_arr_size(values);
 	if (count > SP_VALUE_LIMIT / sizeof(sp_value *))
 		return nullptr;
@@ -123,12 +141,6 @@ static sp_value *sequence(
 		calloc(count ? count : 1, sizeof(sp_value *)));
 	if (!items)
 		return nullptr;
-	bool tuple = !strcmp(type, "tuple");
-	char element_type[32];
-	if (!tuple && !sp_item_type(type, element_type, sizeof(element_type))) {
-		free(items);
-		return nullptr;
-	}
 	size_t i = 0, end;
 	bool valid = true;
 	yyjson_val *iterator;
@@ -136,13 +148,14 @@ static sp_value *sequence(
 	{
 		yyjson_val *item = iterator;
 		const char *item_type = element_type;
-		if (tuple) {
+		if (!element_type) {
 			if (yyjson_is_null(item))
 				continue;
 			item_type = sp_string(yyjson_obj_get(item, "type"));
 			item = yyjson_obj_get(item, "value");
 		}
-		items[i] = sp_from_json(item_type, item, diag, depth + 1);
+		items[i] = sp_from_json(
+			registry, item_type, item, diag, depth + 1);
 		if (!items[i]) {
 			valid = false;
 			break;
@@ -171,14 +184,72 @@ static sp_value *binary(const char *type, yyjson_val *value)
 	return result;
 }
 
-sp_value *sp_from_json(
-	const char *type, yyjson_val *value, sp_diagnostic *diag, size_t depth)
+struct literal_context {
+	const sp_registry *registry;
+	size_t depth;
+};
+
+static sp_value *decode_literal(
+	void *context, const char *type, sp_settings json, sp_diagnostic *diag)
+{
+	const auto *literal = static_cast<const literal_context *>(context);
+	if (json.size > SP_VALUE_LIMIT) {
+		sp_fail(diag, "typed literal exceeds size limit");
+		return nullptr;
+	}
+	yyjson_doc *doc = sp_parse(json);
+	sp_value *value = sp_from_json(literal->registry, type,
+		yyjson_doc_get_root(doc), diag, literal->depth + 1);
+	yyjson_doc_free(doc);
+	return value;
+}
+
+static sp_value *registered_literal(const sp_registry *registry,
+	const sp_type_descriptor *type, yyjson_val *value, sp_diagnostic *diag,
+	size_t depth)
+{
+	if (!type->parse_literal ||
+	    (type->literal_form == SP_LITERAL_TEXT && !yyjson_is_str(value)))
+		return nullptr;
+	size_t size = 0;
+	char *json = yyjson_val_write(value, 0, &size);
+	if (!json)
+		return nullptr;
+	literal_context context = {registry, depth};
+	sp_literal_reader reader = {&context, decode_literal};
+	sp_diagnostic ignored = {};
+	sp_value *literal = type->parse_literal(
+		{json, size}, &reader, diag ? diag : &ignored);
+	free(json);
+	if (literal && !sp_matches(type->name, sp_value_type(literal))) {
+		sp_value_release(literal);
+		sp_fail(diag, "literal parser returned the wrong type for %s",
+			type->name);
+		return nullptr;
+	}
+	return literal;
+}
+
+sp_value *sp_from_json(const sp_registry *registry, const char *type,
+	yyjson_val *value, sp_diagnostic *diag, size_t depth)
 {
 	if (depth > 128) {
 		sp_fail(diag, "typed literal exceeds nesting limit");
 		return nullptr;
 	}
-	if (!sp_type(type) || !sp_literal(type, value))
+	if (!value || !sp_type(type))
+		return nullptr;
+	const sp_type_descriptor *registered =
+		sp_registry_find_type(registry, type);
+	if (registered)
+		return registered_literal(registry, registered, value, diag,
+			depth);
+	char item[32];
+	if (sp_item_type(type, item, sizeof(item)))
+		return sequence(registry, type, item, value, diag, depth);
+	if (!strcmp(type, "tuple"))
+		return sequence(registry, type, nullptr, value, diag, depth);
+	if (!core_literal(type, value))
 		return nullptr;
 	if (!strcmp(type, "bool"))
 		return sp_make_bool(yyjson_get_bool(value));
@@ -191,20 +262,7 @@ sp_value *sp_from_json(
 	if (!strcmp(type, "text"))
 		return sp_make_text(
 			yyjson_get_str(value), yyjson_get_len(value));
-	if (!strcmp(type, "xml"))
-		return sp_make_xml(
-			yyjson_get_str(value), yyjson_get_len(value));
 	if (!strcmp(type, "octets") || !strcmp(type, "bits"))
 		return binary(type, value);
-	if (!strcmp(type, "json")) {
-		size_t size;
-		char *text = yyjson_val_write(value, 0, &size);
-		yyjson_doc *doc = text ? yyjson_read(text, size, 0) : nullptr;
-		free(text);
-		return sp_json_from_doc(doc);
-	}
-	if (!strcmp(type, "layout") || !strcmp(type, "field") ||
-		!strcmp(type, "payload"))
-		return sp_vmf_literal(type, value, diag, depth);
-	return sequence(type, value, diag, depth);
+	return nullptr;
 }

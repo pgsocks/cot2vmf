@@ -55,6 +55,7 @@ static int usage()
 {
 	fputs("Usage: stream-pipeline [--no-static-json] [--module PATH]… "
 	      "catalog\n"
+	      "       stream-pipeline [OPTIONS] types\n"
 	      "       stream-pipeline [OPTIONS] validate FLOW\n"
 	      "       stream-pipeline [OPTIONS] run FLOW [--events COUNT]\n"
 	      "       stream-pipeline [OPTIONS] serve [FLOW] [--port PORT]\n"
@@ -85,6 +86,7 @@ int main(int argc, char **argv)
 		return usage();
 	const char *command = argv[index++];
 	bool catalog = !strcmp(command, "catalog");
+	bool types = !strcmp(command, "types");
 	bool validate = !strcmp(command, "validate");
 	bool run = !strcmp(command, "run");
 	bool serve = !strcmp(command, "serve");
@@ -99,9 +101,9 @@ int main(int argc, char **argv)
 	if (index + 2 == argc && serve && !strcmp(argv[index], "--port") &&
 		positive(argv[index + 1], &port) && port <= 65535)
 		index += 2;
-	if (index != argc || (catalog && path) ||
+	if (index != argc || ((catalog || types) && path) ||
 		((validate || run) && !path) ||
-		!(catalog || validate || run || serve))
+		!(catalog || types || validate || run || serve))
 		return usage();
 
 	struct sigaction signals = {};
@@ -116,8 +118,9 @@ int main(int argc, char **argv)
 	for (size_t i = 0; status == SP_OK && i < count; ++i)
 		status = sp_registry_load(&registry, modules[i], &diag);
 	int exit_code = 1;
-	if (status == SP_OK && catalog) {
-		char *output = sp_catalog(&registry);
+	if (status == SP_OK && (catalog || types)) {
+		char *output = types ? sp_types_catalog(&registry) :
+				       sp_catalog(&registry);
 		if (output) {
 			puts(output);
 			exit_code = 0;

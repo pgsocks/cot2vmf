@@ -328,7 +328,7 @@ static const sp_action actions[] = {
 	{"array.length", "Array length", arrays, 1, lengths, 1, types, 1, 0,
 		nullptr, nullptr, length, nullptr}};
 
-sp_status sp_builtin_register(const sp_host_v2 *host)
+sp_status sp_builtin_register(const sp_host_v3 *host)
 {
 	return sp_register(host, actions, SP_COUNT(actions));
 }

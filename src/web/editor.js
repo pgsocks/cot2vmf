@@ -15,7 +15,10 @@ const button = (label, fn, name) => {
 	return node;
 };
 const identifierPattern = "[A-Za-z_][A-Za-z0-9_\\-]*";
-const settingTypes = ["bool", "i64", "u64", "f64", "text", "xml", "octets", "bits", "json"];
+const primitiveTypes = ["bool", "i64", "u64", "f64", "text", "octets", "bits"];
+const moduleTypes = new Map();
+const literalTypes = () => [...primitiveTypes, "tuple", ...[...moduleTypes]
+	.filter(([, form]) => form !== "none").map(([name]) => name)];
 const integerBounds = {
 	i64: [-(1n << 63n), (1n << 63n) - 1n],
 	u64: [0n, (1n << 64n) - 1n],
@@ -410,9 +413,11 @@ function occurrenceInput(parent, title, key, value, change) {
 }
 
 function field(parent, title, key, type, value, change, required = false) {
-	const isText = type === "text" || type === "xml";
+	const form = moduleTypes.get(type);
+	const isText = type === "text" || form === "text";
 	const isNumber = numericType(type);
-	const multiline = type === "json" || type === "bits" || type.endsWith("[]");
+	const multiline = form === "json" || type === "bits" || type === "tuple" ||
+		type.endsWith("[]");
 	const input = element(multiline ? "textarea" : "input");
 	const bounds = isNumber && integerBounds[type];
 	const updateStepping = () => {
@@ -510,11 +515,11 @@ function addSetting(form, card, setting) {
 }
 
 function defaultLiteral(type) {
-	if (type.endsWith("[]")) return [];
+	if (type.endsWith("[]") || type === "tuple") return [];
 	if (type === "i64" || type === "u64" || type === "f64") return 0;
 	if (type === "bool") return false;
 	if (type === "bits") return {hex: "", count: 0};
-	if (type === "json") return null;
+	if (moduleTypes.get(type) === "json") return null;
 	return "";
 }
 
@@ -525,7 +530,7 @@ function bindingRow(container, port, binding, change, card) {
 	row.append(element("h4", `${port.name} · ${type}${port.optional ? " · optional" : ""}`));
 	const candidates = new Map(port.family ? [] : [["", ["Unbound", undefined]]]);
 	if (port.allowAbsent) candidates.set("absent", ["Absent", {absent: true}]);
-	if (type === "any" || type === "?" || settingTypes.includes(type.replace(/(\[\])+$/, "")))
+	if (type === "any" || type === "?" || literalTypes().includes(type.replace(/(\[\])+$/, "")))
 		candidates.set("literal", ["Typed literal", {type: type === "any" || type === "?" ? "text" : type}]);
 	for (const source of nodes()) {
 		const def = cardDefinition(source);
@@ -562,7 +567,8 @@ function bindingRow(container, port, binding, change, card) {
 		});
 	if (choice === "literal" && typeof binding?.type === "string") {
 		if (type === "any") {
-			const types = [...new Set([...settingTypes, ...settingTypes.map(type => type + "[]"), binding.type])];
+			const names = literalTypes();
+			const types = [...new Set([...names, ...names.map(type => type + "[]"), binding.type])];
 			picker(row, `${port.name} literal type`, types.map(type => [type, type]), binding.type,
 				next => {
 					binding.type = next; binding.value = defaultLiteral(next);
@@ -682,15 +688,9 @@ function layoutElement(parent, card, value, path, replace) {
 }
 
 function typeChoices(current, all = false) {
-	const types = [...settingTypes];
+	const types = [...primitiveTypes, ...moduleTypes.keys()];
 	if (v2()) types.push(...Object.keys(records()).map(name => `record<${name}>`));
-	if (all) {
-		types.push("tuple", "layout", "field", "payload");
-		for (const action of actions.values())
-			for (const port of [...action.inputs, ...action.outputs])
-				if (/^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+(?:\[\])*$/.test(port.type))
-					types.push(port.type);
-	}
+	if (all) types.push("tuple");
 	return [...new Set([...types, ...types.map(type => type + "[]"), current])]
 		.filter(type => type && type.length <= 31);
 }
@@ -1153,7 +1153,9 @@ function flowText() {
 
 async function init() {
 	flow = empty();
-	for (const action of await api("catalog")) actions.set(action.name, action);
+	const [catalog, types] = await Promise.all([api("catalog"), api("types")]);
+	for (const action of catalog) actions.set(action.name, action);
+	for (const type of types) moduleTypes.set(type.name, type.literal);
 	refreshPalette();
 	try { openFlow(await api("flow")); notice("Ready"); }
 	catch (error) { render(); notice(error.message, true); }

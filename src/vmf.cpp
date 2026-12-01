@@ -7,6 +7,26 @@
 
 static const vmf_envelope_version profiles[] = {VMF_ENVELOPE_C, VMF_ENVELOPE_D};
 
+static sp_value *load_schema(
+	const char *data, size_t size, sp_diagnostic *diag);
+static sp_value *parse_field_literal(
+	sp_settings json, const sp_literal_reader *reader, sp_diagnostic *diag);
+static sp_value *parse_payload_literal(
+	sp_settings json, const sp_literal_reader *reader, sp_diagnostic *diag);
+
+static sp_value *parse_layout_literal(
+	sp_settings json, const sp_literal_reader *, sp_diagnostic *diag)
+{
+	return load_schema(json.data, json.size, diag);
+}
+
+static const sp_type_descriptor layout_type = {
+	"layout", SP_LITERAL_JSON, parse_layout_literal};
+static const sp_type_descriptor field_type_descriptor = {
+	"field", SP_LITERAL_JSON, parse_field_literal};
+static const sp_type_descriptor payload_type = {
+	"payload", SP_LITERAL_JSON, parse_payload_literal};
+
 static void schema_destroy(void *object)
 {
 	vmf_schema_json_destroy(
@@ -45,7 +65,7 @@ static sp_value *load_schema(const char *data, size_t size, sp_diagnostic *diag)
 		}
 	}
 	sp_value *layout =
-		sp_make_builtin_object("layout", document, schema_destroy);
+		sp_make_typed_object(&layout_type, document, schema_destroy);
 	if (!layout)
 		schema_destroy(document);
 	return layout;
@@ -130,7 +150,7 @@ static sp_status load_location(
 		return sp_fail(diag, "invalid field key or occurrence");
 	location->key = sp_make_text(key, strlen(key));
 	location->occurrence =
-		path ? sp_from_json("u64[]", path, diag) : nullptr;
+		path ? sp_from_json(nullptr, "u64[]", path, diag) : nullptr;
 	if (!location->key || (path && !location->occurrence))
 		return sp_fail(diag, "invalid field key or occurrence");
 	return SP_OK;
@@ -176,8 +196,8 @@ static sp_value *make_assignment(
 	assignment->location = {sp_value_retain(location->key),
 		sp_value_retain(location->occurrence)};
 	assignment->value = sp_value_retain(value);
-	sp_value *field =
-		sp_make_builtin_object("field", assignment, assignment_destroy);
+	sp_value *field = sp_make_typed_object(
+		&field_type_descriptor, assignment, assignment_destroy);
 	if (!field)
 		assignment_destroy(assignment);
 	return field;
@@ -415,7 +435,7 @@ static sp_value *make_payload(
 		return nullptr;
 	}
 	sp_value *value =
-		sp_make_builtin_object("payload", payload, payload_destroy);
+		sp_make_typed_object(&payload_type, payload, payload_destroy);
 	if (!value)
 		payload_destroy(payload);
 	return value;
@@ -428,44 +448,52 @@ static sp_status assemble(void *, uint64_t, const sp_value *const *in, size_t,
 		emit, context, 0, make_payload(in[0], in[1], diag));
 }
 
-sp_value *sp_vmf_literal(
-	const char *type, yyjson_val *value, sp_diagnostic *diag, size_t depth)
+static sp_value *decode_child(const sp_literal_reader *reader,
+	const char *type, yyjson_val *value, sp_diagnostic *diag)
 {
-	if (!strcmp(type, "layout")) {
-		size_t size = 0;
-		char *schema = yyjson_val_write(value, 0, &size);
-		sp_value *layout = load_schema(schema, size, diag);
-		free(schema);
-		return layout;
+	if (!type || !value || !reader || !reader->decode)
+		return nullptr;
+	size_t size = 0;
+	char *json = yyjson_val_write(value, 0, &size);
+	if (!json)
+		return nullptr;
+	sp_value *decoded =
+		reader->decode(reader->context, type, {json, size}, diag);
+	free(json);
+	return decoded;
+}
+
+static sp_value *parse_field_literal(
+	sp_settings json, const sp_literal_reader *reader, sp_diagnostic *diag)
+{
+	yyjson_doc *doc = sp_parse(json);
+	yyjson_val *root = yyjson_doc_get_root(doc);
+	field_location location = {};
+	sp_value *field = nullptr;
+	if (load_location(root, &location, diag) == SP_OK) {
+		const char *kind = sp_string(yyjson_obj_get(root, "type"));
+		sp_value *input = decode_child(
+			reader, kind, yyjson_obj_get(root, "value"), diag);
+		if (input)
+			field = make_assignment(&location, input);
+		sp_value_release(input);
 	}
-	if (!strcmp(type, "field")) {
-		field_location location = {};
-		sp_value *field = nullptr;
-		if (load_location(value, &location, diag) == SP_OK) {
-			const char *kind =
-				sp_string(yyjson_obj_get(value, "type"));
-			if (kind) {
-				sp_value *input = sp_from_json(kind,
-					yyjson_obj_get(value, "value"), diag,
-					depth + 1);
-				if (input)
-					field = make_assignment(
-						&location, input);
-				sp_value_release(input);
-			}
-		}
-		clear_location(&location);
-		return field;
-	}
-	if (!strcmp(type, "payload")) {
-		sp_value *fields = sp_from_json("tuple",
-			yyjson_obj_get(value, "fields"), diag, depth + 1);
-		sp_value *payload =
-			fields ? make_payload(nullptr, fields, diag) : nullptr;
-		sp_value_release(fields);
-		return payload;
-	}
-	return nullptr;
+	clear_location(&location);
+	yyjson_doc_free(doc);
+	return field;
+}
+
+static sp_value *parse_payload_literal(
+	sp_settings json, const sp_literal_reader *reader, sp_diagnostic *diag)
+{
+	yyjson_doc *doc = sp_parse(json);
+	sp_value *fields = decode_child(reader, "tuple",
+		yyjson_obj_get(yyjson_doc_get_root(doc), "fields"), diag);
+	sp_value *payload =
+		fields ? make_payload(nullptr, fields, diag) : nullptr;
+	sp_value_release(fields);
+	yyjson_doc_free(doc);
+	return payload;
 }
 
 static sp_status encode(const sp_value *const *in, sp_emit emit, void *context,
@@ -789,7 +817,14 @@ bool sp_vmf_requires_layout(const sp_action *action)
 	       action->prepare == decode_prepare;
 }
 
-sp_status sp_vmf_register(const sp_host_v2 *host)
+sp_status sp_vmf_register(const sp_host_v3 *host)
 {
+	if (!host || host->abi_version != SP_ABI_V3 || !host->add_type)
+		return SP_ERROR;
+	const sp_type_descriptor *const types[] = {
+		&layout_type, &field_type_descriptor, &payload_type};
+	for (const sp_type_descriptor *type : types)
+		if (host->add_type(host->context, type) != SP_OK)
+			return SP_ERROR;
 	return sp_register(host, actions, SP_COUNT(actions));
 }
