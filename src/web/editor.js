@@ -740,12 +740,20 @@ function nameInput(container, label, max = 63) {
 	return input;
 }
 
+function nameSubmission(form, label, action, icon, max = 63) {
+	const input = nameInput(form, label, max);
+	input.required = true;
+	const submit = element("button", icon, "name-submit");
+	submit.type = "submit";
+	submit.setAttribute("aria-label", action);
+	submit.title = action;
+	form.append(submit);
+	return input;
+}
+
 function namedEntry(parent, label, addLabel, table, create, record = false) {
 	const form = element("form", undefined, "name-form");
-	const input = nameInput(form, label, record ? 20 : 63);
-	input.required = true;
-	const submit = element("button", addLabel);
-	form.append(submit);
+	const input = nameSubmission(form, label, addLabel, "+", record ? 20 : 63);
 	input.addEventListener("input", () => input.setCustomValidity(""));
 	form.addEventListener("submit", event => {
 		event.preventDefault();
@@ -861,11 +869,9 @@ function signatureInspector(panel) {
 }
 
 function entryInspector(panel) {
-	const form = element("form");
-	const input = nameInput(form, "Entry name");
-	input.required = true;
+	const form = element("form", undefined, "name-form");
+	const input = nameSubmission(form, "Entry name", "Apply name", "✓");
 	input.value = flow.entry.name;
-	form.append(element("button", "Apply name"));
 	form.addEventListener("submit", event => {
 		event.preventDefault();
 		flow.entry.name = input.value;

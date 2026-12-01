@@ -481,6 +481,20 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		const palette = page.locator("#palette");
 		const config = page.getByRole("complementary", {name: "Card configuration"});
 		const fill = (name, value) => page.getByLabel(name, {exact: true}).fill(String(value));
+		const expectInlineSubmit = async (field, action, icon) => {
+			const input = page.getByLabel(field, {exact: true});
+			const submit = page.getByRole("button", {name: action, exact: true});
+			await expect(submit).toHaveAttribute("title", action);
+			await expect(submit).toHaveAttribute("type", "submit");
+			await expect(submit).toHaveText(icon);
+			const inputBox = await input.boundingBox();
+			const buttonBox = await submit.boundingBox();
+			expect(inputBox).not.toBeNull();
+			expect(buttonBox).not.toBeNull();
+			expect(buttonBox.x).toBeGreaterThanOrEqual(inputBox.x + inputBox.width);
+			expect(buttonBox.y).toBeCloseTo(inputBox.y, 1);
+			expect(buttonBox.height).toBeCloseTo(inputBox.height, 1);
+		};
 		const choose = (name, value) => config.getByLabel(name, {exact: true}).selectOption(value);
 		const bind = (port, binding) => choose(port + " binding", JSON.stringify(binding));
 		const variable = (port, name) => bind(port, {var: name});
@@ -503,13 +517,15 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		await fill("address", host);
 		await fill("port", sourcePort);
 		await click("Edit entry name");
+		await expectInlineSubmit("Entry name", "Apply name", "✓");
 		await fill("Entry name", "demo");
 		await click("Apply name");
 		await expect(page.getByRole("heading", {name: "Entry · demo"})).toBeVisible();
 		await expect(page.getByRole("button", {name: "Configure " + source})).toContainText("Receive synthetic CoT");
 
 		await fill("New record name", "sample");
-		await click("Add record");
+		await expectInlineSubmit("New record name", "Add record", "+");
+		await page.getByLabel("New record name", {exact: true}).press("Enter");
 		await fill("New field name", "code");
 		await click("Add record field");
 		await fill("New field name", "note");

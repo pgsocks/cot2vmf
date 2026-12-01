@@ -152,10 +152,25 @@ td[data-status="error"] { color: var(--error); }
 #project[hidden], #clause-tools[hidden] { display: none; }
 #project h3 { font-size: 12px; color: var(--faint); margin-top: 8px; }
 #project button { text-align: left; overflow-wrap: anywhere; }
-#project .name-form button { font-size: 12px; }
-.name-form { display: grid; gap: 4px; margin: 7px 0; }
+.name-form {
+	--name-control-size: 2rem;
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	align-items: end;
+	gap: 4px;
+	margin: 7px 0;
+}
 .name-form label { display: grid; min-width: 0; font-size: 12px; color: var(--faint); }
 .name-form input { width: 100%; min-width: 0; }
+.name-form input, .name-submit { height: var(--name-control-size); }
+.name-submit {
+	display: grid;
+	place-items: center;
+	width: var(--name-control-size);
+	padding: 0;
+	font-size: 16px;
+	line-height: 1;
+}
 button[aria-current="true"] { border-color: var(--accent); color: var(--accent); }
 #clause-tools { display: flex; flex-wrap: wrap; gap: 5px; padding: 7px 15px; border-bottom: 1px solid var(--border); }
 #clause-tools button { font-size: 12px; }
