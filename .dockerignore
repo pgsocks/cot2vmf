@@ -1,0 +1,15 @@
+**
+!Dockerfile
+!CMakeLists.txt
+!CMakePresets.json
+!cmake/
+!cmake/**
+!include/
+!include/**
+!src/
+!src/**
+!examples/
+examples/*
+!examples/synthetic.xml
+!examples/synthetic.flow.json
+!examples/synthetic-v2.flow.json
