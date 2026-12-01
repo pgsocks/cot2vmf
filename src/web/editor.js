@@ -500,10 +500,13 @@ function addSetting(form, card, setting) {
 	}
 	const draft = draftKey(card.id + ".settings." + key);
 	const change = next => setEntry(card.settings, key, next);
-	if (key === "occurrence" && setting.type === "u64[]")
+	if (key === "occurrence" && setting.type === "u64[]") {
 		occurrenceInput(form, key, draft, value, change);
-	else
-		field(form, key, draft, setting.type, value, change);
+		return;
+	}
+	const input = field(form, key, draft, setting.type, value, change);
+	if (card.action === "multicast.receive" && key === "interface")
+		input.placeholder = "Automatic (optional)";
 }
 
 function defaultLiteral(type) {

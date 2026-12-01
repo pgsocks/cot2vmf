@@ -129,20 +129,24 @@ static sp_status make_endpoint(
 	uint64_t port = yyjson_get_uint(yyjson_obj_get(root, "port"));
 	const char *host = sp_string(
 		yyjson_obj_get(root, multicast ? "group" : "address"));
-	const char *iface = sp_string(yyjson_obj_get(root, "interface"));
-	bool valid = port && port <= 65535 && host &&
-		     inet_pton(AF_INET, host, &ep->address.sin_addr) == 1;
 	ep->address.sin_port = htons(port);
-	if (multicast) {
+	const char *error = nullptr;
+	if (!port || port > 65535 || !host ||
+		inet_pton(AF_INET, host, &ep->address.sin_addr) != 1 ||
+		(multicast &&
+			!IN_MULTICAST(ntohl(ep->address.sin_addr.s_addr)))) {
+		error = "invalid IPv4 address or port";
+	} else if (multicast) {
+		yyjson_val *interface = yyjson_obj_get(root, "interface");
+		const char *iface = sp_string(interface);
 		ep->membership.imr_multiaddr = ep->address.sin_addr;
-		valid = valid &&
-			IN_MULTICAST(ntohl(ep->address.sin_addr.s_addr)) &&
-			iface &&
-			inet_pton(AF_INET, iface,
-				&ep->membership.imr_interface) == 1;
+		ep->membership.imr_interface.s_addr = htonl(INADDR_ANY);
+		if (interface && (!iface || (*iface && inet_pton(AF_INET, iface,
+					&ep->membership.imr_interface) != 1)))
+			error = "invalid IPv4 multicast interface";
 	}
 	yyjson_doc_free(doc);
-	return valid ? SP_OK : sp_fail(diag, "invalid IPv4 address or port");
+	return error ? sp_fail(diag, "%s", error) : SP_OK;
 }
 
 static sp_status udp_prepare(void **state, sp_settings settings,
@@ -382,7 +386,7 @@ static const sp_port xml[] = {{"xml", "xml", 0}};
 static const sp_setting path[] = {{"path", "text", 1}};
 static const sp_setting udp[] = {{"address", "text", 1}, {"port", "u64", 1}};
 static const sp_setting multicast[] = {
-	{"group", "text", 1}, {"port", "u64", 1}, {"interface", "text", 1}};
+	{"group", "text", 1}, {"port", "u64", 1}, {"interface", "text", 0}};
 static const sp_setting gateway[] = {{"host", "text", 1}, {"port", "u64", 1},
 	{"uid", "text", 1}, {"protocol", "text", 1}, {"ca_file", "text", 1},
 	{"server_name", "text", 0}, {"cert_file", "text", 0},

@@ -373,6 +373,53 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 	}
 });
 
+test("save an IPv4 multicast card with a blank interface", async ({page}) => {
+	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-multicast-"));
+	const target = path.join(dir, "saved.json");
+	const httpPort = await freeHttp();
+	const service = spawn(runner, ["serve", target, "--port", String(httpPort)],
+		{stdio: ["ignore", "ignore", "inherit"]});
+	try {
+		const url = `http://${host}:${httpPort}`;
+		await waitHttp(url, service);
+		await page.goto(url);
+		await page.getByRole("button", {name: "Receive IPv4 multicast", exact: true}).click();
+		const config = page.getByRole("complementary", {name: "Card configuration"});
+		await config.getByLabel("group", {exact: true}).fill("239.2.3.1");
+		await config.getByLabel("port", {exact: true}).fill("6969");
+		const iface = config.getByLabel("interface", {exact: true});
+		const save = page.getByRole("button", {name: "Save flow", exact: true});
+		const notice = page.getByRole("status");
+		await save.click();
+		await expect(notice).toHaveText("Flow saved");
+		const omitted = JSON.parse(await fs.readFile(target, "utf8"));
+		expect(omitted.entry.nodes[0].settings).not.toHaveProperty("interface");
+
+		await iface.fill(host);
+		await iface.clear();
+		await save.click();
+		await expect(notice).toHaveText("Flow saved");
+		const saved = JSON.parse(await fs.readFile(target, "utf8"));
+		const card = saved.entry.nodes[0];
+		expect(card.action).toBe("multicast.receive");
+		expect(card.settings).toMatchObject({group: "239.2.3.1", port: 6969});
+		expect(card.settings.interface ?? "").toBe("");
+
+		await iface.fill(host);
+		await save.click();
+		await expect(notice).toHaveText("Flow saved");
+		const explicit = JSON.parse(await fs.readFile(target, "utf8"));
+		expect(explicit.entry.nodes[0].settings.interface).toBe(host);
+		await iface.fill("invalid-interface");
+		await save.click();
+		await expect(notice).toContainText("invalid IPv4 multicast interface");
+	} finally {
+		await stop(service);
+		await fs.rm(dir, {recursive: true, force: true});
+	}
+});
+
 test("open an empty saved flow as a blank project", async ({page}) => {
 	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-empty-"));
