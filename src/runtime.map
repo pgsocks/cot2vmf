@@ -1,0 +1,9 @@
+STREAM_PIPELINE_1 {
+	global:
+		sp_runtime_*;
+		sp_flow_*;
+		sp_json_register_v2;
+		sp_json_register_v3;
+	local:
+		*;
+};

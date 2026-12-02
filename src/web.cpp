@@ -1,4 +1,5 @@
-#include "internal.h"
+#include "file.h"
+#include "frontend.h"
 
 #include <civetweb.h>
 #include <errno.h>
@@ -8,6 +9,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <yyjson.h>
 
 static const char html[] =
 #include "editor_html.h"
@@ -22,7 +24,7 @@ static const char js[] =
 struct recorded {
 	uint64_t id;
 	char node[64];
-	char label[SP_LABEL_LIMIT + 1];
+	char label[SP_OUTCOME_LABEL_MAX_BYTES + 1];
 	char status[24];
 	char diagnostic[256];
 	char pipeline[64];
@@ -30,7 +32,7 @@ struct recorded {
 };
 
 struct server {
-	const sp_registry *registry;
+	sp_runtime *runtime;
 	const char *path;
 	char host[32];
 	pthread_mutex_t operations;
@@ -39,7 +41,7 @@ struct server {
 	bool joinable;
 	bool running;
 	bool stopping;
-	sp_graph *snapshot;
+	sp_flow *snapshot;
 	sp_diagnostic error;
 	recorded recent[256];
 	size_t next;
@@ -122,8 +124,9 @@ static void record(void *context, const sp_outcome *outcome)
 	snprintf(entry->status, sizeof(entry->status), "%s", outcome->status);
 	snprintf(entry->diagnostic, sizeof(entry->diagnostic), "%s",
 		outcome->diagnostic);
-	web->next = (web->next + 1) % SP_COUNT(web->recent);
-	if (web->count < SP_COUNT(web->recent))
+	size_t capacity = sizeof(web->recent) / sizeof(*web->recent);
+	web->next = (web->next + 1) % capacity;
+	if (web->count < capacity)
 		++web->count;
 	pthread_mutex_unlock(&web->status_lock);
 }
@@ -132,8 +135,8 @@ static void *worker(void *context)
 {
 	auto *web = static_cast<server *>(context);
 	sp_diagnostic diag = {};
-	sp_graph_run(web->snapshot, 0, stopping, record, web, &diag);
-	sp_graph_destroy(web->snapshot);
+	sp_flow_run(web->snapshot, 0, stopping, record, web, &diag);
+	sp_flow_destroy(web->snapshot);
 	pthread_mutex_lock(&web->status_lock);
 	web->snapshot = nullptr;
 	web->running = false;
@@ -166,19 +169,20 @@ static int start_run(mg_connection *conn, server *web)
 	char *text = sp_read_file(web->path, &size, &diag);
 	if (!text)
 		return reply(conn, 400, diag.text);
-	sp_graph *graph = nullptr;
-	sp_status status = sp_compile(web->registry, text, size, &graph, &diag);
+	sp_flow *flow = nullptr;
+	sp_status status =
+		sp_flow_compile(web->runtime, text, size, &flow, &diag);
 	free(text);
 	if (status == SP_OK)
-		status = sp_graph_open(graph, &diag);
+		status = sp_flow_open(flow, &diag);
 	if (status != SP_OK) {
-		sp_graph_destroy(graph);
+		sp_flow_destroy(flow);
 		return reply(conn, 400, diag.text);
 	}
 	pthread_mutex_lock(&web->status_lock);
 	web->stopping = false;
 	web->running = true;
-	web->snapshot = graph;
+	web->snapshot = flow;
 	web->error = {};
 	web->count = 0;
 	web->next = 0;
@@ -189,7 +193,7 @@ static int start_run(mg_connection *conn, server *web)
 	}
 	pthread_mutex_unlock(&web->status_lock);
 	if (error) {
-		sp_graph_destroy(graph);
+		sp_flow_destroy(flow);
 		return reply(conn, 500, strerror(error));
 	}
 	web->joinable = true;
@@ -204,11 +208,11 @@ static int send_status(mg_connection *conn, server *web)
 	yyjson_mut_val *root = yyjson_mut_obj(doc);
 	yyjson_mut_doc_set_root(doc, root);
 	yyjson_mut_val *items = yyjson_mut_obj_add_arr(doc, root, "outcomes");
+	size_t capacity = sizeof(web->recent) / sizeof(*web->recent);
 	pthread_mutex_lock(&web->status_lock);
 	yyjson_mut_obj_add_bool(doc, root, "running", web->running);
 	yyjson_mut_obj_add_strcpy(doc, root, "diagnostic", web->error.text);
 	for (size_t i = 0; i < web->count; ++i) {
-		size_t capacity = SP_COUNT(web->recent);
 		size_t index =
 			(web->next + capacity - web->count + i) % capacity;
 		const recorded *entry = web->recent + index;
@@ -259,7 +263,7 @@ static int load_saved(mg_connection *conn, server *web)
 
 static char *request_body(mg_connection *conn, long long len)
 {
-	if (len <= 0 || len > SP_VALUE_LIMIT)
+	if (len <= 0 || len > SP_VALUE_MAX_BYTES)
 		return nullptr;
 	size_t size = len;
 	char *text = static_cast<char *>(malloc(size));
@@ -282,10 +286,10 @@ static int validate_request(
 	if (!text)
 		return reply(conn, 400, "Expected a complete flow JSON body");
 	sp_diagnostic diag = {};
-	sp_graph *graph = nullptr;
+	sp_flow *flow = nullptr;
 	sp_status status =
-		sp_compile(web->registry, text, length, &graph, &diag);
-	sp_graph_destroy(graph);
+		sp_flow_compile(web->runtime, text, length, &flow, &diag);
+	sp_flow_destroy(flow);
 	if (status == SP_OK && save)
 		status = sp_write_file(web->path, text, length, &diag);
 	free(text);
@@ -307,11 +311,11 @@ static int get(mg_connection *conn, server *web, const char *path)
 			sizeof(js) - 1);
 	bool catalog = !strcmp(path, "/api/catalog");
 	if (catalog || !strcmp(path, "/api/types")) {
-		char *text = catalog ? sp_catalog(web->registry) :
-				       sp_types_catalog(web->registry);
+		char *text = catalog ? sp_runtime_catalog(web->runtime) :
+				       sp_runtime_types(web->runtime);
 		int code = text ? send_json(conn, 200, text)
 				: reply(conn, 500, "Could not read catalog");
-		free(text);
+		sp_runtime_free(text);
 		return code;
 	}
 	if (!strcmp(path, "/api/flow"))
@@ -364,11 +368,11 @@ static int request(mg_connection *conn, void *context)
 	return reply(conn, 404, "Unknown endpoint");
 }
 
-int sp_serve(const sp_registry *registry, const char *path, unsigned port,
+int sp_serve(sp_runtime *runtime, const char *path, unsigned port,
 	volatile sig_atomic_t *stop)
 {
 	server web = {};
-	web.registry = registry;
+	web.runtime = runtime;
 	web.path = path;
 	snprintf(web.host, sizeof(web.host), "127.0.0.1:%u", port);
 	pthread_mutex_init(&web.operations, nullptr);

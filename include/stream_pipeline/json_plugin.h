@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-/* Register the JSON value type and actions from the static JSON archive. */
+/* Register the compiled-in JSON value type and actions with an ABI v3 host. */
 sp_status sp_json_register_v3(const sp_host_v3 *host);
 
 /* Register the JSON actions with an ABI v2 host. */

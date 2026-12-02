@@ -317,7 +317,7 @@ def plugins(runner, root, module):
 
 
 def main():
-    scenario, runner, module, encoder = sys.argv[1:]
+    scenario, runner, module, encoder, consumer = sys.argv[1:]
     with TemporaryDirectory(prefix="stream-acceptance-") as temp:
         root = Path(temp)
         cases = {
@@ -328,6 +328,7 @@ def main():
             "tak-xml": lambda: tak(runner, root, encoder, protobuf=False),
             "tak-protobuf": lambda: tak(runner, root, encoder, protobuf=True),
             "plugins": lambda: plugins(runner, root, module),
+            "runtime": lambda: run(consumer, module),
         }
         cases[scenario]()
 

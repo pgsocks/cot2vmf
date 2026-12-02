@@ -5,15 +5,17 @@ RUN apt-get update \
         ca-certificates cmake g++ git make perl \
     && rm -rf /var/lib/apt/lists/*
 
+ARG SP_BUILD_WEB=ON
 WORKDIR /source
 COPY CMakeLists.txt CMakePresets.json ./
 COPY cmake/ ./cmake/
-RUN cmake --preset docker-dependencies \
+RUN cmake --preset docker-dependencies -DSP_BUILD_WEB="${SP_BUILD_WEB}" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
     && cmake --build --preset docker-dependencies --parallel 4
 
 COPY include/ ./include/
 COPY src/ ./src/
-RUN cmake --preset no-tests \
+RUN cmake --preset no-tests -DSP_BUILD_WEB="${SP_BUILD_WEB}" \
     && cmake --build --preset no-tests --parallel 4 \
     && cmake --install build/no-tests --prefix /stage
 

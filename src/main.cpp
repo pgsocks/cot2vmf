@@ -1,10 +1,11 @@
-#include "internal.h"
+#include "file.h"
+#include "frontend.h"
 
 #include <errno.h>
-#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <yyjson.h>
 
 static volatile sig_atomic_t interrupted = 0;
 
@@ -57,10 +58,13 @@ static int usage()
 	      "catalog\n"
 	      "       stream-pipeline [OPTIONS] types\n"
 	      "       stream-pipeline [OPTIONS] validate FLOW\n"
-	      "       stream-pipeline [OPTIONS] run FLOW [--events COUNT]\n"
-	      "       stream-pipeline [OPTIONS] serve [FLOW] [--port PORT]\n"
+	      "       stream-pipeline [OPTIONS] run FLOW [--events COUNT]\n",
+		stderr);
+#if SP_BUILD_WEB
+	fputs("       stream-pipeline [OPTIONS] serve [FLOW] [--port PORT]\n"
 	      "       serve uses ./flow.json when FLOW is omitted.\n",
 		stderr);
+#endif
 	return 2;
 }
 
@@ -75,7 +79,8 @@ int main(int argc, char **argv)
 			json = false;
 			++index;
 		} else if (!strcmp(argv[index], "--module") &&
-			   index + 1 < argc && count < SP_COUNT(modules)) {
+			   index + 1 < argc &&
+			   count < sizeof(modules) / sizeof(*modules)) {
 			modules[count++] = argv[index + 1];
 			index += 2;
 		} else {
@@ -89,18 +94,24 @@ int main(int argc, char **argv)
 	bool types = !strcmp(command, "types");
 	bool validate = !strcmp(command, "validate");
 	bool run = !strcmp(command, "run");
+#if SP_BUILD_WEB
 	bool serve = !strcmp(command, "serve");
+#else
+	bool serve = false;
+#endif
 	const char *path = nullptr;
 	if (index < argc && !(serve && !strcmp(argv[index], "--port")))
 		path = argv[index++];
 	uint64_t maximum = 0;
-	uint64_t port = 8061;
 	if (index + 2 == argc && run && !strcmp(argv[index], "--events") &&
 		positive(argv[index + 1], &maximum))
 		index += 2;
+#if SP_BUILD_WEB
+	uint64_t port = 8061;
 	if (index + 2 == argc && serve && !strcmp(argv[index], "--port") &&
 		positive(argv[index + 1], &port) && port <= 65535)
 		index += 2;
+#endif
 	if (index != argc || ((catalog || types) && path) ||
 		((validate || run) && !path) ||
 		!(catalog || types || validate || run || serve))
@@ -113,41 +124,44 @@ int main(int argc, char **argv)
 	sigaction(SIGINT, &signals, nullptr);
 	setvbuf(stdout, nullptr, _IOLBF, 0);
 	sp_diagnostic diag = {};
-	sp_registry registry = {};
-	sp_status status = sp_registry_init(&registry, json, &diag);
+	sp_runtime *runtime = nullptr;
+	sp_status status = sp_runtime_create(json, &runtime, &diag);
 	for (size_t i = 0; status == SP_OK && i < count; ++i)
-		status = sp_registry_load(&registry, modules[i], &diag);
+		status = sp_runtime_load_module(runtime, modules[i], &diag);
 	int exit_code = 1;
 	if (status == SP_OK && (catalog || types)) {
-		char *output = types ? sp_types_catalog(&registry) :
-				       sp_catalog(&registry);
+		char *output = types ? sp_runtime_types(runtime) :
+				       sp_runtime_catalog(runtime);
 		if (output) {
 			puts(output);
 			exit_code = 0;
 		}
-		free(output);
+		sp_runtime_free(output);
+#if SP_BUILD_WEB
 	} else if (status == SP_OK && serve) {
 		const char *saved = path ? path : "flow.json";
-		exit_code = sp_serve(&registry, saved, port, &interrupted);
+		exit_code = sp_serve(runtime, saved, port, &interrupted);
+#endif
 	} else if (status == SP_OK) {
 		size_t size = 0;
 		char *text = sp_read_file(path, &size, &diag);
-		sp_graph *graph = nullptr;
-		status = text ? sp_compile(&registry, text, size, &graph, &diag)
-			      : SP_ERROR;
+		sp_flow *flow = nullptr;
+		status = text ?
+			sp_flow_compile(runtime, text, size, &flow, &diag) :
+			SP_ERROR;
 		free(text);
 		if (status == SP_OK && run)
-			status = sp_graph_open(graph, &diag);
+			status = sp_flow_open(flow, &diag);
 		if (status == SP_OK && run)
-			status = sp_graph_run(
-				graph, maximum, stop, report, nullptr, &diag);
+			status = sp_flow_run(
+				flow, maximum, stop, report, nullptr, &diag);
 		if (status == SP_OK && validate)
 			puts("Valid flow");
-		sp_graph_destroy(graph);
+		sp_flow_destroy(flow);
 		exit_code = status == SP_OK ? 0 : 1;
 	}
 	if (*diag.text)
 		fprintf(stderr, "%s\n", diag.text);
-	sp_registry_destroy(&registry);
+	sp_runtime_destroy(runtime);
 	return exit_code;
 }

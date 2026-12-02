@@ -1,13 +1,9 @@
 #include "record.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 struct result {
 	const sp_value *value;
@@ -33,6 +29,13 @@ struct binding {
 };
 
 enum card_kind { NATIVE_CARD, CALL_CARD, MAKE_RECORD_CARD, GET_RECORD_CARD };
+enum graph_state {
+	GRAPH_COMPILED,
+	GRAPH_OPEN,
+	GRAPH_END,
+	GRAPH_CANCELLED,
+	GRAPH_FAILED
+};
 
 struct node {
 	const sp_action *action;
@@ -76,8 +79,12 @@ struct sp_graph {
 	node **order;
 	call_frame *call_frames;
 	size_t count;
-	bool opened;
-	bool started;
+	node **sources;
+	size_t source_count;
+	size_t source_cursor;
+	uint64_t event_id;
+	graph_state state;
+	bool pumping;
 };
 
 static void clear_result(result *slot)
@@ -127,6 +134,7 @@ void sp_graph_destroy(sp_graph *graph)
 		sp_project_destroy(graph->project);
 	yyjson_doc_free(graph->document);
 	free(graph->call_frames);
+	free(graph->sources);
 	free(graph->nodes);
 	free(graph->order);
 	free(graph);
@@ -728,13 +736,26 @@ sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
 
 sp_status sp_graph_open(sp_graph *graph, sp_diagnostic *diag)
 {
-	if (graph->opened || graph->started)
+	if (graph->state != GRAPH_COMPILED)
 		return sp_fail(diag, "flow already opened");
+	graph->state = GRAPH_FAILED;
+	size_t source_count = 0;
 	size_t depth = 0;
 	for (size_t i = 0; i < graph->count; ++i) {
-		const sp_pipeline *target = graph->nodes[i].target;
+		const node *card = graph->nodes + i;
+		source_count += (card->action->flags & SP_SOURCE) != 0;
+		const sp_pipeline *target = card->target;
 		if (target && target->call_depth > depth)
 			depth = target->call_depth;
+	}
+	graph->sources = static_cast<node **>(
+		calloc(source_count, sizeof(node *)));
+	if (!graph->sources)
+		return sp_fail(diag, "could not allocate source list");
+	for (size_t i = 0; i < graph->count; ++i) {
+		node *card = graph->nodes + i;
+		if (card->action->flags & SP_SOURCE)
+			graph->sources[graph->source_count++] = card;
 	}
 	if (depth) {
 		graph->call_frames = static_cast<call_frame *>(
@@ -742,7 +763,6 @@ sp_status sp_graph_open(sp_graph *graph, sp_diagnostic *diag)
 		if (!graph->call_frames)
 			return sp_fail(diag, "could not allocate call frames");
 	}
-	graph->started = true;
 	for (size_t i = 0; i < graph->count; ++i) {
 		node *card = graph->order[i];
 		if (!card->action->open)
@@ -753,7 +773,7 @@ sp_status sp_graph_open(sp_graph *graph, sp_diagnostic *diag)
 				*detail.text ? detail.text
 					     : "could not open card");
 	}
-	graph->opened = true;
+	graph->state = GRAPH_OPEN;
 	return SP_OK;
 }
 
@@ -1152,104 +1172,118 @@ static sp_status evaluate_call(const sp_pipeline *def, const result *params,
 	return status;
 }
 
+static sp_pump_status pump_turn(sp_graph *graph, sp_stopping stop,
+	sp_report report, void *user, sp_pump_event *event, sp_diagnostic *diag)
+{
+	if (stop && stop(user)) {
+		graph->state = GRAPH_CANCELLED;
+		return SP_PUMP_CANCELLED;
+	}
+	if (graph->event_id == UINT64_MAX) {
+		graph->state = GRAPH_FAILED;
+		sp_fail(diag, "event IDs exhausted");
+		return SP_PUMP_ERROR;
+	}
+	const uint64_t id = graph->event_id + 1;
+	size_t cursor = graph->source_cursor;
+	bool live = false;
+	for (size_t i = 0; i < graph->source_count; ++i) {
+		node *card = graph->sources[cursor];
+		if (++cursor == graph->source_count)
+			cursor = 0;
+		if (card->exhausted)
+			continue;
+		sp_diagnostic detail = {};
+		sp_status status = card->action->invoke(
+			card->state, id, nullptr, 0, capture, card, &detail);
+		if (status == SP_END || status == SP_IDLE) {
+			clear_outputs(card);
+			card->exhausted = status == SP_END;
+			live |= !card->exhausted;
+			continue;
+		}
+		graph->event_id = id;
+		graph->source_cursor = cursor;
+		card->active = true;
+		if (status == SP_OK) {
+			show(report, user, id, card, "ok", detail.text, graph);
+		} else {
+			if (!*detail.text)
+				sp_fail(&detail, "source failed");
+			fail_outputs(card, &detail);
+			show(report, user, id, card, "error", detail.text,
+				graph);
+		}
+		event_context context = {
+			id, stop, report, user, graph->call_frames};
+		bool cancelled =
+			dispatch_cards(graph, nullptr, &context) == SP_END;
+		bool failed = !cancelled && terminal_failure(graph);
+		for (size_t j = 0; j < graph->count; ++j)
+			graph->nodes[j].active = false;
+		clear_body(graph);
+		if (cancelled) {
+			graph->state = GRAPH_CANCELLED;
+			return SP_PUMP_CANCELLED;
+		}
+		if (event)
+			*event = {id, failed};
+		return SP_PUMP_EVENT;
+	}
+	if (live)
+		return SP_PUMP_IDLE;
+	graph->state = GRAPH_END;
+	return SP_PUMP_END;
+}
+
+sp_pump_status sp_graph_pump(sp_graph *graph, sp_stopping stop,
+	sp_report report, void *user, sp_pump_event *event, sp_diagnostic *diag)
+{
+	if (event)
+		*event = {};
+	if (graph->pumping) {
+		sp_fail(diag, "flow is already pumping");
+		return SP_PUMP_ERROR;
+	}
+	if (graph->state == GRAPH_END)
+		return SP_PUMP_END;
+	if (graph->state == GRAPH_CANCELLED)
+		return SP_PUMP_CANCELLED;
+	if (graph->state != GRAPH_OPEN) {
+		sp_fail(diag, "flow is not open");
+		return SP_PUMP_ERROR;
+	}
+	graph->pumping = true;
+	sp_pump_status status =
+		pump_turn(graph, stop, report, user, event, diag);
+	graph->pumping = false;
+	return status;
+}
+
 sp_status sp_graph_run(sp_graph *graph, uint64_t maximum, sp_stopping stop,
 	sp_report report, void *user, sp_diagnostic *diag)
 {
-	if (!graph->opened)
+	if (graph->state != GRAPH_OPEN)
 		return sp_fail(diag, "flow is not open");
-	graph->opened = false;
-	uint64_t id = 0;
 	bool success = true;
-	size_t cursor = 0;
-	while ((!maximum || id < maximum) && (!stop || !stop(user))) {
-		bool live = false;
-		bool emitted = false;
-		for (size_t j = 0; j < graph->count; ++j) {
-			node *card = graph->nodes + (cursor + j) % graph->count;
-			if (!(card->action->flags & SP_SOURCE) ||
-				card->exhausted)
-				continue;
-			sp_diagnostic detail = {};
-			sp_status status = card->action->invoke(card->state,
-				id + 1, nullptr, 0, capture, card, &detail);
-			if (status == SP_END || status == SP_IDLE) {
-				clear_outputs(card);
-				card->exhausted = status == SP_END;
-				live |= !card->exhausted;
-				continue;
-			}
-			++id;
-			card->active = true;
-			if (status == SP_OK) {
-				show(report, user, id, card, "ok", detail.text,
-					graph);
-			} else {
-				if (!*detail.text)
-					sp_fail(&detail, "source failed");
-				fail_outputs(card, &detail);
-				show(report, user, id, card, "error",
-					detail.text, graph);
-			}
-			event_context event = {
-				id, stop, report, user, graph->call_frames};
-			bool cancelled = dispatch_cards(graph, nullptr,
-						 &event) == SP_END;
-			if (!cancelled && terminal_failure(graph))
-				success = false;
-			for (size_t k = 0; k < graph->count; ++k)
-				graph->nodes[k].active = false;
-			clear_body(graph);
-			if (cancelled)
-				return success ? SP_OK
-					       : sp_fail(diag, "one or more "
-							       "cards failed");
-			cursor = (card - graph->nodes + 1) % graph->count;
-			emitted = true;
-			break;
-		}
-		if (!emitted) {
-			if (!live)
-				break;
+	uint64_t count = 0;
+	while (!maximum || count < maximum) {
+		sp_pump_event event;
+		sp_pump_status status =
+			sp_graph_pump(graph, stop, report, user, &event, diag);
+		if (status == SP_PUMP_EVENT) {
+			++count;
+			success &= !event.failed;
+		} else if (status == SP_PUMP_IDLE) {
 			const timespec interval = {0, 5000000};
 			nanosleep(&interval, nullptr);
-		}
-	}
-	return success ? SP_OK : sp_fail(diag, "one or more cards failed");
-}
-
-char *sp_read_file(const char *path, size_t *size, sp_diagnostic *diag)
-{
-	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-	if (fd < 0) {
-		sp_fail(diag, "%s: %s", path, strerror(errno));
-		return nullptr;
-	}
-	struct stat info;
-	char *data = nullptr;
-	if (!fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_size >= 0 &&
-		info.st_size <= SP_VALUE_LIMIT) {
-		size_t len = info.st_size;
-		data = static_cast<char *>(malloc(len + 1));
-		size_t offset = 0;
-		while (data && offset < len) {
-			ssize_t read_size =
-				read(fd, data + offset, len - offset);
-			if (read_size < 0 && errno == EINTR)
-				continue;
-			if (read_size <= 0)
-				break;
-			offset += read_size;
-		}
-		if (data && offset == len) {
-			*size = len;
-			data[len] = 0;
+		} else if (status == SP_PUMP_ERROR) {
+			return SP_ERROR;
 		} else {
-			free(data);
-			data = nullptr;
+			break;
 		}
 	}
-	close(fd);
-	if (!data)
-		sp_fail(diag, "%s: could not read bounded regular file", path);
-	return data;
+	if (graph->state == GRAPH_OPEN)
+		graph->state = GRAPH_END;
+	return success ? SP_OK : sp_fail(diag, "one or more cards failed");
 }

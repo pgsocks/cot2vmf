@@ -1,10 +1,10 @@
 #include "internal.h"
+#include "file.h"
 
 #include <tak_gateway/gateway.h>
 
 #include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,7 +22,9 @@ struct endpoint {
 
 struct file_state {
 	char *path;
-	bool read;
+	sp_value *contents;
+	sp_diagnostic error;
+	bool delivered;
 };
 
 struct tak_source {
@@ -48,62 +50,41 @@ static sp_status file_prepare(void **state, sp_settings settings,
 static void file_destroy(void *state)
 {
 	auto *file = static_cast<file_state *>(state);
+	sp_value_release(file->contents);
 	free(file->path);
 	free(file);
+}
+
+static sp_status file_open(void *state, sp_diagnostic *)
+{
+	auto *file = static_cast<file_state *>(state);
+	size_t size = 0;
+	char *data = sp_read_file(file->path, &size, &file->error);
+	if (data) {
+		file->contents = sp_make_octets(data, size);
+		free(data);
+		if (!file->contents)
+			sp_fail(&file->error, "could not stage file contents");
+	}
+	/* A read failure belongs to the first event. */
+	return SP_OK;
 }
 
 static sp_status file_read(void *state, uint64_t, const sp_value *const *,
 	size_t, sp_emit emit, void *context, sp_diagnostic *diag)
 {
 	auto *file = static_cast<file_state *>(state);
-	if (file->read)
+	if (file->delivered)
 		return SP_END;
-	file->read = true;
-	size_t size = 0;
-	char *data = sp_read_file(file->path, &size, diag);
-	if (!data)
+	file->delivered = true;
+	if (!file->contents) {
+		if (diag)
+			*diag = file->error;
 		return SP_ERROR;
-	sp_value *value = sp_make_octets(data, size);
-	free(data);
+	}
+	sp_value *value = file->contents;
+	file->contents = nullptr;
 	return sp_emit_owned(emit, context, 0, value);
-}
-
-static bool write_all(int fd, const uint8_t *bytes, size_t size)
-{
-	while (size) {
-		ssize_t count = write(fd, bytes, size);
-		if (count < 0 && errno == EINTR)
-			continue;
-		if (count <= 0)
-			return false;
-		bytes += count;
-		size -= count;
-	}
-	return true;
-}
-
-sp_status sp_write_file(
-	const char *path, const void *data, size_t size, sp_diagnostic *diag)
-{
-	char *temp = nullptr;
-	int fd = asprintf(&temp, "%s.stream-XXXXXX", path) < 0
-			 ? -1
-			 : mkostemp(temp, O_CLOEXEC);
-	bool ok = false;
-	if (fd >= 0) {
-		bool wrote =
-			write_all(fd, static_cast<const uint8_t *>(data), size);
-		ok = close(fd) == 0 && wrote && rename(temp, path) == 0;
-		if (!ok) {
-			int reason = errno;
-			unlink(temp);
-			errno = reason;
-		}
-	}
-	if (!ok)
-		sp_fail(diag, "file write: %s", strerror(errno));
-	free(temp);
-	return ok ? SP_OK : SP_ERROR;
 }
 
 static sp_status file_write(void *state, uint64_t, const sp_value *const *in,
@@ -418,7 +399,7 @@ static const sp_setting gateway[] = {{"host", "text", 1}, {"port", "u64", 1},
 	{"key_password_env", "text", 0}};
 static const sp_action actions[] = {
 	{"file.read", "Read message file", nullptr, 0, data, 1, path, 1,
-		SP_SOURCE, file_prepare, nullptr, file_read, file_destroy},
+		SP_SOURCE, file_prepare, file_open, file_read, file_destroy},
 	{"file.write", "Write message file", data, 1, nullptr, 0, path, 1, 0,
 		file_prepare, nullptr, file_write, file_destroy},
 	{"udp.receive", "Receive UDP", nullptr, 0, data, 1, udp, 2, SP_SOURCE,

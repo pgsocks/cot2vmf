@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "file.h"
 
 #include <gtest/gtest.h>
 
@@ -6,6 +7,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 extern "C" int sp_check_c_header(void);
 
@@ -23,6 +25,7 @@ struct item {
 vector<item> samples;
 unsigned opened;
 unsigned destroyed;
+unsigned chunk_polls;
 
 void clear_samples()
 {
@@ -99,6 +102,32 @@ sp_status sample(void *, uint64_t id, const sp_value *const *in, size_t,
 	return SP_OK;
 }
 
+struct chunk_state {
+	char data[2];
+	size_t used;
+};
+
+sp_status prepare_chunks(void **state, sp_settings, const sp_value *const *,
+	size_t, sp_diagnostic *)
+{
+	*state = calloc(1, sizeof(chunk_state));
+	return *state ? SP_OK : SP_ERROR;
+}
+
+sp_status poll_chunks(void *state, uint64_t, const sp_value *const *, size_t,
+	sp_emit emit, void *context, sp_diagnostic *)
+{
+	auto *buffer = static_cast<chunk_state *>(state);
+	++chunk_polls;
+	if (buffer->used == sizeof(buffer->data))
+		return SP_END;
+	buffer->data[buffer->used] = "AB"[buffer->used];
+	if (++buffer->used < sizeof(buffer->data))
+		return SP_IDLE;
+	return sp_emit_owned(emit, context, 0,
+		sp_make_text(buffer->data, buffer->used));
+}
+
 const sp_port source_ports[] = {{"out", "text", 0}, {"optional", "text", 0}};
 const sp_port record_ports[] = {{"out", "test.record", 0}};
 const sp_port probe_ports[] = {{"in", "any", SP_OPTIONAL}};
@@ -112,7 +141,10 @@ const sp_action fixture[] = {
 		nullptr},
 	{"test.failed-source", "Failed source", nullptr, 0, record_ports,
 		1, nullptr, 0, SP_SOURCE, nullptr, nullptr, failed_source,
-		nullptr}};
+		nullptr},
+	{"test.chunks", "Chunked source", nullptr, 0, source_ports, 1,
+		nullptr, 0, SP_SOURCE, prepare_chunks, nullptr, poll_chunks,
+		free}};
 
 struct Graph {
 	sp_registry registry = {};
@@ -127,6 +159,7 @@ struct Graph {
 			registry.actions[registry.count++] = &action;
 		opened = 0;
 		destroyed = 0;
+		chunk_polls = 0;
 	}
 	~Graph()
 	{
@@ -436,6 +469,99 @@ TEST(Events, ReportsSnapshotCardLabelsWithStableNodeIds)
 	EXPECT_EQ("17", text(samples[0].value));
 }
 
+TEST(Events, PumpDispatchesOneEventAndRotatesAmongReadySources)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"first","action":"test.source"},
+		{"id":"second","action":"test.source"}
+	]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	sp_pump_event event = {5, true};
+	EXPECT_EQ(SP_PUMP_ERROR, sp_graph_pump(run.graph, nullptr, nullptr,
+			  nullptr, &event, &run.diag));
+	EXPECT_EQ(0u, event.id);
+	EXPECT_FALSE(event.failed);
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	vector<string> sources;
+	auto report = [](void *context, const sp_outcome *outcome) {
+		auto *results = static_cast<vector<string> *>(context);
+		results->push_back(outcome->node);
+	};
+	for (uint64_t id = 1; id <= 3; ++id) {
+		ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph, nullptr,
+				  report, &sources, &event, &run.diag));
+		EXPECT_EQ(id, event.id);
+		EXPECT_FALSE(event.failed);
+		ASSERT_EQ(id, sources.size());
+		EXPECT_EQ(id % 2 ? "first" : "second", sources.back());
+	}
+	for (unsigned i = 0; i < 2; ++i) {
+		EXPECT_EQ(SP_PUMP_END, sp_graph_pump(run.graph, nullptr, report,
+				  &sources, &event, &run.diag));
+		EXPECT_EQ(0u, event.id);
+		EXPECT_FALSE(event.failed);
+		EXPECT_EQ(3u, sources.size());
+	}
+}
+
+TEST(Events, PumpAdvancesOneChunkPerTurnUntilCancelled)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"test.chunks"},
+		{"id":"probe","action":"test.probe",
+		 "inputs":{"in":{"node":"source","output":"out"}}}
+	]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	sp_pump_event event;
+	ASSERT_EQ(SP_PUMP_IDLE, sp_graph_pump(run.graph, nullptr, nullptr,
+			  nullptr, &event, &run.diag));
+	EXPECT_EQ(1u, chunk_polls);
+	EXPECT_EQ(0u, event.id);
+	EXPECT_TRUE(samples.empty());
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph, nullptr, nullptr,
+			  nullptr, &event, &run.diag));
+	EXPECT_EQ(2u, chunk_polls);
+	EXPECT_EQ(1u, event.id);
+	EXPECT_FALSE(event.failed);
+	ASSERT_EQ(1u, samples.size());
+	EXPECT_EQ("AB", text(samples[0].value));
+	auto stop = [](void *) { return true; };
+	EXPECT_EQ(SP_PUMP_CANCELLED, sp_graph_pump(run.graph, stop, nullptr,
+			  nullptr, &event, &run.diag));
+	EXPECT_EQ(SP_PUMP_CANCELLED, sp_graph_pump(run.graph, nullptr, nullptr,
+			  nullptr, &event, &run.diag));
+	EXPECT_EQ(0u, event.id);
+	EXPECT_EQ(2u, chunk_polls);
+}
+
+TEST(Events, BlockingRunContinuesAfterAPumpedFailure)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"failure","action":"test.failed-source"},
+		{"id":"healthy","action":"test.source"},
+		{"id":"probe","action":"test.probe",
+		 "inputs":{"in":{"node":"healthy","output":"out"}}}
+	]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	sp_pump_event event;
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph, nullptr, nullptr,
+			  nullptr, &event, &run.diag));
+	EXPECT_EQ(1u, event.id);
+	EXPECT_TRUE(event.failed);
+	EXPECT_TRUE(samples.empty());
+	ASSERT_EQ(SP_OK, sp_graph_run(run.graph, 1, nullptr, nullptr, nullptr,
+			 &run.diag)) << run.diag.text;
+	ASSERT_EQ(1u, samples.size());
+	EXPECT_EQ(2u, samples[0].id);
+	EXPECT_EQ(SP_PUMP_END, sp_graph_pump(run.graph, nullptr, nullptr,
+			  nullptr, &event, &run.diag));
+}
+
 TEST(Events, RunsJoinAfterAbsenceAndIsolatesFailedBranches)
 {
 	Graph run;
@@ -567,6 +693,63 @@ TEST(Events, ReleasesAValueEmittedByAFailedInvocation)
 	EXPECT_EQ(SP_ERROR, run.run());
 	EXPECT_TRUE(samples.empty());
 	EXPECT_EQ(1u, destroyed);
+}
+
+struct TemporaryFile {
+	char path[sizeof("/tmp/sp-file.XXXXXX")] = "/tmp/sp-file.XXXXXX";
+	~TemporaryFile() { unlink(path); }
+};
+
+TEST(Events, StagesTheFileSourceAtOpen)
+{
+	TemporaryFile file;
+	int fd = mkstemp(file.path);
+	ASSERT_GE(fd, 0);
+	ASSERT_EQ(0, close(fd));
+	Graph run;
+	ASSERT_EQ(SP_OK, sp_write_file(file.path, "before", 6, &run.diag));
+	string flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"file.read","settings":{"path":")" +
+		string(file.path) + R"("}},
+		{"id":"probe","action":"test.probe",
+		 "inputs":{"in":{"node":"source","output":"data"}}}
+	]})";
+	ASSERT_EQ(SP_OK, run.compile(flow.c_str())) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	ASSERT_EQ(0, unlink(file.path));
+	ASSERT_EQ(SP_OK, sp_graph_run(run.graph, 0, nullptr, nullptr, nullptr,
+			 &run.diag)) << run.diag.text;
+	ASSERT_EQ(1u, samples.size());
+	EXPECT_EQ("before", text(samples[0].value));
+}
+
+TEST(Events, DeliversTheStagedFileReadErrorAsOneEvent)
+{
+	TemporaryFile file;
+	int fd = mkstemp(file.path);
+	ASSERT_GE(fd, 0);
+	ASSERT_EQ(0, close(fd));
+	ASSERT_EQ(0, unlink(file.path));
+	Graph run;
+	string flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"file.read","settings":{"path":")" +
+		string(file.path) + R"("}}]})";
+	ASSERT_EQ(SP_OK, run.compile(flow.c_str())) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_write_file(file.path, "later", 5, &run.diag));
+	string error;
+	auto report = [](void *context, const sp_outcome *outcome) {
+		EXPECT_STREQ("error", outcome->status);
+		*static_cast<string *>(context) = outcome->diagnostic;
+	};
+	sp_pump_event event;
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph, nullptr, report,
+			  &error, &event, &run.diag));
+	EXPECT_EQ(1u, event.id);
+	EXPECT_TRUE(event.failed);
+	EXPECT_NE(string::npos, error.find(file.path));
+	EXPECT_EQ(SP_PUMP_END, sp_graph_pump(run.graph, nullptr, report,
+			  &error, &event, &run.diag));
 }
 
 TEST(Compiler, MaterializesExactBitsAndIntegerArraysAtStartup)

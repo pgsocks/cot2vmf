@@ -3,16 +3,21 @@ add_executable(encode_fixture_cot encode_cot.cpp)
 target_link_libraries(encode_fixture_cot PRIVATE
 	"$<LINK_GROUP:RESCAN,cot::cot,expat>")
 
+add_executable(runtime_fixture ../install/consumer.c)
+target_link_libraries(runtime_fixture PRIVATE StreamPipeline::runtime)
+
 # The upstream cucumber-cpp library supplies the native wire-server main.
 add_executable(acceptance_steps steps.cpp)
 target_link_libraries(acceptance_steps PRIVATE cucumber-cpp GTest::gtest)
-add_dependencies(acceptance_steps stream-pipeline stream_json encode_fixture_cot)
+add_dependencies(acceptance_steps
+	stream-pipeline stream_json encode_fixture_cot runtime_fixture)
 target_compile_definitions(acceptance_steps PRIVATE
 	PYTHON="${Python3_EXECUTABLE}"
 	PROBE="${CMAKE_CURRENT_SOURCE_DIR}/probe.py"
 	RUNNER="$<TARGET_FILE:stream-pipeline>"
 	JSON_MODULE="$<TARGET_FILE:stream_json>"
 	COT_ENCODE="$<TARGET_FILE:encode_fixture_cot>"
+	RUNTIME_CONSUMER="$<TARGET_FILE:runtime_fixture>"
 )
 
 add_test(NAME acceptance

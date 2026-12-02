@@ -1,6 +1,6 @@
 option(SP_USE_SYSTEM_LIBXML2 "Use the installed libxml2 for local builds" OFF)
 if(SP_USE_SYSTEM_LIBXML2)
-	find_package(LibXml2 2.12 REQUIRED GLOBAL)
+	find_package(LibXml2 2.14 REQUIRED GLOBAL)
 else()
 	CPMAddPackage(NAME LibXml2 GITHUB_REPOSITORY GNOME/libxml2
 		GIT_TAG v2.14.6 EXCLUDE_FROM_ALL YES

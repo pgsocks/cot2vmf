@@ -1,17 +1,16 @@
 #ifndef STREAM_PIPELINE_INTERNAL_H
 #define STREAM_PIPELINE_INTERNAL_H
 
-#include <stream_pipeline/plugin.h>
+#include <stream_pipeline/runtime.h>
 #include <yyjson.h>
 
-#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #define SP_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define SP_VALUE_LIMIT SP_VALUE_MAX_BYTES
 #define SP_PORT_LIMIT 64u
-#define SP_LABEL_LIMIT 120u
+#define SP_LABEL_LIMIT SP_OUTCOME_LABEL_MAX_BYTES
 
 struct sp_registry {
 	const sp_action *actions[256];
@@ -25,19 +24,6 @@ struct sp_registry {
 };
 
 struct sp_graph;
-
-struct sp_outcome {
-	uint64_t id;
-	const char *node;
-	const char *status;
-	const char *diagnostic;
-	const char *label; /* Optional snapshot display name. */
-	const char *pipeline;
-	size_t clause; /* One-based, or zero for entry. */
-};
-
-typedef void (*sp_report)(void *user, const sp_outcome *outcome);
-typedef bool (*sp_stopping)(void *user);
 
 sp_status sp_fail(sp_diagnostic *diag, const char *format, ...);
 yyjson_doc *sp_parse(sp_settings settings);
@@ -85,6 +71,8 @@ sp_status sp_vmf_register(const sp_host_v3 *host);
 
 sp_status sp_registry_init(
 	sp_registry *registry, bool json, sp_diagnostic *diag);
+sp_status sp_registry_register(sp_registry *registry, sp_register_fn_v3 entry,
+	sp_diagnostic *diag);
 sp_status sp_registry_load(
 	sp_registry *registry, const char *path, sp_diagnostic *diag);
 void sp_registry_destroy(sp_registry *registry);
@@ -93,16 +81,14 @@ const sp_type_descriptor *sp_registry_find_type(
 	const sp_registry *registry, const char *type);
 char *sp_catalog(const sp_registry *registry);
 char *sp_types_catalog(const sp_registry *registry);
-char *sp_read_file(const char *path, size_t *size, sp_diagnostic *diag);
-sp_status sp_write_file(
-	const char *path, const void *data, size_t size, sp_diagnostic *diag);
 sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
 	sp_graph **out, sp_diagnostic *diag);
 void sp_graph_destroy(sp_graph *graph);
 sp_status sp_graph_open(sp_graph *graph, sp_diagnostic *diag);
+sp_pump_status sp_graph_pump(sp_graph *graph, sp_stopping stop,
+	sp_report report, void *user, sp_pump_event *event,
+	sp_diagnostic *diag);
 sp_status sp_graph_run(sp_graph *graph, uint64_t maximum, sp_stopping stop,
 	sp_report report, void *user, sp_diagnostic *diag);
-int sp_serve(const sp_registry *registry, const char *path, unsigned port,
-	volatile sig_atomic_t *stop);
 
 #endif

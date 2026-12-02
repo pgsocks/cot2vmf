@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
-project(stream_pipeline LANGUAGES C CXX)
+project(stream_pipeline VERSION 0.1.0 LANGUAGES C CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-	message(FATAL_ERROR "The stream-pipeline prototype requires Linux")
+	message(FATAL_ERROR "Stream Pipeline requires Linux")
 endif()
 
 set(CMAKE_C_STANDARD 11)
@@ -13,21 +13,38 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(CTest)
+include(GNUInstallDirs)
 option(BUILD_UNIT_TESTS "Build GoogleTest unit tests" ON)
 option(BUILD_ACCEPTANCE_TESTS "Build Cucumber acceptance tests" OFF)
+option(SP_BUILD_CLI "Build the stream-pipeline CLI" ON)
+option(SP_BUILD_WEB "Enable the loopback editor and serve command" ${SP_BUILD_CLI})
 option(SP_BUILD_DEPENDENCIES_ONLY "Build runtime dependencies without the runner" OFF)
+
+if(SP_BUILD_WEB AND NOT SP_BUILD_CLI)
+	message(FATAL_ERROR "SP_BUILD_WEB requires SP_BUILD_CLI")
+endif()
+if(BUILD_TESTING AND BUILD_ACCEPTANCE_TESTS AND NOT SP_BUILD_CLI)
+	message(FATAL_ERROR "The acceptance suite requires SP_BUILD_CLI")
+endif()
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 include(cmake/CPM.cmake)
 add_subdirectory(cmake/dependencies/vmf EXCLUDE_FROM_ALL)
 add_subdirectory(cmake/dependencies/gateway EXCLUDE_FROM_ALL)
 add_subdirectory(cmake/dependencies/libxml2 EXCLUDE_FROM_ALL)
+add_subdirectory(cmake/dependencies/yyjson EXCLUDE_FROM_ALL)
+if(SP_BUILD_WEB)
+	add_subdirectory(cmake/dependencies/civetweb EXCLUDE_FROM_ALL)
+endif()
 
 if(SP_BUILD_DEPENDENCIES_ONLY)
 	add_custom_target(stream_pipeline_dependencies ALL)
 	add_dependencies(stream_pipeline_dependencies
 		vmf::schema_json tak_gateway cot::cot LibXml2::LibXml2
-		yyjson civetweb-c-library)
+		yyjson)
+	if(SP_BUILD_WEB)
+		add_dependencies(stream_pipeline_dependencies civetweb-c-library)
+	endif()
 	return()
 endif()
 

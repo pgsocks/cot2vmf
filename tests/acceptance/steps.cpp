@@ -13,7 +13,7 @@ THEN("^the \"([a-z-]+)\" pipeline check succeeds$")
 	ASSERT_GE(child, 0);
 	if (!child) {
 		execl(PYTHON, PYTHON, PROBE, scenario.c_str(), RUNNER,
-			JSON_MODULE, COT_ENCODE,
+			JSON_MODULE, COT_ENCODE, RUNTIME_CONSUMER,
 			static_cast<const char *>(nullptr));
 		_exit(127);
 	}

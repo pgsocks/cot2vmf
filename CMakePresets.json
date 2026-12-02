@@ -58,6 +58,32 @@
 			}
 		},
 		{
+			"name": "headless",
+			"displayName": "Runtime and headless CLI",
+			"inherits": "base",
+			"cacheVariables": {
+				"CMAKE_BUILD_TYPE": "Release",
+				"SP_BUILD_WEB": false
+			}
+		},
+		{
+			"name": "full",
+			"displayName": "Runtime, CLI and loopback editor",
+			"inherits": "base",
+			"cacheVariables": {
+				"CMAKE_BUILD_TYPE": "Release",
+				"SP_BUILD_WEB": true
+			}
+		},
+		{
+			"name": "library-only",
+			"displayName": "Runtime library and plug-in SDK",
+			"inherits": "headless",
+			"cacheVariables": {
+				"SP_BUILD_CLI": false
+			}
+		},
+		{
 			"name": "docker-dependencies",
 			"displayName": "Docker runtime dependencies",
 			"inherits": "no-tests",
@@ -88,6 +114,18 @@
 		{
 			"name": "no-tests",
 			"configurePreset": "no-tests"
+		},
+		{
+			"name": "headless",
+			"configurePreset": "headless"
+		},
+		{
+			"name": "full",
+			"configurePreset": "full"
+		},
+		{
+			"name": "library-only",
+			"configurePreset": "library-only"
 		},
 		{
 			"name": "docker-dependencies",
@@ -135,6 +173,21 @@
 			"execution": {
 				"noTestsAction": "ignore"
 			}
+		},
+		{
+			"name": "headless",
+			"inherits": "test-base",
+			"configurePreset": "headless"
+		},
+		{
+			"name": "full",
+			"inherits": "test-base",
+			"configurePreset": "full"
+		},
+		{
+			"name": "library-only",
+			"inherits": "test-base",
+			"configurePreset": "library-only"
 		},
 		{
 			"name": "docker-dependencies",

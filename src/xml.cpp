@@ -9,31 +9,21 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if LIBXML_VERSION >= 21400
 static xmlParserErrors deny_resource(void *, const char *, const char *,
 	xmlResourceType, xmlParserInputFlags, xmlParserInputPtr *out)
 {
 	*out = nullptr;
 	return XML_IO_LOAD_ERROR;
 }
-#else
-static xmlParserInputPtr deny_entity(
-	const char *, const char *, xmlParserCtxtPtr)
-{
-	return nullptr;
-}
-#endif
 
 static xmlDocPtr parse_xml(const char *text, size_t size)
 {
 	xmlParserCtxtPtr context = xmlNewParserCtxt();
 	if (!context)
 		return nullptr;
-	int flags = XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING;
-#if LIBXML_VERSION >= 21400
+	int flags = XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING |
+		XML_PARSE_NO_XXE;
 	xmlCtxtSetResourceLoader(context, deny_resource, nullptr);
-	flags |= XML_PARSE_NO_XXE;
-#endif
 	xmlDocPtr doc =
 		xmlCtxtReadMemory(context, text, size, nullptr, "UTF-8", flags);
 	xmlFreeParserCtxt(context);
@@ -301,11 +291,6 @@ sp_status sp_xml_register(const sp_host_v3 *host)
 {
 	if (!host || host->abi_version != SP_ABI_V3 || !host->add_type)
 		return SP_ERROR;
-#if LIBXML_VERSION < 21400
-	/* The runner owns this process and uses the loader for every parse. */
-	xmlInitParser();
-	xmlSetExternalEntityLoader(deny_entity);
-#endif
 	if (host->add_type(host->context, &xml_type) != SP_OK)
 		return SP_ERROR;
 	return sp_register(host, actions, SP_COUNT(actions));

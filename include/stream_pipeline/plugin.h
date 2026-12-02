@@ -164,6 +164,10 @@ typedef struct sp_setting {
 
 enum sp_action_flag { SP_SOURCE = 1, SP_STARTUP = 2 };
 
+/* Action callbacks run synchronously on the thread calling the flow
+ * operation. An action must not start threads, including through dependencies.
+ */
+
 /* Parse settings and inspect startup inputs here. Perform no external I/O.
  * The runner calls destroy on any state returned, including after failure.
  * Settings and startup inputs are borrowed until the call returns. A dynamic
@@ -182,10 +186,13 @@ typedef sp_status (*sp_open)(void *state, sp_diagnostic *diagnostic);
  */
 typedef sp_status (*sp_emit)(void *context, size_t port, const sp_value *value);
 
-/* Borrow inputs for this call. A source polls without blocking indefinitely,
- * returning SP_IDLE with no event or SP_END when permanently exhausted.
- * SP_OK from a source publishes one complete event. Other cards return
- * SP_OK or SP_ERROR. event_id is zero at startup and positive during a run.
+/* Borrow inputs for this call. A source poll must return promptly using
+ * available input. Never sleep or wait for new input. Bound work and
+ * buffering independently of backlog size. Use small steps on large inputs.
+ * SP_OK publishes one complete event. SP_IDLE emits nothing and may preserve
+ * partial input in state. SP_END permanently exhausts the source. SP_ERROR
+ * reports one source failure event. Other cards return SP_OK or SP_ERROR.
+ * event_id is zero at startup and positive during a run.
  */
 typedef sp_status (*sp_invoke)(void *state, uint64_t event_id,
 	const sp_value *const *inputs, size_t count, sp_emit emit,

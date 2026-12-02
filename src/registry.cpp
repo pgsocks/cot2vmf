@@ -192,23 +192,9 @@ sp_status sp_registry_init(
 	return SP_OK;
 }
 
-sp_status sp_registry_load(
-	sp_registry *registry, const char *path, sp_diagnostic *diag)
+static sp_status register_module(sp_registry *registry,
+	sp_register_fn_v3 entry, sp_register_fn legacy)
 {
-	if (registry->module_count == SP_COUNT(registry->modules))
-		return sp_fail(diag, "too many shared modules");
-	void *module = dlopen(path, RTLD_LOCAL | RTLD_NOW);
-	if (!module)
-		return sp_fail(diag, "%s", dlerror());
-	auto entry = reinterpret_cast<sp_register_fn_v3>(
-		dlsym(module, SP_MODULE_ENTRY_V3));
-	auto legacy = entry ? nullptr : reinterpret_cast<sp_register_fn>(
-		dlsym(module, SP_MODULE_ENTRY_V2));
-	if (!entry && !legacy) {
-		dlclose(module);
-		return sp_fail(diag, "module %s needs %s or %s", path,
-			SP_MODULE_ENTRY_V3, SP_MODULE_ENTRY_V2);
-	}
 	registration transaction = {registry, false};
 	const size_t action_count = registry->count;
 	const size_t type_count = registry->type_count;
@@ -229,6 +215,37 @@ sp_status sp_registry_load(
 		registry->count = action_count;
 		registry->type_count = type_count;
 		registry->legacy_count = legacy_count;
+		return SP_ERROR;
+	}
+	return SP_OK;
+}
+
+sp_status sp_registry_register(sp_registry *registry, sp_register_fn_v3 entry,
+	sp_diagnostic *diag)
+{
+	if (!entry || register_module(registry, entry, nullptr) != SP_OK)
+		return sp_fail(diag, "static module registration failed");
+	return SP_OK;
+}
+
+sp_status sp_registry_load(
+	sp_registry *registry, const char *path, sp_diagnostic *diag)
+{
+	if (registry->module_count == SP_COUNT(registry->modules))
+		return sp_fail(diag, "too many shared modules");
+	void *module = dlopen(path, RTLD_LOCAL | RTLD_NOW);
+	if (!module)
+		return sp_fail(diag, "%s", dlerror());
+	auto entry = reinterpret_cast<sp_register_fn_v3>(
+		dlsym(module, SP_MODULE_ENTRY_V3));
+	auto legacy = entry ? nullptr : reinterpret_cast<sp_register_fn>(
+		dlsym(module, SP_MODULE_ENTRY_V2));
+	if (!entry && !legacy) {
+		dlclose(module);
+		return sp_fail(diag, "module %s needs %s or %s", path,
+			SP_MODULE_ENTRY_V3, SP_MODULE_ENTRY_V2);
+	}
+	if (register_module(registry, entry, legacy) != SP_OK) {
 		dlclose(module);
 		return sp_fail(diag, "registration failed for %s", path);
 	}

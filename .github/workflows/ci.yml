@@ -25,12 +25,21 @@ jobs:
             cxx: g++-14
             shell: bash
             preset: acceptance
+            web: 'ON'
           - name: Linux Clang
             os: ubuntu-24.04
             cc: clang-18
             cxx: clang++-18
             shell: bash
             preset: acceptance
+            web: 'ON'
+          - name: Linux GCC headless
+            os: ubuntu-24.04
+            cc: gcc-14
+            cxx: g++-14
+            shell: bash
+            preset: acceptance
+            web: 'OFF'
     defaults:
       run:
         shell: ${{ matrix.shell }}
@@ -66,6 +75,7 @@ jobs:
           CI_PRESET: ${{ matrix.preset }}
           CI_C_COMPILER: ${{ matrix.cc }}
           CI_CXX_COMPILER: ${{ matrix.cxx }}
+          CI_WEB: ${{ matrix.web }}
         run: |
           ruby -rjson -e '
             presets = {
@@ -79,6 +89,7 @@ jobs:
                   "CMAKE_BUILD_TYPE" => "Debug",
                   "CMAKE_C_COMPILER" => ENV.fetch("CI_C_COMPILER"),
                   "CMAKE_CXX_COMPILER" => ENV.fetch("CI_CXX_COMPILER"),
+                  "SP_BUILD_WEB" => ENV.fetch("CI_WEB"),
                   "CMAKE_INSTALL_PREFIX" => "${sourceDir}/build/install",
                   "CPM_SOURCE_CACHE" => "${sourceDir}/build/cpm-cache"
                 }
@@ -110,8 +121,29 @@ jobs:
       - name: Run product unit and acceptance suites
         run: ctest --preset ci -L '^(unit|acceptance)$'
 
+      - name: Verify the installed runtime SDK
+        run: |
+          cmake --install build/ci
+          sdk="$PWD/build/install"
+          module=$(find "$sdk" -name stream_json.so -print -quit)
+          cmake -S tests/install -B build/ci-sdk -G Ninja \
+            -DCMAKE_C_COMPILER="${{ matrix.cc }}" \
+            -DCMAKE_PREFIX_PATH="$sdk" \
+            -DSTREAM_PIPELINE_JSON_MODULE="$module"
+          cmake --build build/ci-sdk
+          ctest --test-dir build/ci-sdk --output-on-failure
+
+      - name: Verify headless target contents
+        if: matrix.web == 'OFF'
+        run: |
+          targets=$(ninja -C build/ci -t targets all)
+          [[ "$targets" != *civetweb* && "$targets" != *web.cpp.o* ]]
+          test ! -e build/ci/src/editor_html.h
+          test ! -e build/ci/src/editor_css.h
+          test ! -e build/ci/src/editor_js.h
+
       - name: Verify the loopback editor
-        if: matrix.cc == 'gcc-14'
+        if: matrix.cc == 'gcc-14' && matrix.web == 'ON'
         env:
           STREAM_PIPELINE: ${{ github.workspace }}/build/ci/src/stream-pipeline
         working-directory: tests/browser

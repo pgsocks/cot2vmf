@@ -1,4 +1,4 @@
-# Gateway supplies the sole CoT pin and the shared yyjson / CivetWeb targets.
+# Gateway supplies the sole CoT pin.
 CPMAddPackage(NAME TakGateway GITHUB_REPOSITORY pgsocks/tak-gateway
-	GIT_TAG 534e225587a3e91289303160e2c209bd68da03b3
-	EXCLUDE_FROM_ALL YES OPTIONS "BUILD_TESTING OFF")
+	GIT_TAG e4d68a9a7aac35d418dfc3b43b3e75ac461b02ef
+	EXCLUDE_FROM_ALL YES OPTIONS "BUILD_TESTING OFF" "TG_BUILD_TOOLS OFF")
