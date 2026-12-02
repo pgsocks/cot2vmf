@@ -276,6 +276,68 @@ TEST(ProjectRunner, MutuallyRecursivePipelinesConsumeALongArray)
 	EXPECT_EQ(2u, samples.size());
 }
 
+TEST(ProjectRunner, PreservesCallerBindingsAcrossNestedRecursiveCalls)
+{
+	ProjectRun run;
+	string definitions = mutual;
+	definitions.pop_back();
+	definitions += R"(,
+		"walk":{"inputs":{"batches":{"type":"u64[][]"},
+		 "last":{"type":"u64"}},"result":{"type":"u64"},
+		 "decreases":"batches","clauses":[
+		 {"patterns":{"batches":{"tag":"empty"}},"nodes":[],
+		  "return":{"var":"last"}},
+		 {"patterns":{"batches":{"tag":"cons","tail":"rest"}},
+		  "nodes":[],"tailcall":{"pipeline":"visit","inputs":{
+		   "batches":{"var":"rest"},"last":{"var":"last"}}}}]},
+		"visit":{"inputs":{"batches":{"type":"u64[][]"},
+		 "last":{"type":"u64"}},"result":{"type":"u64"},
+		 "decreases":"batches","clauses":[
+		 {"patterns":{"batches":{"tag":"empty"}},"nodes":[],
+		  "return":{"var":"last"}},
+		 {"patterns":{"batches":{"tag":"cons","head":"batch",
+		  "tail":"rest"}},"nodes":[
+		  {"id":"last","call":"first","inputs":{"items":{"var":"batch"},
+		   "acc":{"var":"last"}}}],"tailcall":{"pipeline":"walk",
+		  "inputs":{"batches":{"var":"rest"},
+		   "last":{"node":"last","output":"value"}}}}]},
+		"wrap":{"inputs":{"tag":{"type":"text","mode":"optional"}},
+		 "result":{"type":"tuple"},"clauses":[{"nodes":[
+		  {"id":"walk","call":"walk","inputs":{
+		   "batches":{"type":"u64[][]",
+		    "value":[[],[9,2],[],[1,42],[],[]]},
+		   "last":{"type":"u64","value":0}}},
+		  {"id":"join","action":"core.join","inputs":{
+		   "item.0":{"var":"tag"},
+		   "item.1":{"node":"walk","output":"value"}}}],
+		  "return":{"node":"join","output":"values"}}]}
+	})";
+	const char *cards = R"(,
+		{"id":"wrap","call":"wrap","inputs":{
+		 "tag":{"node":"source","output":"text"}}},
+		{"id":"probe","action":"project.probe","inputs":{
+		 "in":{"node":"wrap","output":"value"}}})";
+	const string flow = project(definitions, cards);
+	for (unsigned snapshot = 0; snapshot < 2; ++snapshot) {
+		ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+		ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	}
+	const char *tags[] = {"yes", nullptr, "bad"};
+	ASSERT_EQ(2 * SP_COUNT(tags), samples.size());
+	for (size_t i = 0; i < samples.size(); ++i) {
+		size_t event = i % SP_COUNT(tags);
+		EXPECT_EQ(event + 1, samples[i].event);
+		const sp_value *tuple = samples[i].value;
+		ASSERT_EQ(2u, sp_get_count(tuple));
+		const sp_value *tag = sp_get_item(tuple, 0);
+		if (tags[event])
+			EXPECT_EQ(tags[event], text(tag));
+		else
+			EXPECT_EQ(nullptr, tag);
+		EXPECT_EQ(42u, sp_get_u64(sp_get_item(tuple, 1)));
+	}
+}
+
 TEST(ProjectCompiler, RejectsUnknownDuplicateAndRecursiveRecordFields)
 {
 	ProjectRun run;

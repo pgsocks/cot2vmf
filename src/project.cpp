@@ -841,7 +841,35 @@ static sp_status check_tail(const call_edges *edges, const sp_project *project,
 	return SP_OK;
 }
 
-static sp_status check_calls(const sp_project *project, sp_diagnostic *diag)
+static size_t measure_call_depth(
+	const call_edges *edges, sp_pipeline *pipelines, size_t index)
+{
+	if (pipelines[index].call_depth)
+		return pipelines[index].call_depth;
+
+	/* Tail calls share a level. Any member of the group can make an
+	 * ordinary call to a group farther down the acyclic call graph.
+	 */
+	size_t depth = 1;
+	for (size_t i = 0; i < edges->count; ++i) {
+		if (i != index && !recursive_pair(edges, index, i))
+			continue;
+		const bool *calls = edges->ordinary + i * edges->count;
+		for (size_t j = 0; j < edges->count; ++j) {
+			if (!calls[j])
+				continue;
+			size_t nested = measure_call_depth(edges, pipelines, j);
+			if (nested >= depth)
+				depth = nested + 1;
+		}
+	}
+	for (size_t i = 0; i < edges->count; ++i)
+		if (i == index || recursive_pair(edges, index, i))
+			pipelines[i].call_depth = depth;
+	return depth;
+}
+
+static sp_status check_calls(sp_project *project, sp_diagnostic *diag)
 {
 	size_t count = project->pipeline_count;
 	if (!count)
@@ -864,6 +892,9 @@ static sp_status check_calls(const sp_project *project, sp_diagnostic *diag)
 			j < pipeline->clause_count && status == SP_OK; ++j)
 			status = check_tail(&edges, project, i, j, diag);
 	}
+	if (status == SP_OK)
+		for (size_t i = 0; i < count; ++i)
+			measure_call_depth(&edges, project->pipelines, i);
 	free(data);
 	return status;
 }

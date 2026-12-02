@@ -86,6 +86,7 @@ struct sp_pipeline {
 	const char *result_type;
 	bool result_optional;
 	size_t decreases; /* SIZE_MAX for an unspecified decreasing argument. */
+	size_t call_depth;
 	sp_clause *clauses;
 	size_t clause_count;
 };

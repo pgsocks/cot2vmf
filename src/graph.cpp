@@ -14,6 +14,14 @@ struct result {
 	const sp_diagnostic *diagnostic;
 };
 
+struct call_frame {
+	result args[SP_PORT_LIMIT];
+	sp_diagnostic errors[SP_PORT_LIMIT];
+	result vars[SP_VARIABLE_LIMIT];
+	const sp_value *aliases[SP_VARIABLE_LIMIT];
+	bool consumed[SP_PORT_LIMIT];
+};
+
 struct node;
 
 struct binding {
@@ -66,6 +74,7 @@ struct sp_graph {
 	size_t terminal_count;
 	node *nodes;
 	node **order;
+	call_frame *call_frames;
 	size_t count;
 	bool opened;
 	bool started;
@@ -117,6 +126,7 @@ void sp_graph_destroy(sp_graph *graph)
 	if (graph->document)
 		sp_project_destroy(graph->project);
 	yyjson_doc_free(graph->document);
+	free(graph->call_frames);
 	free(graph->nodes);
 	free(graph->order);
 	free(graph);
@@ -720,6 +730,18 @@ sp_status sp_graph_open(sp_graph *graph, sp_diagnostic *diag)
 {
 	if (graph->opened || graph->started)
 		return sp_fail(diag, "flow already opened");
+	size_t depth = 0;
+	for (size_t i = 0; i < graph->count; ++i) {
+		const sp_pipeline *target = graph->nodes[i].target;
+		if (target && target->call_depth > depth)
+			depth = target->call_depth;
+	}
+	if (depth) {
+		graph->call_frames = static_cast<call_frame *>(
+			calloc(2 * depth, sizeof(call_frame)));
+		if (!graph->call_frames)
+			return sp_fail(diag, "could not allocate call frames");
+	}
 	graph->started = true;
 	for (size_t i = 0; i < graph->count; ++i) {
 		node *card = graph->order[i];
@@ -759,14 +781,7 @@ struct event_context {
 	sp_stopping stop;
 	sp_report report;
 	void *user;
-};
-
-struct call_frame {
-	result args[SP_PORT_LIMIT];
-	sp_diagnostic errors[SP_PORT_LIMIT];
-	result vars[SP_VARIABLE_LIMIT];
-	const sp_value *aliases[SP_VARIABLE_LIMIT];
-	bool consumed[SP_PORT_LIMIT];
+	call_frame *next_frame;
 };
 
 static const result *resolve_binding(const binding *bind, const call_frame *f)
@@ -1091,11 +1106,10 @@ static sp_status evaluate_call(const sp_pipeline *def, const result *params,
 	const event_context *event, const sp_value **output,
 	sp_diagnostic *diag)
 {
-	auto *frames = static_cast<call_frame *>(calloc(2, sizeof(call_frame)));
-	if (!frames)
-		return sp_fail(diag, "could not allocate call frame");
-	call_frame *f = frames;
-	call_frame *next = frames + 1;
+	call_frame *f = event->next_frame;
+	call_frame *next = f + 1;
+	event_context nested = *event;
+	nested.next_frame = f + 2;
 	for (size_t i = 0; i < def->input_count; ++i)
 		set_argument(f, i, params + i);
 
@@ -1117,7 +1131,7 @@ static sp_status evaluate_call(const sp_pipeline *def, const result *params,
 			break;
 		}
 		const sp_graph *body = clause->graph;
-		status = dispatch_cards(body, f, event);
+		status = dispatch_cards(body, f, &nested);
 		if (status == SP_OK)
 			status = collect_term(
 				body, f, next, output, &pending, diag);
@@ -1135,7 +1149,6 @@ static sp_status evaluate_call(const sp_pipeline *def, const result *params,
 	}
 	clear_frame(f);
 	clear_frame(next);
-	free(frames);
 	return status;
 }
 
@@ -1177,7 +1190,8 @@ sp_status sp_graph_run(sp_graph *graph, uint64_t maximum, sp_stopping stop,
 				show(report, user, id, card, "error",
 					detail.text, graph);
 			}
-			event_context event = {id, stop, report, user};
+			event_context event = {
+				id, stop, report, user, graph->call_frames};
 			bool cancelled = dispatch_cards(graph, nullptr,
 						 &event) == SP_END;
 			if (!cancelled && terminal_failure(graph))
