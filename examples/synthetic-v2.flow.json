@@ -16,10 +16,10 @@
         "label": "Decode CoT datagram"
       },
       {
-        "id": "normalized",
-        "action": "cot.normalize",
+        "id": "validated",
+        "action": "cot.validate",
         "inputs": {"xml": {"node": "cot", "output": "xml"}},
-        "label": "Normalize CoT"
+        "label": "Validate CoT"
       },
       {
         "id": "layout",
@@ -46,7 +46,7 @@
         "id": "sample",
         "call": "extract_sample",
         "label": "Extract structured sample",
-        "inputs": {"xml": {"node": "normalized", "output": "xml"}}
+        "inputs": {"xml": {"node": "validated", "output": "xml"}}
       },
       {
         "id": "payload",

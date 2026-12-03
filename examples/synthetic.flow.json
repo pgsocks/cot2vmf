@@ -19,8 +19,8 @@
       }
     },
     {
-      "id": "normalized",
-      "action": "cot.normalize",
+      "id": "validated",
+      "action": "cot.validate",
       "inputs": {
         "xml": {
           "node": "cot",
@@ -85,7 +85,7 @@
       },
       "inputs": {
         "xml": {
-          "node": "normalized",
+          "node": "validated",
           "output": "xml"
         }
       }
@@ -126,7 +126,7 @@
       },
       "inputs": {
         "xml": {
-          "node": "normalized",
+          "node": "validated",
           "output": "xml"
         }
       }
@@ -167,7 +167,7 @@
       },
       "inputs": {
         "xml": {
-          "node": "normalized",
+          "node": "validated",
           "output": "xml"
         }
       }
@@ -211,7 +211,7 @@
       },
       "inputs": {
         "xml": {
-          "node": "normalized",
+          "node": "validated",
           "output": "xml"
         }
       }
@@ -255,7 +255,7 @@
       },
       "inputs": {
         "xml": {
-          "node": "normalized",
+          "node": "validated",
           "output": "xml"
         }
       }
