@@ -1,4 +1,6 @@
 #include "internal.h"
+#include "json_value.h"
+#include "xml_plugin.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -225,8 +227,10 @@ static sp_value *format_scalar(const yyjson_val *value)
 static sp_value *cast_text(const sp_value *in, const char *from)
 {
 	if (!strcmp(from, "xml")) {
-		const sp_xml *xml = sp_get_xml(in);
-		return xml ? sp_make_text(xml->text, xml->size) : nullptr;
+		sp_span xml = sp_xml_text(in);
+		return xml.data ? sp_make_text(
+			reinterpret_cast<const char *>(xml.data), xml.size) :
+			nullptr;
 	}
 	if (!strcmp(from, "octets") ||
 		(!strcmp(from, "bits") && !(sp_get_bit_count(in) % 8))) {

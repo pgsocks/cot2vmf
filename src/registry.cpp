@@ -1,4 +1,9 @@
 #include "internal.h"
+#include "io_plugin.h"
+#include "json_value.h"
+#include "tak_plugin.h"
+#include "vmf_plugin.h"
+#include "xml_plugin.h"
 
 #include <stream_pipeline/json_plugin.h>
 
@@ -182,6 +187,7 @@ sp_status sp_registry_init(
 	if (sp_json_register_type(&host) != SP_OK ||
 		sp_builtin_register(&host) != SP_OK ||
 		sp_io_register(&host) != SP_OK ||
+		sp_tak_register(&host) != SP_OK ||
 		sp_xml_register(&host) != SP_OK ||
 		sp_vmf_register(&host) != SP_OK ||
 		(json && sp_json_register_v3(&host) != SP_OK) ||

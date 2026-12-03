@@ -1,5 +1,5 @@
 add_executable(unit_tests main.cpp pipeline.cpp project.cpp c_header.c)
-target_link_libraries(unit_tests PRIVATE GTest::gtest sp_runner)
+target_link_libraries(unit_tests PRIVATE GTest::gtest sp_runner sp_files)
 foreach(module type_module conflict_module legacy_module)
 	add_library(${module} MODULE type_module.c)
 	target_link_libraries(${module} PRIVATE sp_values)

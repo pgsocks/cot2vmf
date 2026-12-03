@@ -1,4 +1,5 @@
 #include "record.h"
+#include "vmf_plugin.h"
 
 #include <stdio.h>
 #include <stdlib.h>

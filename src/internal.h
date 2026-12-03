@@ -1,15 +1,10 @@
 #ifndef STREAM_PIPELINE_INTERNAL_H
 #define STREAM_PIPELINE_INTERNAL_H
 
+#include "plugin_support.h"
+
 #include <stream_pipeline/runtime.h>
-#include <yyjson.h>
 
-#include <stddef.h>
-#include <stdint.h>
-
-#define SP_COUNT(a) (sizeof(a) / sizeof((a)[0]))
-#define SP_VALUE_LIMIT SP_VALUE_MAX_BYTES
-#define SP_PORT_LIMIT 64u
 #define SP_LABEL_LIMIT SP_OUTCOME_LABEL_MAX_BYTES
 
 struct sp_registry {
@@ -25,9 +20,6 @@ struct sp_registry {
 
 struct sp_graph;
 
-sp_status sp_fail(sp_diagnostic *diag, const char *format, ...);
-yyjson_doc *sp_parse(sp_settings settings);
-const char *sp_string(yyjson_val *value);
 bool sp_type(const char *type);
 bool sp_type_name(const char *type);
 bool sp_core_type(const char *type);
@@ -37,37 +29,12 @@ bool sp_matches(const char *type, const char *actual);
 bool sp_item_type(const char *array, char *out, size_t capacity);
 bool sp_callable(const sp_action *action);
 sp_value *sp_array_tail(const sp_value *value);
-sp_status sp_emit_owned(
-	sp_emit emit, void *context, size_t port, sp_value *value);
 sp_value *sp_make_builtin_object(
 	const char *type, void *data, sp_destroy destroy);
 sp_value *sp_from_json(const sp_registry *registry, const char *type,
 	yyjson_val *value, sp_diagnostic *diag, size_t depth = 0);
 
-struct sp_xml {
-	const char *text;
-	size_t size;
-	void *document;
-};
-sp_value *sp_make_xml(const char *text, size_t size);
-const sp_xml *sp_get_xml(const sp_value *value);
-
-sp_value *sp_json_from_doc(yyjson_doc *doc);
-sp_value *sp_json_from_mut(yyjson_mut_doc *doc);
-yyjson_val *sp_get_json(const sp_value *value);
-sp_value *sp_json_child(const sp_value *parent, yyjson_val *child);
-
-yyjson_mut_val *sp_hex(yyjson_mut_doc *doc, const void *data, size_t size);
-sp_status sp_register(
-	const sp_host_v2 *host, const sp_action *actions, size_t count);
-sp_status sp_register(
-	const sp_host_v3 *host, const sp_action *actions, size_t count);
-sp_status sp_json_register_type(const sp_host_v3 *host);
 sp_status sp_builtin_register(const sp_host_v3 *host);
-sp_status sp_io_register(const sp_host_v3 *host);
-sp_status sp_xml_register(const sp_host_v3 *host);
-bool sp_vmf_requires_layout(const sp_action *action);
-sp_status sp_vmf_register(const sp_host_v3 *host);
 
 sp_status sp_registry_init(
 	sp_registry *registry, bool json, sp_diagnostic *diag);

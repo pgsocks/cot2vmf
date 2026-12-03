@@ -1,10 +1,10 @@
-#include "internal.h"
+#include "plugin_support.h"
+#include "xml_plugin.h"
 
 #include <cot/cot.h>
 #include <libxml/parser.h>
 #include <libxml/xpath.h>
 #include <libxml/xpathInternals.h>
-#include <tak_gateway/gateway.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -34,10 +34,16 @@ static xmlDocPtr parse_xml(const char *text, size_t size)
 	return doc;
 }
 
+struct sp_xml {
+	const char *text;
+	size_t size;
+	xmlDocPtr document;
+};
+
 static void destroy_xml(void *object)
 {
 	auto *xml = static_cast<sp_xml *>(object);
-	xmlFreeDoc(static_cast<xmlDocPtr>(xml->document));
+	xmlFreeDoc(xml->document);
 	free(xml);
 }
 
@@ -79,12 +85,20 @@ sp_value *sp_make_xml(const char *text, size_t size)
 	return value;
 }
 
-const sp_xml *sp_get_xml(const sp_value *value)
+static const sp_xml *get_xml(const sp_value *value)
 {
 	return static_cast<const sp_xml *>(sp_get_object(value, "xml"));
 }
 
-static sp_status emit_xml(sp_emit emit, void *context, const char *text,
+sp_span sp_xml_text(const sp_value *value)
+{
+	const sp_xml *xml = get_xml(value);
+	return xml ? sp_span{reinterpret_cast<const uint8_t *>(xml->text),
+			     xml->size}
+		   : sp_span{};
+}
+
+sp_status sp_emit_xml(sp_emit emit, void *context, const char *text,
 	size_t size, sp_diagnostic *diag)
 {
 	sp_value *value = sp_make_xml(text, size);
@@ -96,7 +110,7 @@ static sp_status xml_parse(void *, uint64_t, const sp_value *const *in, size_t,
 	sp_emit emit, void *context, sp_diagnostic *diag)
 {
 	sp_span text = sp_get_span(in[0]);
-	return emit_xml(emit, context,
+	return sp_emit_xml(emit, context,
 		reinterpret_cast<const char *>(text.data), text.size, diag);
 }
 
@@ -163,9 +177,8 @@ static sp_status xpath(void *state, uint64_t, const sp_value *const *in, size_t,
 	sp_emit emit, void *context, sp_diagnostic *diag)
 {
 	const auto *select = static_cast<const selection *>(state);
-	const sp_xml *value = sp_get_xml(in[0]);
-	xmlDocPtr xml =
-		value ? static_cast<xmlDocPtr>(value->document) : nullptr;
+	const sp_xml *value = get_xml(in[0]);
+	xmlDocPtr xml = value ? value->document : nullptr;
 	xmlXPathContextPtr xp = xml ? xmlXPathNewContext(xml) : nullptr;
 	xmlXPathObjectPtr result = nullptr;
 	if (xp && namespaces(xp, select->settings)) {
@@ -196,7 +209,7 @@ static sp_status xpath(void *state, uint64_t, const sp_value *const *in, size_t,
 static sp_status cot_xml(const sp_value *input, sp_emit emit, void *context,
 	sp_diagnostic *diag, bool normalize)
 {
-	const sp_xml *xml = sp_get_xml(input);
+	const sp_xml *xml = get_xml(input);
 	if (!xml)
 		return sp_fail(
 			diag, "invalid CoT XML or forbidden document type");
@@ -216,7 +229,7 @@ static sp_status cot_xml(const sp_value *input, sp_emit emit, void *context,
 		code = cot_encode(
 			COT_FORMAT_XML, cot_decoded_event_get(event), &output);
 		status = code == COT_STATUS_OK
-				 ? emit_xml(emit, context,
+				 ? sp_emit_xml(emit, context,
 					   reinterpret_cast<const char *>(
 						   output.data),
 					   output.size, diag)
@@ -242,37 +255,8 @@ static sp_status cot_normalize(void *, uint64_t, const sp_value *const *in,
 	return cot_xml(in[0], emit, context, diag, true);
 }
 
-static sp_status tak_datagram(void *, uint64_t, const sp_value *const *in,
-	size_t, sp_emit emit, void *context, sp_diagnostic *diag)
-{
-	sp_span bytes = sp_get_span(in[0]);
-	if (!bytes.data)
-		return sp_fail(diag, "invalid datagram octets");
-	tg_message message = {};
-	tg_status code = tg_datagram_decode(TG_DATAGRAM_AUTO,
-		{bytes.data, bytes.size}, 0, nullptr, &message);
-	tg_buffer xml = {};
-	tg_normalize_report report = {};
-	if (code == TG_OK)
-		code = tg_normalize(message.encoding,
-			{message.bytes.data, message.bytes.size},
-			TG_PRESERVE_OPAQUE, nullptr, &xml, &report);
-	sp_status status = SP_OK;
-	if (code == TG_OK)
-		status = emit_xml(emit, context,
-			reinterpret_cast<const char *>(xml.data), xml.size,
-			diag);
-	else if (code != TG_NO_EVENT)
-		status = sp_fail(
-			diag, "TAK datagram normalization failed (%d)", code);
-	tg_buffer_release(&xml);
-	tg_buffer_release(&message.bytes);
-	return status;
-}
-
 static const sp_port xml[] = {{"xml", "xml", 0}};
 static const sp_port text[] = {{"text", "text", 0}};
-static const sp_port bytes[] = {{"data", "octets", 0}};
 static const sp_setting expression[] = {
 	{"expression", "text", 1}, {"namespaces", "json", 0}};
 static const sp_action actions[] = {
@@ -283,9 +267,7 @@ static const sp_action actions[] = {
 	{"cot.validate", "Validate CoT", xml, 1, xml, 1, nullptr, 0, 0, nullptr,
 		nullptr, cot_validate, nullptr},
 	{"cot.normalize", "Normalize CoT", xml, 1, xml, 1, nullptr, 0, 0,
-		nullptr, nullptr, cot_normalize, nullptr},
-	{"tak.datagram", "Normalize TAK datagram", bytes, 1, xml, 1, nullptr, 0,
-		0, nullptr, nullptr, tak_datagram, nullptr}};
+		nullptr, nullptr, cot_normalize, nullptr}};
 
 sp_status sp_xml_register(const sp_host_v3 *host)
 {

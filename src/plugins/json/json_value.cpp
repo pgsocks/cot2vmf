@@ -1,4 +1,5 @@
-#include "internal.h"
+#include "json_value.h"
+#include "plugin_support.h"
 
 #include <stdlib.h>
 

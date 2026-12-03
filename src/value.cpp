@@ -1,7 +1,8 @@
-#include "internal.h"
+#include "plugin_support.h"
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 sp_status sp_fail(sp_diagnostic *diag, const char *format, ...)

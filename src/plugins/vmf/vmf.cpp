@@ -1,4 +1,7 @@
-#include "internal.h"
+#include "vmf_plugin.h"
+
+#include "json_value.h"
+#include "plugin_support.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -138,19 +141,40 @@ static void clear_location(field_location *location)
 	sp_value_release(location->key);
 }
 
+static sp_value *load_occurrence(yyjson_val *path)
+{
+	const sp_value *items[VMF_AUTHOR_ERROR_PATH_CAPACITY];
+	if (!yyjson_is_arr(path) || yyjson_arr_size(path) > SP_COUNT(items))
+		return nullptr;
+
+	size_t index, count;
+	yyjson_val *item;
+	yyjson_arr_foreach(path, index, count, item)
+	{
+		if (!yyjson_is_uint(item))
+			break;
+		items[index] = sp_make_u64(yyjson_get_uint(item));
+		if (!items[index])
+			break;
+	}
+	sp_value *occurrence =
+		index == count ? sp_make_sequence("u64[]", items, count)
+			       : nullptr;
+	for (size_t i = 0; i < index; ++i)
+		sp_value_release(items[i]);
+	return occurrence;
+}
+
 static sp_status load_location(
 	yyjson_val *object, field_location *location, sp_diagnostic *diag)
 {
 	const char *key = sp_string(yyjson_obj_get(object, "key"));
-	yyjson_val *path = yyjson_obj_get(object, "occurrence");
-	if (!key || !*key ||
-		(path && (!yyjson_is_arr(path) ||
-				 yyjson_arr_size(path) >
-					 VMF_AUTHOR_ERROR_PATH_CAPACITY)))
+	if (!key || !*key)
 		return sp_fail(diag, "invalid field key or occurrence");
+
+	yyjson_val *path = yyjson_obj_get(object, "occurrence");
 	location->key = sp_make_text(key, strlen(key));
-	location->occurrence =
-		path ? sp_from_json(nullptr, "u64[]", path, diag) : nullptr;
+	location->occurrence = path ? load_occurrence(path) : nullptr;
 	if (!location->key || (path && !location->occurrence))
 		return sp_fail(diag, "invalid field key or occurrence");
 	return SP_OK;

@@ -1,0 +1,11 @@
+#ifndef STREAM_PIPELINE_VMF_PLUGIN_H
+#define STREAM_PIPELINE_VMF_PLUGIN_H
+
+#include <stream_pipeline/plugin.h>
+
+sp_status sp_vmf_register(const sp_host_v3 *host);
+
+/* Version 1 flows require startup layouts for VMF codecs. */
+bool sp_vmf_requires_layout(const sp_action *action);
+
+#endif
