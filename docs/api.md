@@ -3,7 +3,9 @@
 A `stream-pipeline/1` document contains a `format` string and a `nodes` array.
 Every node has a unique `id` and a registered `action`. Its optional
 `settings` and `inputs` objects use the names in the action catalog. Bind an
-input with either a typed literal or an output reference.
+input with either a typed literal or an output reference. The current
+`stream-pipeline/2` format adds named records and pipelines. See the
+[version 2 flow format](design.md#flow-format).
 
 ```json
 {
@@ -45,12 +47,15 @@ startup values are available at validation. A missing runtime value resolves
 as absence. The condition action only emits its selected output. Ordered
 fallback chooses the first available input. Join preserves positions, with
 absent inputs represented by null entries and present inputs by typed values.
-A failed input prevents the dependent action from running. Other branches
-can finish. A `run` with a card error reports failure after the run ends.
+A failed input prevents an ordinary dependent action from running. Other
+branches can finish. A `run` reports failure at completion if an event
+had an unhandled failure.
 
 Use `catalog` to see the exact settings, ports, and flags for every action.
 UDP cards use numeric IPv4 addresses and a port from 1 to 65535. Multicast
-also takes a group and the local interface address. File sources emit a
+receive takes an IPv4 multicast group and port. Set the optional `interface`
+to a local IPv4 address or a Linux interface name such as `eth0`. Omit the
+setting or leave it blank for automatic selection. File sources emit a
 single file's bytes. File sinks atomically replace their target for each
 received value. Gateway TLS ingress takes the server address, port, client
 UID, protocol, and a CA path. Optional settings include the server identity
@@ -84,14 +89,17 @@ example, these are layout settings for a synthetic test message.
 }
 ```
 
-A VMF Field card gives the exact `key`, typed `value`, and any enclosing
-zero-based repeat `occurrence` indexes, outermost first. Connect the field
-cards to Join, then connect its `values` and the startup `layout` to VMF
-Payload. Connect the payload and layout to Encode VMF C, Encode VMF D, or
-both. Decode VMF accepts a complete PDU as octets, the startup layout, and
-a profile of C or D. It produces JSON with the decoded message identity and
-typed field values by occurrence. The [synthetic flow](../examples/synthetic.flow.json)
-shows a connected example.
+In the editor's **VMF Fields** group, choose the field card that accepts
+your value type. Set the exact `key` and any enclosing zero-based repeat
+`occurrence` indexes, outermost first. Bind the value to the card's `value`
+input. The generic `vmf.field` action still works in imported flows.
+Connect the field cards to **Join**, then connect its `values` and the
+startup `layout` to **Assemble VMF payload**. Connect the payload and layout
+to **Encode VMF C**, **Encode VMF D**, or both. **Decode VMF** accepts a
+complete PDU as octets, the startup layout, and a profile of C or D. It
+produces JSON with the decoded message identity and typed field values by
+occurrence. The [synthetic flow](../examples/synthetic.flow.json) shows a
+connected example.
 
 ## Registration ABI
 
@@ -105,6 +113,7 @@ exports `sp_register_v3`. Register a statically linked module by passing its
 borrows immutable descriptors for the module's lifetime and discards the
 entire registration if it fails. The loader also accepts an ABI v2 shared
 module through `sp_register_v2` and its action-only `sp_host_v2` table.
+When a module exports both entry points, the loader uses v3.
 [C11 plug-in header](../include/stream_pipeline/plugin.h)
 
 The runner lends inputs to `invoke` for the duration of the call. When
@@ -113,6 +122,9 @@ Release your own reference when you finish using it. Emit at most one value
 per output and return `SP_ERROR` if an emission is rejected. The emit
 callback and its context expire when `invoke` returns. `destroy` releases
 action state after use or after a partial preparation or open failure.
+Compiled flows keep modules loaded. Release separately retained plug-in
+values before releasing the last runtime or flow handle that keeps their
+module loaded. [C11 runtime header](../include/stream_pipeline/runtime.h)
 
 ## Writing action callbacks
 
@@ -135,8 +147,9 @@ directly affects when other producers and the host's event loop can run.
   startup inputs. This phase performs no external I/O. Acquire resources in
   `open` after validation. For example, `file.read` stages the file at open,
   when storage can delay startup. A synchronous sink such as `file.write`
-  can extend the time spent in `sp_flow_pump`.
-  [C11 runtime header](../include/stream_pipeline/runtime.h)
+  can extend the time spent in `sp_flow_pump`. TAK initializes its resolver
+  at open. A hostname reconnect can check or reload the local hosts file.
+  [C11 runtime header](../include/stream_pipeline/runtime.h) · [Runtime details](design.md#runtime)
 
 Treat a producer poll like a step of a cooperative coroutine. Saving progress
 and returning gives the caller control over when to resume. As with a POSIX

@@ -17,6 +17,9 @@ Feature: Run a typed stream pipeline
   Scenario: Ingest Protobuf through the embedded Gateway TLS client
     Then the "tak-protobuf" pipeline check succeeds
 
+  Scenario: Ingest CoT over TLS using a loopback hostname
+    Then the "tak-named" pipeline check succeeds
+
   Scenario: Discover the same types and run JSON through static and shared modules
     Then the "plugins" pipeline check succeeds
 

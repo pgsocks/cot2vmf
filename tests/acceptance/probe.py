@@ -246,7 +246,7 @@ def varint(number):
     return bytes(result)
 
 
-def tak(runner, root, encoder, protobuf):
+def tak(runner, root, encoder, protobuf, named=False):
     cert = root / "fixture.pem"
     key = root / "fixture.key"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
@@ -260,10 +260,17 @@ def tak(runner, root, encoder, protobuf):
         sock.bind((HOST, 0))
         sock.listen()
         sock.settimeout(TIMEOUT)
+        settings = {
+            "host": "synthetic-tak.localhost" if named else HOST,
+            "port": sock.getsockname()[1],
+            "uid": "synthetic-reader",
+            "ca_file": str(cert),
+            "protocol": "protobuf-only" if protobuf else "xml-only",
+        }
+        if named:
+            settings["server_name"] = HOST
         path = flow_file(root, [
-            card("source", "tak.server", {"host": HOST, "port": sock.getsockname()[1],
-                 "uid": "synthetic-reader", "ca_file": str(cert),
-                 "protocol": "protobuf-only" if protobuf else "xml-only"}),
+            card("source", "tak.server", settings),
             card("xpath", "xml.xpath", {"expression": "/event/@uid"},
                  xml=output("source", "xml")),
             card("octets", "core.cast", {"type": "octets"},
@@ -327,6 +334,7 @@ def main():
             "multicast": lambda: multicast(runner, root),
             "tak-xml": lambda: tak(runner, root, encoder, protobuf=False),
             "tak-protobuf": lambda: tak(runner, root, encoder, protobuf=True),
+            "tak-named": lambda: tak(runner, root, encoder, protobuf=False, named=True),
             "plugins": lambda: plugins(runner, root, module),
             "runtime": lambda: run(consumer, module),
         }

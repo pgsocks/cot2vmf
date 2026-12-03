@@ -46,10 +46,10 @@ statically, with distinct static entry point names. An extension registers
 functions through a host API and provides callback state with a destructor.
 The JSON plug-in uses one registration implementation with different link
 symbols for the two build forms. It registers parse, select, and serialize
-as independent actions. The runner supplies registration through a
-versioned C function table and keeps descriptors alive until all card states
-and values have been released. Shared modules export `sp_register_v2` and
-load through explicit startup arguments.
+as independent actions. The runner supplies a versioned C function table
+for registering actions and types. Shared modules load through explicit
+startup arguments or the runtime API. The loader prefers `sp_register_v3`
+and recognizes `sp_register_v2` for ABI v2 modules.
 [Native module API][plugin-api] · [SQLite loadable extensions][sqlite-extension] ·
 [SQLite application-defined functions][sqlite-function]
 
@@ -61,8 +61,10 @@ callbacks. A runner action likewise owns a state instance per card.
 GStreamer uses refcounted objects and shared read access, and SQLite exposes
 values through opaque handles. The C ABI lends immutable `sp_value` handles
 to a callback and retains its emitted values. Fan-out and nested calls can
-share a value. A module can emit an opaque typed object with a destructor
-that runs at the end of its last reference, before the module is unloaded.
+share a value. A module can emit an opaque typed object whose destructor
+runs when the last reference is released. Compiled flows keep modules
+loaded. Hosts release separately retained plug-in values before releasing
+the last runtime or flow handle that keeps their module loaded.
 Primitives, exact-length bit sequences, and arrays also have native accessors.
 JSON remains the saved format, a settings representation during preparation,
 and a data format at explicit JSON actions.
@@ -193,19 +195,29 @@ explicit `failed` clause that produces a present result. The original
 diagnostic remains in the event history. A failure that reaches an affected
 graph output or sink without recovery leaves the event failed.
 
-TAK server ingress embeds Gateway revision `534e225` as a client of the
+TAK server ingress embeds the pinned Gateway runtime as a client of the
 configured TAK server. Gateway owns TLS session framing and CoT
 normalization. All CoT consumers use its CoT pin, `a216ae3`. Gateway sends
 complete XML documents through an ephemeral UDP handoff bound to loopback.
 The handoff uses standard UDP datagram size limits. The runner's UDP and file
 adapters use complete records. Transport cards cover files, UDP, IPv4
 multicast, and the embedded TAK client for this prototype.
+[Gateway dependency declaration](../cmake/dependencies/gateway/CMakeLists.txt)
+
+At open, Gateway loads resolver configuration and primes the hosts cache
+for each named endpoint. Reconnects reuse that channel and resolve the
+hostname again. c-ares can check the local hosts file and reload it if the
+cache is stale or unavailable. Literal IP endpoints, including the UDP
+handoff, use a saved socket address. Numeric ports skip service-name
+lookup. Gateway advances network I/O with a zero-wait poll.
+[c-ares channel setup](https://c-ares.org/docs/ares_init_options.html) ·
+[c-ares hosts lookup](https://c-ares.org/docs/ares_gethostbyname_file.html)
 
 XML source text is parsed without network access, external resources, or DTDs.
-The pinned libxml2 uses a per-parser deny-all resource loader. Builds with
-older system libxml2 use a process-wide deny-all entity loader.
-The XPath action compiles one configured expression at startup and returns
-the string value of the result or an absent value for an empty node set.
+Every build uses a per-parser deny-all resource loader. System libxml2 builds
+require version 2.14 or later. The XPath action compiles one configured
+expression at startup and returns the string value of the result or an
+absent value for an empty node set.
 [libxml2 parser API][libxml]
 
 The VMF Layout card translates ordered card settings to one profile-independent
