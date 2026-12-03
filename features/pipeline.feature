@@ -11,6 +11,15 @@ Feature: Run a typed stream pipeline
   Scenario: Author a nested VMF layout or bind an equivalent schema literal
     Then the "vmf-layouts" pipeline check succeeds
 
+  Scenario: Resolve routine and explicit precedence on VMF C and D wire headers
+    Then the "vmf-precedence" pipeline check succeeds
+
+  Scenario: Encode a D-only recurrence and inspect dormant assignments
+    Then the "vmf-controls" pipeline check succeeds
+
+  Scenario: Inspect VMF headers and select native fields in a multi-message PDU
+    Then the "vmf-typed-decode" pipeline check succeeds
+
   Scenario: Join an IPv4 multicast group and deliver a single message
     Then the "multicast" pipeline check succeeds
 

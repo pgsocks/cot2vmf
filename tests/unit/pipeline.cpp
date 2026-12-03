@@ -303,10 +303,16 @@ TEST(Registry, ExposesConcreteVmfFieldPorts)
 			if (name == run.registry.actions[i]->name)
 				card = run.registry.actions[i];
 		ASSERT_NE(nullptr, card);
-		ASSERT_EQ(1u, card->input_count);
+		ASSERT_EQ(3u, card->input_count);
 		EXPECT_STREQ("value", card->inputs[0].name);
 		EXPECT_STREQ(type, card->inputs[0].type);
 		EXPECT_TRUE(card->inputs[0].flags & SP_OPTIONAL);
+		EXPECT_STREQ("occurrence", card->inputs[1].name);
+		EXPECT_STREQ("u64[]", card->inputs[1].type);
+		EXPECT_TRUE(card->inputs[1].flags & SP_OPTIONAL);
+		EXPECT_STREQ("layout", card->inputs[2].name);
+		EXPECT_STREQ("layout", card->inputs[2].type);
+		EXPECT_TRUE(card->inputs[2].flags & SP_OPTIONAL);
 		ASSERT_EQ(1u, card->output_count);
 		EXPECT_STREQ("field", card->outputs[0].name);
 		EXPECT_STREQ("field", card->outputs[0].type);

@@ -1,14 +1,16 @@
 #include "vmf_plugin.h"
 
+#include "decode_cards.h"
+#include "header_card.h"
 #include "json_value.h"
 #include "plugin_support.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <vmf/author.h>
+#include <vmf/decode.h>
 #include <vmf/schema_json.h>
-
-static const vmf_envelope_version profiles[] = {VMF_ENVELOPE_C, VMF_ENVELOPE_D};
 
 static sp_value *load_schema(
 	sp_settings json, bool message_only, sp_diagnostic *diag);
@@ -54,17 +56,6 @@ static sp_value *load_schema(
 		schema_destroy(document);
 		return nullptr;
 	}
-	for (vmf_envelope_version profile : profiles) {
-		vmf_error detail = {};
-		if (vmf_schema_set_validate_for_profile(set, profile,
-			    &options.limits, nullptr, &detail) != VMF_OK) {
-			sp_fail(diag, "VMF profile %s rejected layout (%d)",
-				profile == VMF_ENVELOPE_C ? "C" : "D",
-				detail.status);
-			schema_destroy(document);
-			return nullptr;
-		}
-	}
 	sp_value *layout =
 		sp_make_typed_object(&layout_type, document, schema_destroy);
 	if (!layout)
@@ -72,7 +63,7 @@ static sp_value *load_schema(
 	return layout;
 }
 
-static const vmf_schema_set *layout_schema(const sp_value *value)
+const vmf_schema_set *sp_vmf_layout_schema(const sp_value *value)
 {
 	const auto *document = static_cast<const vmf_schema_json_document *>(
 		sp_get_object(value, "layout"));
@@ -100,6 +91,9 @@ static sp_status layout_value(void *state, uint64_t, const sp_value *const *,
 struct field_location {
 	const sp_value *key;
 	const sp_value *occurrence;
+	const sp_value *layout;
+	const vmf_index_schema *index;
+	vmf_field_kind kind;
 };
 
 struct field_assignment {
@@ -107,10 +101,16 @@ struct field_assignment {
 	const sp_value *value;
 };
 
+static sp_status bind_field(const sp_value *layout,
+	const field_assignment *item, vmf_author_field *field,
+	vmf_repeat_occurrence *path, sp_diagnostic *diag,
+	bool defer_occurrence = false, const char *expected = nullptr);
+
 static void clear_location(field_location *location)
 {
 	sp_value_release(location->occurrence);
 	sp_value_release(location->key);
+	sp_value_release(location->layout);
 }
 
 static sp_value *load_occurrence(yyjson_val *path)
@@ -152,8 +152,9 @@ static sp_status load_location(
 	return SP_OK;
 }
 
-static sp_status field_prepare(void **state, sp_settings settings,
-	const sp_value *const *, size_t, sp_diagnostic *diag)
+static sp_status prepare_location(void **state, sp_settings settings,
+	const sp_value *const *in, size_t count, sp_diagnostic *diag,
+	const char *expected)
 {
 	auto *location = static_cast<field_location *>(
 		calloc(1, sizeof(field_location)));
@@ -164,8 +165,44 @@ static sp_status field_prepare(void **state, sp_settings settings,
 	sp_status status =
 		load_location(yyjson_doc_get_root(doc), location, diag);
 	yyjson_doc_free(doc);
+	if (status == SP_OK && count == 3 && in[2]) {
+		field_assignment item = {*location, in[0]};
+		if (in[1])
+			item.location.occurrence = in[1];
+		vmf_author_field field = {};
+		vmf_repeat_occurrence path[VMF_AUTHOR_ERROR_PATH_CAPACITY];
+		status = bind_field(in[2], &item, &field, path, diag, true,
+			expected);
+		if (status == SP_OK) {
+			location->layout = sp_value_retain(in[2]);
+			location->index = field.address.index;
+			location->kind = field.kind;
+		}
+	}
 	return status;
 }
+
+static sp_status field_prepare(void **state, sp_settings settings,
+	const sp_value *const *in, size_t count, sp_diagnostic *diag)
+{
+	return prepare_location(state, settings, in, count, diag, nullptr);
+}
+
+#define FIELD_PREPARE(type) \
+	static sp_status prepare_##type(void **state, sp_settings settings, \
+		const sp_value *const *in, size_t count, sp_diagnostic *diag) \
+	{ \
+		return prepare_location(state, settings, in, count, diag, \
+			#type); \
+	}
+
+FIELD_PREPARE(bool)
+FIELD_PREPARE(u64)
+FIELD_PREPARE(i64)
+FIELD_PREPARE(text)
+FIELD_PREPARE(bits)
+FIELD_PREPARE(octets)
+#undef FIELD_PREPARE
 
 static void field_destroy(void *state)
 {
@@ -182,65 +219,268 @@ static void assignment_destroy(void *object)
 	free(assignment);
 }
 
-static sp_value *make_assignment(
-	const field_location *location, const sp_value *value)
+static sp_value *make_assignment(const field_location *location,
+	const sp_value *value, const sp_type_descriptor *type =
+		&field_type_descriptor)
 {
 	auto *assignment = static_cast<field_assignment *>(
 		malloc(sizeof(field_assignment)));
 	if (!assignment)
 		return nullptr;
-	assignment->location = {sp_value_retain(location->key),
-		sp_value_retain(location->occurrence)};
+	assignment->location = *location;
+	sp_value_retain(location->key);
+	sp_value_retain(location->occurrence);
+	sp_value_retain(location->layout);
 	assignment->value = sp_value_retain(value);
 	sp_value *field = sp_make_typed_object(
-		&field_type_descriptor, assignment, assignment_destroy);
+		type, assignment, assignment_destroy);
 	if (!field)
 		assignment_destroy(assignment);
 	return field;
 }
 
 static sp_status field_value(void *state, uint64_t, const sp_value *const *in,
-	size_t, sp_emit emit, void *context, sp_diagnostic *)
+	size_t count, sp_emit emit, void *context, sp_diagnostic *diag)
 {
 	if (!in[0])
 		return SP_OK;
-	const auto *location = static_cast<const field_location *>(state);
-	return sp_emit_owned(
-		emit, context, 0, make_assignment(location, in[0]));
+	field_location location = *static_cast<const field_location *>(state);
+	if (count == 3 && in[1])
+		location.occurrence = in[1];
+	if (sp_get_count(location.occurrence) > VMF_AUTHOR_ERROR_PATH_CAPACITY)
+		return sp_fail(diag, "VMF occurrence path is too deep");
+	if (count == 3 && in[2]) {
+		field_assignment item = {location, in[0]};
+		vmf_author_field field = {};
+		vmf_repeat_occurrence path[VMF_AUTHOR_ERROR_PATH_CAPACITY];
+		if (bind_field(in[2], &item, &field, path, diag) != SP_OK)
+			return SP_ERROR;
+		location.layout = in[2];
+		location.index = field.address.index;
+		location.kind = field.kind;
+	}
+	return sp_emit_owned(emit, context, 0,
+		make_assignment(&location, in[0]));
+}
+
+static const sp_type_descriptor control_type = {
+	"vmf.control", SP_LITERAL_NONE, nullptr};
+
+static sp_status control_value(void *state, uint64_t,
+	const sp_value *const *in, size_t, sp_emit emit, void *context,
+	sp_diagnostic *diag)
+{
+	if (!in[0])
+		return SP_OK;
+	field_location location = *static_cast<const field_location *>(state);
+	if (in[1])
+		location.occurrence = in[1];
+	if (sp_get_count(location.occurrence) > VMF_AUTHOR_ERROR_PATH_CAPACITY)
+		return sp_fail(diag, "VMF control occurrence path is too deep");
+	return sp_emit_owned(emit, context, 0,
+		make_assignment(&location, in[0], &control_type));
+}
+
+static sp_status field_batch(void *state, uint64_t,
+	const sp_value *const *in, size_t, sp_emit emit, void *context,
+	sp_diagnostic *diag)
+{
+	size_t count = sp_get_count(in[0]);
+	if (count != sp_get_count(in[1]) ||
+		count > vmf_author_options_for_schemas(nullptr).max_entries)
+		return sp_fail(diag,
+			"VMF values and occurrence counts must match");
+	auto **items = count ? static_cast<const sp_value **>(
+		calloc(count, sizeof(sp_value *))) : nullptr;
+	if (count && !items)
+		return sp_fail(diag, "could not allocate VMF field batch");
+	field_location location = *static_cast<const field_location *>(state);
+	size_t i = 0;
+	for (; i < count; ++i) {
+		location.occurrence = sp_get_item(in[1], i);
+		const sp_value *value = sp_get_item(in[0], i);
+		if (!value || !location.occurrence ||
+			sp_get_count(location.occurrence) >
+				VMF_AUTHOR_ERROR_PATH_CAPACITY)
+			break;
+		items[i] = make_assignment(&location, value);
+		if (!items[i])
+			break;
+	}
+	sp_value *result = i == count ?
+		sp_make_sequence("field[]", items, count) : nullptr;
+	for (size_t j = 0; j < i; ++j)
+		sp_value_release(items[j]);
+	free(items);
+	if (!result)
+		return sp_fail(diag, "invalid VMF field batch at entry %zu", i);
+	return sp_emit_owned(emit, context, 0, result);
 }
 
 static sp_status codec_prepare(void **, sp_settings, const sp_value *const *in,
 	size_t, sp_diagnostic *diag)
 {
-	if (in[0] && !layout_schema(in[0]))
+	if (in[0] && !sp_vmf_layout_schema(in[0]))
 		return sp_fail(diag, "invalid VMF layout object");
 	return SP_OK;
 }
 
-struct decode_state {
+struct codec_state {
 	vmf_envelope_version profile;
+	const sp_value *layout;
+	vmf_prepared_schema *prepared;
+	vmf_decoder *reader;
+	vmf_author_workspace *writer;
+	bool strict;
 };
 
-static sp_status decode_prepare(void **state, sp_settings settings,
-	const sp_value *const *in, size_t count, sp_diagnostic *diag)
+struct packet_header {
+	vmf_message_header message;
+	vmf_header header;
+	vmf_envelope_event envelope;
+};
+
+static sp_status build_header(const vmf_schema_set *set,
+	vmf_envelope_version profile, const sp_value *requested,
+	packet_header *packet, sp_diagnostic *diag)
 {
-	if (codec_prepare(nullptr, settings, in, count, diag) != SP_OK)
-		return SP_ERROR;
-	auto *codec =
-		static_cast<decode_state *>(calloc(1, sizeof(decode_state)));
+	packet->message.has_body = true;
+	vmf_status code = vmf_schema_message_id_for_profile(
+		set, set->messages, profile, &packet->message.id);
+	if (code != VMF_OK)
+		return sp_fail(diag, "VMF layout identity: %s",
+			vmf_status_string(code));
+	vmf_header_fields *fields = profile == VMF_ENVELOPE_C ?
+		&packet->header.c.fields : &packet->header.d.fields;
+	sp_status status = sp_vmf_apply_header(requested, profile, fields,
+		&packet->message, diag);
+	fields->messages = &packet->message;
+	fields->message_count = 1;
+	packet->envelope = {static_cast<uint8_t>(profile), &packet->header,
+		vmf_header_layout(profile).size, VMF_LENGTH_UNKNOWN,
+		VMF_LENGTH_UNKNOWN};
+	return status;
+}
+
+static void clear_codec(codec_state *codec)
+{
+	vmf_decoder_destroy(codec->reader);
+	vmf_author_workspace_destroy(codec->writer);
+	vmf_prepared_schema_destroy(codec->prepared);
+	sp_value_release(codec->layout);
+	codec->reader = nullptr;
+	codec->writer = nullptr;
+	codec->prepared = nullptr;
+	codec->layout = nullptr;
+}
+
+static void destroy_codec(void *state)
+{
+	auto *codec = static_cast<codec_state *>(state);
+	if (codec)
+		clear_codec(codec);
+	free(codec);
+}
+
+static sp_status bind_codec(codec_state *codec, const sp_value *layout,
+	bool writing, sp_diagnostic *diag)
+{
+	if (codec->prepared && codec->layout == layout)
+		return SP_OK;
+	const vmf_schema_set *set = sp_vmf_layout_schema(layout);
+	if (!set)
+		return sp_fail(diag, "invalid VMF layout object");
+	clear_codec(codec);
+	vmf_author_options options = vmf_author_options_for_schemas(set);
+	options.codec.profile = codec->profile;
+	vmf_error error = {};
+	vmf_status status = vmf_prepared_schema_create(
+		&options.codec, &codec->prepared, &error);
+	if (status == VMF_OK) {
+		if (writing)
+			status = vmf_author_workspace_create(codec->prepared,
+				&options, &codec->writer, nullptr);
+		else
+			status = vmf_decoder_create_prepared(
+				codec->prepared, &codec->reader, &error);
+	}
+	if (status != VMF_OK) {
+		clear_codec(codec);
+		return sp_fail(diag, "VMF layout profile %s: %s",
+			codec->profile == VMF_ENVELOPE_C ? "C" : "D",
+			vmf_status_string(status));
+	}
+	codec->layout = sp_value_retain(layout);
+	return SP_OK;
+}
+
+static sp_status prepare_codec(void **state, sp_settings settings,
+	const sp_value *const *in, vmf_envelope_version profile,
+	sp_diagnostic *diag)
+{
+	auto *codec = static_cast<codec_state *>(
+		calloc(1, sizeof(codec_state)));
 	if (!codec)
 		return SP_ERROR;
 	*state = codec;
 	yyjson_doc *doc = sp_parse(settings);
-	const char *profile =
-		sp_string(yyjson_obj_get(yyjson_doc_get_root(doc), "profile"));
-	if (profile && !strcmp(profile, "C"))
-		codec->profile = VMF_ENVELOPE_C;
-	else if (profile && !strcmp(profile, "D"))
-		codec->profile = VMF_ENVELOPE_D;
+	auto *root = yyjson_doc_get_root(doc);
+	codec->profile = profile;
+	bool writing = profile != VMF_ENVELOPE_UNSPECIFIED;
+	if (writing) {
+		const char *policy =
+			sp_string(yyjson_obj_get(root, "unused_fields"));
+		codec->strict = policy && !strcmp(policy, "error");
+		if (policy && !codec->strict && strcmp(policy, "report")) {
+			yyjson_doc_free(doc);
+			return sp_fail(diag, "expected report or error policy");
+		}
+	} else {
+		auto *setting = yyjson_obj_get(root, "profile");
+		if (yyjson_equals_str(setting, "C"))
+			codec->profile = VMF_ENVELOPE_C;
+		else if (yyjson_equals_str(setting, "D"))
+			codec->profile = VMF_ENVELOPE_D;
+	}
 	yyjson_doc_free(doc);
-	return codec->profile ? SP_OK
-			      : sp_fail(diag, "expected C or D profile");
+	if (!codec->profile)
+		return sp_fail(diag, "expected C or D profile");
+	if (!in[0])
+		return SP_OK;
+	if (bind_codec(codec, in[0], writing, diag) != SP_OK)
+		return SP_ERROR;
+	if (!writing || !in[2])
+		return SP_OK;
+	const vmf_schema_set *set = sp_vmf_layout_schema(in[0]);
+	packet_header packet = {};
+	if (build_header(set, profile, in[2], &packet, diag) != SP_OK)
+		return SP_ERROR;
+	auto options = vmf_author_options_for_schemas(set);
+	options.codec.profile = profile;
+	vmf_author_error error = {};
+	vmf_status code =
+		vmf_author_validate_header(&options, &packet.envelope, &error);
+	return code == VMF_OK ? SP_OK : sp_fail(diag, "VMF header: %s",
+		vmf_status_string(code));
+}
+
+static sp_status decode_prepare(void **state, sp_settings settings,
+	const sp_value *const *in, size_t, sp_diagnostic *diag)
+{
+	return prepare_codec(state, settings, in, VMF_ENVELOPE_UNSPECIFIED,
+		diag);
+}
+
+static sp_status encode_c_prepare(void **state, sp_settings settings,
+	const sp_value *const *in, size_t, sp_diagnostic *diag)
+{
+	return prepare_codec(state, settings, in, VMF_ENVELOPE_C, diag);
+}
+
+static sp_status encode_d_prepare(void **state, sp_settings settings,
+	const sp_value *const *in, size_t, sp_diagnostic *diag)
+{
+	return prepare_codec(state, settings, in, VMF_ENVELOPE_D, diag);
 }
 
 static const char *field_type(vmf_field_kind kind)
@@ -266,14 +506,17 @@ static const char *field_type(vmf_field_kind kind)
 
 struct assignments {
 	vmf_author_field *fields;
+	vmf_author_control *controls;
 	vmf_repeat_occurrence *paths;
 	size_t count;
+	size_t control_count;
 };
 
 static void clear_assignments(assignments *entries)
 {
 	free(entries->paths);
 	free(entries->fields);
+	free(entries->controls);
 }
 
 static void pack_field(vmf_author_field *field, const sp_value *value)
@@ -313,97 +556,168 @@ static void pack_field(vmf_author_field *field, const sp_value *value)
 	}
 }
 
-static sp_status assign_field(const vmf_schema_set *set,
-	const field_assignment *item, assignments *entries, size_t path_offset,
-	sp_diagnostic *diag)
+static sp_status bind_field(const sp_value *layout,
+	const field_assignment *item, vmf_author_field *field,
+	vmf_repeat_occurrence *path, sp_diagnostic *diag, bool defer_occurrence,
+	const char *expected)
 {
+	const vmf_schema_set *set = sp_vmf_layout_schema(layout);
+	if (!set)
+		return sp_fail(diag, "invalid VMF layout object");
 	sp_span name = sp_get_span(item->location.key);
 	const char *key = reinterpret_cast<const char *>(name.data);
 	const vmf_message_schema *message = set->messages;
-	const vmf_index_schema *index =
-		vmf_schema_find_key(message, {key, name.size});
-	vmf_index_info info = {};
-	if (!index ||
-		vmf_schema_index_info(set, message, index, &info) != VMF_OK)
-		return sp_fail(diag, "VMF field %s is outside the layout", key);
-	const char *type = sp_value_type(item->value);
-	if (strcmp(type, field_type(info.kind)))
+	const vmf_index_schema *index = item->location.index;
+	vmf_field_kind kind = item->location.kind;
+	if (item->location.layout != layout || !index) {
+		index = vmf_schema_find_key(message, {key, name.size});
+		vmf_index_info info = {};
+		if (!index || vmf_schema_index_info(set, message, index, &info)
+				!= VMF_OK)
+			return sp_fail(diag,
+				"VMF field %s is outside the layout", key);
+		kind = info.kind;
+	}
+	const char *type = expected ? expected : sp_value_type(item->value);
+	if (type && strcmp(type, field_type(kind)))
 		return sp_fail(diag, "VMF field %s expects %s", key,
-			field_type(info.kind));
+			field_type(kind));
 	size_t depth = sp_get_count(item->location.occurrence);
+	*field = {{0, message, index, {}, depth ? path : nullptr, depth},
+		kind, {}};
+	if (defer_occurrence && !item->location.occurrence &&
+		index->repeat_code.count)
+		return SP_OK;
 	if (depth != index->repeat_code.count)
 		return sp_fail(diag,
 			"VMF field %s needs %zu occurrence indexes", key,
 			index->repeat_code.count);
-	vmf_author_field *field = entries->fields + entries->count;
-	vmf_repeat_occurrence *occurrence =
-		depth ? entries->paths + path_offset : nullptr;
 	for (size_t i = 0; i < depth; ++i)
-		occurrence[i] = {index->repeat_code.parts[i].id,
+		path[i] = {index->repeat_code.parts[i].id,
 			sp_get_u64(sp_get_item(item->location.occurrence, i))};
-	*field = {{0, message, index, {}, occurrence, depth}, info.kind, {}};
-	pack_field(field, item->value);
-	if (vmf_author_validate_field(set, field, nullptr) != VMF_OK)
-		return sp_fail(
-			diag, "VMF field %s has invalid value or address", key);
-	for (size_t i = 0; i < entries->count; ++i) {
-		const vmf_author_address &other = entries->fields[i].address;
-		if (other.index != index)
-			continue;
-		bool same = true;
-		for (size_t j = 0; j < depth; ++j)
-			same &= other.path[j].occurrence ==
-				occurrence[j].occurrence;
-		if (same)
-			return sp_fail(
-				diag, "duplicate VMF field %s occurrence", key);
-	}
-	++entries->count;
-	return SP_OK;
+	if (item->value)
+		pack_field(field, item->value);
+	vmf_status result = item->value ?
+		vmf_author_validate_field(set, field, nullptr) :
+		vmf_author_validate_address(set, &field->address);
+	return result == VMF_OK ? SP_OK : sp_fail(diag, "VMF field %s: %s",
+		key, vmf_status_string(result));
 }
 
-static sp_status assign_tuple(const vmf_schema_set *set, const sp_value *tuple,
-	assignments *entries, sp_diagnostic *diag)
+static sp_status bind_control(const sp_value *layout, const vmf_schema_set *set,
+	const field_assignment *item, vmf_author_control *control,
+	vmf_repeat_occurrence *path, sp_diagnostic *diag)
 {
-	size_t count = sp_get_count(tuple);
-	const char *type = sp_value_type(tuple);
-	if (!type || strcmp(type, "tuple") || count > SP_PORT_LIMIT)
-		return sp_fail(diag, "invalid VMF field tuple");
-	const field_assignment *items[SP_PORT_LIMIT];
-	size_t fields = 0;
+	const auto *document = static_cast<const vmf_schema_json_document *>(
+		sp_get_object(layout, "layout"));
+	sp_span name = sp_get_span(item->location.key);
+	const char *key = reinterpret_cast<const char *>(name.data);
+	vmf_scope_ref scope = {};
+	vmf_scope_info info = {};
+	size_t depth = sp_get_count(item->location.occurrence);
+	if (vmf_schema_json_find_scope(document, set->messages,
+		    {key, name.size}, &scope) != VMF_OK ||
+		vmf_schema_scope_info(set, set->messages, scope, &info)
+			!= VMF_OK)
+		return sp_fail(diag,
+			"VMF control %s is outside the layout", key);
+	if (depth != info.ancestry.count)
+		return sp_fail(diag,
+			"VMF control %s needs %zu occurrence indexes",
+			key, info.ancestry.count);
+	for (size_t i = 0; i < depth; ++i)
+		path[i] = {info.ancestry.parts[i].id,
+			sp_get_u64(sp_get_item(item->location.occurrence, i))};
+	control->address = {0, set->messages, nullptr, scope,
+		depth ? path : nullptr, depth};
+	bool presence = !strcmp(sp_value_type(item->value), "bool");
+	control->kind = presence ? VMF_ENCODE_REQUEST_PRESENCE :
+				   VMF_ENCODE_REQUEST_REPEAT_COUNT;
+	if (presence)
+		control->as.present = sp_get_bool(item->value);
+	else
+		control->as.repeat_count = sp_get_u64(item->value);
+	vmf_status status = vmf_author_validate_control(set, control);
+	return status == VMF_OK ? SP_OK : sp_fail(diag, "VMF control %s: %s",
+		key, vmf_status_string(status));
+}
+
+static sp_status assign_payload(const sp_value *layout,
+	const sp_value *const sources[3], assignments *entries,
+	sp_diagnostic *diag)
+{
+	const vmf_schema_set *set = sp_vmf_layout_schema(layout);
+	if (!set)
+		return sp_fail(diag, "invalid VMF layout object");
+	size_t count[3] = {};
 	size_t paths = 0;
-	for (size_t i = 0; i < count; ++i) {
-		const sp_value *entry = sp_get_item(tuple, i);
-		if (!entry)
-			continue;
-		const auto *item = static_cast<const field_assignment *>(
-			sp_get_object(entry, "field"));
-		if (!item)
-			return sp_fail(diag, "VMF payload expects field cards");
-		items[fields++] = item;
-		paths += sp_get_count(item->location.occurrence);
+	for (size_t k = 0; k < 3; ++k) {
+		for (size_t i = 0; i < sp_get_count(sources[k]); ++i) {
+			const sp_value *entry = sp_get_item(sources[k], i);
+			if (!entry)
+				continue;
+			auto *item = static_cast<const field_assignment *>(
+				sp_get_object(entry,
+					k == 2 ? "vmf.control" : "field"));
+			if (!item)
+				return sp_fail(diag,
+					"invalid VMF payload entry");
+			size_t depth = sp_get_count(item->location.occurrence);
+			if (depth > SP_VALUE_LIMIT / sizeof(*entries->paths) -
+					paths)
+				return sp_fail(diag,
+					"VMF occurrence storage limit");
+			paths += depth;
+			++count[k];
+		}
 	}
-	if (!fields)
-		return SP_OK;
-	entries->fields = static_cast<vmf_author_field *>(
-		malloc(fields * sizeof(vmf_author_field)));
+	size_t fields = count[0] + count[1];
+	size_t max_entries = vmf_author_options_for_schemas(set).max_entries;
+	if (fields + count[2] > max_entries ||
+		fields * sizeof(*entries->fields) +
+			count[2] * sizeof(*entries->controls) +
+			paths * sizeof(*entries->paths) > SP_VALUE_LIMIT)
+		return sp_fail(diag, "VMF payload entry limit");
+	if (fields)
+		entries->fields = static_cast<vmf_author_field *>(
+			malloc(fields * sizeof(*entries->fields)));
+	if (count[2])
+		entries->controls = static_cast<vmf_author_control *>(
+			malloc(count[2] * sizeof(*entries->controls)));
 	if (paths)
 		entries->paths = static_cast<vmf_repeat_occurrence *>(
-			malloc(paths * sizeof(vmf_repeat_occurrence)));
-	if (!entries->fields || (paths && !entries->paths))
-		return SP_ERROR;
+			malloc(paths * sizeof(*entries->paths)));
+	if ((fields && !entries->fields) || (count[2] && !entries->controls) ||
+		(paths && !entries->paths))
+		return sp_fail(diag, "could not allocate VMF payload");
+
 	size_t offset = 0;
-	for (size_t i = 0; i < fields; ++i) {
-		if (assign_field(set, items[i], entries, offset, diag) != SP_OK)
-			return SP_ERROR;
-		offset += sp_get_count(items[i]->location.occurrence);
+	for (size_t k = 0; k < 3; ++k) {
+		for (size_t i = 0; i < sp_get_count(sources[k]); ++i) {
+			auto *item = static_cast<const field_assignment *>(
+				sp_get_object(sp_get_item(sources[k], i),
+					k == 2 ? "vmf.control" : "field"));
+			if (!item)
+				continue;
+			auto *path = paths ? entries->paths + offset : nullptr;
+			auto *control = entries->controls;
+			sp_status status = k == 2 ?
+				bind_control(layout, set, item,
+					control + entries->control_count++,
+					path, diag) :
+				bind_field(layout, item, entries->fields +
+					entries->count++, path, diag);
+			if (status != SP_OK)
+				return status;
+			offset += sp_get_count(item->location.occurrence);
+		}
 	}
 	return SP_OK;
 }
 
 struct payload_value {
 	const sp_value *layout;
-	const sp_value *tuple;
+	const sp_value *sources[3];
 	assignments entries;
 };
 
@@ -411,22 +725,25 @@ static void payload_destroy(void *object)
 {
 	auto *payload = static_cast<payload_value *>(object);
 	clear_assignments(&payload->entries);
-	sp_value_release(payload->tuple);
+	for (auto *source : payload->sources)
+		sp_value_release(source);
 	sp_value_release(payload->layout);
 	free(payload);
 }
 
 static sp_value *make_payload(
-	const sp_value *layout, const sp_value *tuple, sp_diagnostic *diag)
+	const sp_value *layout, const sp_value *const sources[3],
+	sp_diagnostic *diag)
 {
 	auto *payload =
 		static_cast<payload_value *>(calloc(1, sizeof(payload_value)));
 	if (!payload)
 		return nullptr;
 	payload->layout = sp_value_retain(layout);
-	payload->tuple = sp_value_retain(tuple);
-	if (layout && assign_tuple(layout_schema(layout), tuple,
-			      &payload->entries, diag) != SP_OK) {
+	for (size_t i = 0; i < SP_COUNT(payload->sources); ++i)
+		payload->sources[i] = sp_value_retain(sources[i]);
+	if (layout && assign_payload(layout, sources, &payload->entries,
+			diag) != SP_OK) {
 		payload_destroy(payload);
 		return nullptr;
 	}
@@ -441,7 +758,18 @@ static sp_status assemble(void *, uint64_t, const sp_value *const *in, size_t,
 	sp_emit emit, void *context, sp_diagnostic *diag)
 {
 	return sp_emit_owned(
-		emit, context, 0, make_payload(in[0], in[1], diag));
+		emit, context, 0, make_payload(in[0], in + 1, diag));
+}
+
+static sp_status rebind_payload(void *, uint64_t,
+	const sp_value *const *in, size_t, sp_emit emit, void *context,
+	sp_diagnostic *diag)
+{
+	auto *payload = static_cast<const payload_value *>(
+		sp_get_object(in[1], "payload"));
+	return payload ? sp_emit_owned(emit, context, 0,
+				 make_payload(in[0], payload->sources, diag)) :
+			 sp_fail(diag, "invalid VMF payload");
 }
 
 static sp_value *decode_child(const sp_literal_reader *reader,
@@ -485,59 +813,143 @@ static sp_value *parse_payload_literal(
 	yyjson_doc *doc = sp_parse(json);
 	sp_value *fields = decode_child(reader, "tuple",
 		yyjson_obj_get(yyjson_doc_get_root(doc), "fields"), diag);
+	const sp_value *sources[3] = {fields, nullptr, nullptr};
 	sp_value *payload =
-		fields ? make_payload(nullptr, fields, diag) : nullptr;
+		fields ? make_payload(nullptr, sources, diag) : nullptr;
 	sp_value_release(fields);
 	yyjson_doc_free(doc);
 	return payload;
 }
 
-static sp_status encode(const sp_value *const *in, sp_emit emit, void *context,
-	sp_diagnostic *diag, vmf_envelope_version profile)
+static sp_status encode_error(sp_diagnostic *diag, vmf_status status,
+	const vmf_author_error *error)
 {
-	const vmf_schema_set *set = layout_schema(in[0]);
+	char occurrence[96] = {};
+	size_t used = 0;
+	for (size_t i = 0; i < error->path_count &&
+			i < SP_COUNT(error->path) && used < sizeof(occurrence);
+			++i)
+		used += snprintf(occurrence + used, sizeof(occurrence) - used,
+			"%s%llu", i ? "," : "",
+			(unsigned long long)error->path[i].occurrence);
+	vmf_string key = error->index ? error->index->key : vmf_string{};
+	return sp_fail(diag, "VMF encode %s%s%.*s%s%s%s (bit %llu)",
+		vmf_status_string(status), key.size ? " at " : "",
+		static_cast<int>(key.size), key.data ? key.data : "",
+		error->path_count ? "[" : "", occurrence,
+		error->path_count ? "]" : "",
+		(unsigned long long)error->codec.offset);
+}
+
+static sp_status encode_report(const assignments *entries,
+	const vmf_author_result *result, bool strict, sp_emit emit,
+	void *context, sp_diagnostic *diag)
+{
+	yyjson_mut_doc *report = nullptr;
+	yyjson_mut_val *unused = nullptr;
+	size_t bytes = 2;
+	for (size_t kind = 0; kind < 2; ++kind) {
+		size_t count = kind ? entries->control_count : entries->count;
+		for (size_t i = 0; i < count; ++i) {
+			if (kind ? vmf_author_result_control_active(result, i) :
+				   vmf_author_result_field_active(result, i))
+				continue;
+			const vmf_author_address &address = kind ?
+				entries->controls[i].address :
+				entries->fields[i].address;
+			vmf_string key = address.index ?
+				address.index->key : vmf_string{};
+			if (strict)
+				return sp_fail(diag,
+					"unused VMF %s entry %zu %.*s",
+					kind ? "control" : "field", i,
+					static_cast<int>(key.size),
+					key.data ? key.data : "");
+			size_t needed = 120 + key.size * 6 +
+				address.path_count * 21;
+			if (needed > SP_VALUE_LIMIT - bytes) {
+				yyjson_mut_doc_free(report);
+				return sp_fail(diag,
+					"VMF encode report exceeds limit");
+			}
+			bytes += needed;
+			if (!report) {
+				report = yyjson_mut_doc_new(nullptr);
+				if (!report)
+					return sp_fail(diag,
+						"could not report VMF entries");
+				unused = yyjson_mut_arr(report);
+				yyjson_mut_doc_set_root(report, unused);
+			}
+			auto *entry = yyjson_mut_obj(report);
+			auto *path = yyjson_mut_obj_add_arr(report, entry,
+				"occurrence");
+			bool ok = path && yyjson_mut_obj_add_uint(report, entry,
+				"entry", i);
+			if (kind)
+				ok = ok && yyjson_mut_obj_add_uint(
+					report, entry, "scope",
+					address.scope.id);
+			else
+				ok = ok && yyjson_mut_obj_add_val(
+					report, entry, "key",
+					yyjson_mut_strncpy(report,
+						key.data, key.size));
+			for (size_t j = 0; ok && j < address.path_count; ++j)
+				ok = yyjson_mut_arr_add_uint(report, path,
+					address.path[j].occurrence);
+			if (!ok || !yyjson_mut_arr_append(unused, entry)) {
+				yyjson_mut_doc_free(report);
+				return sp_fail(diag,
+					"could not report VMF entries");
+			}
+		}
+	}
+	return report ? sp_emit_owned(emit, context, 1,
+		sp_json_from_mut(report)) : SP_OK;
+}
+
+static sp_status encode(void *state, uint64_t, const sp_value *const *in,
+	size_t, sp_emit emit, void *context, sp_diagnostic *diag)
+{
+	auto *codec = static_cast<codec_state *>(state);
+	auto profile = codec->profile;
+	if (bind_codec(codec, in[0], true, diag) != SP_OK)
+		return SP_ERROR;
+	const vmf_schema_set *set = sp_vmf_layout_schema(in[0]);
 	const auto *payload = static_cast<const payload_value *>(
 		sp_get_object(in[1], "payload"));
-	if (!set || !payload)
-		return sp_fail(diag, "invalid VMF layout or payload object");
-	vmf_author_options options = vmf_author_options_for_schemas(set);
-	options.codec.profile = profile;
-	vmf_message_header message = {};
-	message.has_body = true;
-	message.precedence = profile == VMF_ENVELOPE_C ? 2 : 0;
-	vmf_status code = vmf_schema_message_id_for_profile(
-		set, set->messages, profile, &message.id);
-	if (code != VMF_OK)
-		return sp_fail(diag, "VMF layout identity failed (%d)", code);
-	vmf_header header = {};
-	vmf_header_fields *fields =
-		profile == VMF_ENVELOPE_C ? &header.c.fields : &header.d.fields;
-	fields->messages = &message;
-	fields->message_count = 1;
-	vmf_envelope_event envelope = {static_cast<uint8_t>(profile), &header,
-		vmf_header_layout(profile).size, VMF_LENGTH_UNKNOWN,
-		VMF_LENGTH_UNKNOWN};
+	packet_header packet = {};
+	if (build_header(set, profile, in[2], &packet, diag) != SP_OK)
+		return SP_ERROR;
+	if (packet.message.has_body && !payload)
+		return SP_OK;
+	if (!packet.message.has_body && payload)
+		return sp_fail(diag, "VMF response cannot carry a payload");
 	assignments rebound = {};
-	const assignments *entries = &payload->entries;
+	const assignments *entries = payload ? &payload->entries : &rebound;
 	sp_status status = SP_OK;
-	/* Cached addresses borrow the layout they were bound against. */
-	if (payload->layout != in[0]) {
-		status = assign_tuple(set, payload->tuple, &rebound, diag);
+	if (payload && payload->layout && payload->layout != in[0])
+		return sp_fail(diag,
+			"VMF payload needs explicit layout rebinding");
+	if (payload && !payload->layout) {
+		status = assign_payload(in[0], payload->sources, &rebound,
+			diag);
 		entries = &rebound;
 	}
 	vmf_author_result *result = nullptr;
 	if (status == SP_OK) {
 		vmf_author_error failure = {};
-		code = vmf_author_encode(&options, &envelope, entries->fields,
-			entries->count, nullptr, 0, &result, &failure);
+		vmf_status code = vmf_author_workspace_encode(codec->writer,
+			&packet.envelope,
+			entries->fields, entries->count, entries->controls,
+			entries->control_count, &result, &failure);
 		if (code != VMF_OK)
-			status = sp_fail(diag, "VMF encode failed (%d)%s%.*s",
-				code, failure.index ? " at " : "",
-				failure.index ? static_cast<int>(
-							failure.index->key.size)
-					      : 0,
-				failure.index ? failure.index->key.data : "");
+			status = encode_error(diag, code, &failure);
 	}
+	if (status == SP_OK)
+		status = encode_report(entries, result, codec->strict, emit,
+			context, diag);
 	if (status == SP_OK)
 		status = sp_emit_owned(emit, context, 0,
 			sp_make_octets(vmf_author_result_data(result),
@@ -547,30 +959,8 @@ static sp_status encode(const sp_value *const *in, sp_emit emit, void *context,
 	return status;
 }
 
-static sp_status encode_c(void *, uint64_t, const sp_value *const *in, size_t,
-	sp_emit emit, void *context, sp_diagnostic *diag)
-{
-	return encode(in, emit, context, diag, VMF_ENVELOPE_C);
-}
-
-static sp_status encode_d(void *, uint64_t, const sp_value *const *in, size_t,
-	sp_emit emit, void *context, sp_diagnostic *diag)
-{
-	return encode(in, emit, context, diag, VMF_ENVELOPE_D);
-}
-
-struct decoded {
-	yyjson_mut_doc *doc;
-	yyjson_mut_val *root;
-	yyjson_mut_val *fields;
-	uint64_t occurrence[VMF_AUTHOR_ERROR_PATH_CAPACITY];
-	size_t depth;
-	uint8_t *chunk;
-	size_t size;
-	size_t bits;
-};
-
-static yyjson_mut_val *scalar(yyjson_mut_doc *doc, const vmf_event *event)
+static yyjson_mut_val *field_json(
+	yyjson_mut_doc *doc, const vmf_event *event)
 {
 	const vmf_field *value = &event->as.field.value;
 	switch (event->field_kind) {
@@ -584,167 +974,141 @@ static yyjson_mut_val *scalar(yyjson_mut_doc *doc, const vmf_event *event)
 		return yyjson_mut_uint(doc, value->enumeration.code);
 	case VMF_FIELD_SCALED:
 		return yyjson_mut_uint(doc, value->scaled.code);
-	default:
-		return nullptr;
-	}
-}
-
-static bool chunk_data(
-	decoded *out, const vmf_event *event, yyjson_mut_val **value)
-{
-	const vmf_field *field = &event->as.field.value;
-	const void *bytes;
-	size_t size;
-	bool last;
-	switch (event->field_kind) {
 	case VMF_FIELD_TEXT:
-		bytes = field->text.data;
-		size = field->text.size;
-		last = field->text.last;
-		break;
+		return yyjson_mut_strncpy(doc,
+			value->text.data ? value->text.data : "",
+			value->text.size);
 	case VMF_FIELD_OCTETS:
-		bytes = field->octets.data;
-		size = field->octets.size;
-		last = field->octets.last;
-		break;
-	case VMF_FIELD_BITS:
-		bytes = field->bits.data;
-		size = (field->bits.bit_count + 7) / 8;
-		last = field->bits.last;
-		out->bits += field->bits.bit_count;
-		break;
-	default:
-		return false;
+		return sp_hex(doc, value->octets.data, value->octets.size);
+	case VMF_FIELD_BITS: {
+		auto *bits = yyjson_mut_obj(doc);
+		size_t count = value->bits.bit_count;
+		bool ok = yyjson_mut_obj_add_val(doc, bits, "hex", sp_hex(doc,
+			value->bits.data, count / 8 + (count % 8 != 0))) &&
+			yyjson_mut_obj_add_uint(doc, bits, "count", count);
+		return ok ? bits : nullptr;
 	}
-	if (size) {
-		if (size > SP_VALUE_LIMIT - out->size)
-			return false;
-		auto *buffer = static_cast<uint8_t *>(
-			realloc(out->chunk, out->size + size));
-		if (!buffer)
-			return false;
-		out->chunk = buffer;
-		memcpy(buffer + out->size, bytes, size);
-		out->size += size;
 	}
-	if (!last)
-		return true;
-	yyjson_mut_doc *doc = out->doc;
-	if (event->field_kind == VMF_FIELD_TEXT) {
-		const char *text = reinterpret_cast<const char *>(out->chunk);
-		*value = yyjson_mut_strncpy(doc, text ? text : "", out->size);
-	} else if (event->field_kind == VMF_FIELD_OCTETS) {
-		*value = sp_hex(doc, out->chunk, out->size);
-	} else {
-		*value = yyjson_mut_obj(doc);
-		if (!yyjson_mut_obj_add_val(doc, *value, "hex",
-			    sp_hex(doc, out->chunk, out->size)) ||
-			!yyjson_mut_obj_add_uint(
-				doc, *value, "count", out->bits))
-			return false;
-	}
-	out->size = 0;
-	out->bits = 0;
-	return *value != nullptr;
+	return nullptr;
 }
 
-static bool decoded_field(decoded *out, const vmf_event *event)
+static bool add_field(yyjson_mut_doc *doc, yyjson_mut_val *fields,
+	const vmf_decoded_event *field)
 {
-	yyjson_mut_doc *doc = out->doc;
-	yyjson_mut_val *value = scalar(doc, event);
-	if (!value && !chunk_data(out, event, &value))
+	auto *entry = yyjson_mut_obj(doc);
+	auto *path = yyjson_mut_obj_add_arr(doc, entry, "occurrence");
+	if (!path)
 		return false;
-	if (!value)
-		return true;
-	yyjson_mut_val *entry = yyjson_mut_obj(doc);
-	yyjson_mut_val *path = yyjson_mut_obj_add_arr(doc, entry, "occurrence");
-	for (size_t i = 0; i < out->depth; ++i)
-		if (!yyjson_mut_arr_add_uint(doc, path, out->occurrence[i]))
+	for (size_t i = 0; i < field->path_count; ++i)
+		if (!yyjson_mut_arr_add_uint(doc, path,
+				field->path[i].occurrence))
 			return false;
-	return yyjson_mut_obj_add_val(doc, entry, "key",
-		       yyjson_mut_strncpy(doc, event->index->key.data,
-			       event->index->key.size)) &&
-	       yyjson_mut_obj_add_str(
-		       doc, entry, "type", field_type(event->field_kind)) &&
+	auto *value = field_json(doc, &field->event);
+	auto key = field->key;
+	return value && yyjson_mut_obj_add_val(doc, entry, "key",
+			yyjson_mut_strncpy(doc, key.data ? key.data : "",
+				key.size)) &&
+	       yyjson_mut_obj_add_str(doc, entry, "type",
+		       field_type(field->event.field_kind)) &&
 	       yyjson_mut_obj_add_val(doc, entry, "value", value) &&
-	       yyjson_mut_arr_append(out->fields, entry);
+	       yyjson_mut_arr_append(fields, entry);
 }
 
-static bool decoded_event(decoded *out, const vmf_event *event)
+static bool add_identity(yyjson_mut_doc *doc, yyjson_mut_val *root,
+	const vmf_message_id *key)
 {
-	if (event->scope.kind == VMF_SCOPE_REPEAT_BODY) {
-		if (event->kind == VMF_EVENT_GROUP_BEGIN) {
-			if (out->depth == SP_COUNT(out->occurrence))
-				return false;
-			out->occurrence[out->depth++] = event->occurrence;
-		} else if (event->kind == VMF_EVENT_GROUP_END && out->depth) {
-			--out->depth;
+	auto *id = yyjson_mut_obj_add_obj(doc, root, "identity");
+	return id &&
+	       yyjson_mut_obj_add_uint(doc, id, "area", key->functional_area) &&
+	       yyjson_mut_obj_add_uint(doc, id, "number",
+		       key->message_number) &&
+	       yyjson_mut_obj_add_uint(doc, id, "umf",
+		       key->user_message_format) &&
+	       (!key->subtype.present || yyjson_mut_obj_add_uint(doc, id,
+		       "subtype", key->subtype.value)) &&
+	       (!key->standard_version.present || yyjson_mut_obj_add_uint(doc,
+		       id, "version", key->standard_version.value));
+}
+
+static size_t report_field_bound(const vmf_decoded_event *entry)
+{
+	const vmf_field *field = &entry->event.as.field.value;
+	size_t size = 120 + entry->key.size * 6 + entry->path_count * 21;
+	switch (entry->event.field_kind) {
+	case VMF_FIELD_TEXT:
+		return size + field->text.size * 6;
+	case VMF_FIELD_OCTETS:
+		return size + field->octets.size * 2;
+	case VMF_FIELD_BITS:
+		return size + field->bits.bit_count / 4 + 2;
+	default:
+		return size;
+	}
+}
+
+static sp_status legacy_report(const vmf_decoded_pdu *decoded, sp_emit emit,
+	void *context, sp_diagnostic *diag)
+{
+	size_t count = 0;
+	const vmf_decoded_event *events =
+		vmf_decoded_pdu_events(decoded, &count);
+	const vmf_message_id *identity = nullptr;
+	size_t bytes = 200;
+	for (size_t i = 0; i < count; ++i) {
+		const auto *entry = &events[i];
+		if (entry->event.kind == VMF_EVENT_MESSAGE_BEGIN) {
+			if (identity)
+				return sp_fail(diag,
+					"Decode VMF expects one body");
+			identity = &entry->event.as.message.id;
+		}
+		if (entry->event.kind == VMF_EVENT_FIELD) {
+			size_t bound = report_field_bound(entry);
+			if (bound > SP_VALUE_LIMIT - bytes)
+				return sp_fail(diag,
+					"VMF decode report exceeds limit");
+			bytes += bound;
 		}
 	}
-	if (event->kind == VMF_EVENT_FIELD)
-		return decoded_field(out, event);
-	if (event->kind != VMF_EVENT_MESSAGE_BEGIN)
-		return true;
-	if (yyjson_mut_obj_get(out->root, "identity"))
-		return false;
-	auto *doc = out->doc;
-	yyjson_mut_val *id = yyjson_mut_obj_add_obj(doc, out->root, "identity");
-	const vmf_message_id *key = &event->as.message.id;
-	return yyjson_mut_obj_add_uint(doc, id, "area", key->functional_area) &&
-	       yyjson_mut_obj_add_uint(
-		       doc, id, "number", key->message_number) &&
-	       yyjson_mut_obj_add_uint(
-		       doc, id, "umf", key->user_message_format) &&
-	       (!key->subtype.present ||
-		       yyjson_mut_obj_add_uint(
-			       doc, id, "subtype", key->subtype.value)) &&
-	       (!key->standard_version.present ||
-		       yyjson_mut_obj_add_uint(doc, id, "version",
-			       key->standard_version.value));
+	if (!identity)
+		return sp_fail(diag, "Decode VMF expects a body");
+	yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
+	if (!doc)
+		return sp_fail(diag, "could not allocate VMF decode report");
+	auto *root = yyjson_mut_obj(doc);
+	yyjson_mut_doc_set_root(doc, root);
+	auto *fields = yyjson_mut_obj_add_arr(doc, root, "fields");
+	bool ok = fields && add_identity(doc, root, identity);
+	for (size_t i = 0; ok && i < count; ++i)
+		if (events[i].event.kind == VMF_EVENT_FIELD)
+			ok = add_field(doc, fields, &events[i]);
+	if (ok)
+		return sp_emit_owned(emit, context, 0, sp_json_from_mut(doc));
+	yyjson_mut_doc_free(doc);
+	return sp_fail(diag, "could not build VMF decode report");
 }
 
 static sp_status decode(void *state, uint64_t, const sp_value *const *in,
 	size_t, sp_emit emit, void *context, sp_diagnostic *diag)
 {
-	const auto *codec = static_cast<const decode_state *>(state);
-	const vmf_schema_set *set = layout_schema(in[0]);
-	if (!set)
-		return sp_fail(diag, "invalid VMF layout object");
-	vmf_options options = vmf_options_for_schemas(set);
-	options.profile = codec->profile;
+	auto *codec = static_cast<codec_state *>(state);
+	if (bind_codec(codec, in[0], false, diag) != SP_OK)
+		return SP_ERROR;
 	sp_span bytes = sp_get_span(in[1]);
-	vmf_decoder *reader = nullptr;
-	vmf_status code = vmf_decoder_create(&options, &reader, nullptr);
-	if (code == VMF_OK)
-		code = vmf_decoder_begin_pdu(reader);
-	decoded output = {};
-	output.doc = yyjson_mut_doc_new(nullptr);
-	output.root = output.doc ? yyjson_mut_obj(output.doc) : nullptr;
-	yyjson_mut_doc_set_root(output.doc, output.root);
-	output.fields =
-		yyjson_mut_obj_add_arr(output.doc, output.root, "fields");
-	vmf_input data = {bytes.data, bytes.size, 0, true};
-	while (code == VMF_OK && output.fields) {
-		vmf_event event = {};
-		code = vmf_decoder_next(reader, &data, &event);
-		if (code != VMF_OK)
-			break;
-		if (!decoded_event(&output, &event)) {
-			code = VMF_INVALID_ARGUMENT;
-			break;
-		}
-		if (event.kind == VMF_EVENT_PDU_END)
-			break;
-	}
-	free(output.chunk);
-	vmf_decoder_destroy(reader);
-	if (code == VMF_OK && output.fields && data.used == bytes.size &&
-		yyjson_mut_obj_get(output.root, "identity"))
-		return sp_emit_owned(
-			emit, context, 0, sp_json_from_mut(output.doc));
-	yyjson_mut_doc_free(output.doc);
-	return sp_fail(
-		diag, "VMF decode failed (%d) at byte %zu", code, data.used);
+	vmf_decode_limits limits = vmf_decode_default_limits();
+	limits.max_working_bytes = SP_VALUE_LIMIT;
+	vmf_decoded_pdu *decoded = nullptr;
+	vmf_decode_error error = {};
+	vmf_status code = vmf_decode_pdu(codec->reader, bytes.data, bytes.size,
+		&limits, &decoded, &error);
+	if (code != VMF_OK)
+		return sp_fail(diag, "VMF decode %s at byte %zu (bit %llu)",
+			error.trailing_input ? "trailing input" :
+					      vmf_status_string(code),
+			error.consumed, (unsigned long long)error.codec.offset);
+	sp_status status = legacy_report(decoded, emit, context, diag);
+	vmf_decoded_pdu_destroy(decoded);
+	return status;
 }
 
 static const sp_setting layout_settings[] = {{"message_number", "text", 1},
@@ -758,21 +1122,58 @@ static const sp_setting profile[] = {{"profile", "text", 1}};
 static const sp_port layout[] = {{"layout", "layout", 0}};
 static const sp_port field[] = {{"field", "field", 0}};
 static const sp_port payload[] = {{"payload", "payload", 0}};
-static const sp_port data[] = {{"data", "octets", 0}};
+static const sp_port encoded[] = {{"data", "octets", 0}, {"report", "json", 0}};
 static const sp_port json[] = {{"value", "json", 0}};
 static const sp_port generic_value[] = {{"value", "$type", SP_OPTIONAL}};
-static const sp_port bool_value[] = {{"value", "bool", SP_OPTIONAL}};
-static const sp_port u64_value[] = {{"value", "u64", SP_OPTIONAL}};
-static const sp_port i64_value[] = {{"value", "i64", SP_OPTIONAL}};
-static const sp_port text_value[] = {{"value", "text", SP_OPTIONAL}};
-static const sp_port bits_value[] = {{"value", "bits", SP_OPTIONAL}};
-static const sp_port octets_value[] = {{"value", "octets", SP_OPTIONAL}};
+static const sp_port bool_value[] = {{"value", "bool", SP_OPTIONAL},
+	{"occurrence", "u64[]", SP_OPTIONAL},
+	{"layout", "layout", SP_OPTIONAL}};
+static const sp_port bool_batch[] = {{"values", "bool[]", 0},
+	{"occurrences", "u64[][]", 0}};
+static const sp_port u64_value[] = {{"value", "u64", SP_OPTIONAL},
+	{"occurrence", "u64[]", SP_OPTIONAL},
+	{"layout", "layout", SP_OPTIONAL}};
+static const sp_port u64_batch[] = {{"values", "u64[]", 0},
+	{"occurrences", "u64[][]", 0}};
+static const sp_port i64_value[] = {{"value", "i64", SP_OPTIONAL},
+	{"occurrence", "u64[]", SP_OPTIONAL},
+	{"layout", "layout", SP_OPTIONAL}};
+static const sp_port i64_batch[] = {{"values", "i64[]", 0},
+	{"occurrences", "u64[][]", 0}};
+static const sp_port text_value[] = {{"value", "text", SP_OPTIONAL},
+	{"occurrence", "u64[]", SP_OPTIONAL},
+	{"layout", "layout", SP_OPTIONAL}};
+static const sp_port text_batch[] = {{"values", "text[]", 0},
+	{"occurrences", "u64[][]", 0}};
+static const sp_port bits_value[] = {{"value", "bits", SP_OPTIONAL},
+	{"occurrence", "u64[]", SP_OPTIONAL},
+	{"layout", "layout", SP_OPTIONAL}};
+static const sp_port bits_batch[] = {{"values", "bits[]", 0},
+	{"occurrences", "u64[][]", 0}};
+static const sp_port octets_value[] = {{"value", "octets", SP_OPTIONAL},
+	{"occurrence", "u64[]", SP_OPTIONAL},
+	{"layout", "layout", SP_OPTIONAL}};
+static const sp_port octets_batch[] = {{"values", "octets[]", 0},
+	{"occurrences", "u64[][]", 0}};
 static const sp_port assembly[] = {
-	{"layout", "layout", 0}, {"fields", "tuple", 0}};
+	{"layout", "layout", 0}, {"fields", "tuple", SP_OPTIONAL},
+	{"field_array", "field[]", SP_OPTIONAL},
+	{"controls", "vmf.control[]", SP_OPTIONAL}};
 static const sp_port encode_in[] = {
+	{"layout", "layout", 0}, {"payload", "payload", SP_OPTIONAL},
+	{"header", "vmf.header", SP_OPTIONAL}};
+static const sp_port rebind_in[] = {
 	{"layout", "layout", 0}, {"payload", "payload", 0}};
 static const sp_port decode_in[] = {
 	{"layout", "layout", 0}, {"data", "octets", 0}};
+static const sp_port batch_out[] = {{"fields", "field[]", 0}};
+static const sp_port controls_out[] = {{"control", "vmf.control", 0}};
+static const sp_port group_presence[] = {{"value", "bool", SP_OPTIONAL},
+	{"occurrence", "u64[]", SP_OPTIONAL}};
+static const sp_port repeat_count[] = {{"value", "u64", SP_OPTIONAL},
+	{"occurrence", "u64[]", SP_OPTIONAL}};
+static const sp_setting batch_settings[] = {{"key", "text", 1}};
+static const sp_setting encode_settings[] = {{"unused_fields", "text", 0}};
 static const sp_action actions[] = {
 	{"vmf.layout", "VMF Layout", nullptr, 0, layout, 1, layout_settings,
 		SP_COUNT(layout_settings), SP_STARTUP, layout_prepare, nullptr,
@@ -780,37 +1181,74 @@ static const sp_action actions[] = {
 	{"vmf.field", "VMF Field", generic_value, 1, field, 1,
 		legacy_field_settings, SP_COUNT(legacy_field_settings), 0,
 		field_prepare, nullptr, field_value, field_destroy},
-	{"vmf.field.bool", "Boolean Field", bool_value, 1, field, 1,
-		field_settings, SP_COUNT(field_settings), 0, field_prepare,
-		nullptr, field_value, field_destroy},
-	{"vmf.field.u64", "Unsigned Integer Field", u64_value, 1, field, 1,
-		field_settings, SP_COUNT(field_settings), 0, field_prepare,
-		nullptr, field_value, field_destroy},
-	{"vmf.field.i64", "Signed Integer Field", i64_value, 1, field, 1,
-		field_settings, SP_COUNT(field_settings), 0, field_prepare,
-		nullptr, field_value, field_destroy},
-	{"vmf.field.text", "Text Field", text_value, 1, field, 1,
-		field_settings, SP_COUNT(field_settings), 0, field_prepare,
-		nullptr, field_value, field_destroy},
-	{"vmf.field.bits", "Bit Field", bits_value, 1, field, 1,
-		field_settings, SP_COUNT(field_settings), 0, field_prepare,
-		nullptr, field_value, field_destroy},
-	{"vmf.field.octets", "Octet Field", octets_value, 1, field, 1,
-		field_settings, SP_COUNT(field_settings), 0, field_prepare,
-		nullptr, field_value, field_destroy},
-	{"vmf.payload", "Assemble VMF payload", assembly, 2, payload, 1,
-		nullptr, 0, 0, codec_prepare, nullptr, assemble, nullptr},
-	{"vmf.encode-c", "Encode VMF C", encode_in, 2, data, 1, nullptr, 0, 0,
-		codec_prepare, nullptr, encode_c, nullptr},
-	{"vmf.encode-d", "Encode VMF D", encode_in, 2, data, 1, nullptr, 0, 0,
-		codec_prepare, nullptr, encode_d, nullptr},
+	{"vmf.field.bool", "Boolean Field", bool_value,
+		SP_COUNT(bool_value), field, 1, field_settings,
+		SP_COUNT(field_settings), 0, prepare_bool, nullptr,
+		field_value, field_destroy},
+	{"vmf.fields.bool", "Boolean Field Batch", bool_batch, 2, batch_out, 1,
+		batch_settings, 1, 0, field_prepare, nullptr, field_batch,
+		field_destroy},
+	{"vmf.field.u64", "Unsigned Integer Field", u64_value,
+		SP_COUNT(u64_value), field, 1, field_settings,
+		SP_COUNT(field_settings), 0, prepare_u64, nullptr,
+		field_value, field_destroy},
+	{"vmf.fields.u64", "Unsigned Integer Field Batch", u64_batch,
+		2, batch_out, 1, batch_settings, 1, 0,
+		field_prepare, nullptr, field_batch, field_destroy},
+	{"vmf.field.i64", "Signed Integer Field", i64_value,
+		SP_COUNT(i64_value), field, 1, field_settings,
+		SP_COUNT(field_settings), 0, prepare_i64, nullptr,
+		field_value, field_destroy},
+	{"vmf.fields.i64", "Signed Integer Field Batch", i64_batch,
+		2, batch_out, 1, batch_settings, 1, 0,
+		field_prepare, nullptr, field_batch, field_destroy},
+	{"vmf.field.text", "Text Field", text_value,
+		SP_COUNT(text_value), field, 1, field_settings,
+		SP_COUNT(field_settings), 0, prepare_text, nullptr,
+		field_value, field_destroy},
+	{"vmf.fields.text", "Text Field Batch", text_batch, 2, batch_out, 1,
+		batch_settings, 1, 0, field_prepare, nullptr, field_batch,
+		field_destroy},
+	{"vmf.field.bits", "Bit Field", bits_value,
+		SP_COUNT(bits_value), field, 1, field_settings,
+		SP_COUNT(field_settings), 0, prepare_bits, nullptr,
+		field_value, field_destroy},
+	{"vmf.fields.bits", "Bit Field Batch", bits_batch, 2, batch_out, 1,
+		batch_settings, 1, 0, field_prepare, nullptr, field_batch,
+		field_destroy},
+	{"vmf.field.octets", "Octet Field", octets_value,
+		SP_COUNT(octets_value), field, 1, field_settings,
+		SP_COUNT(field_settings), 0, prepare_octets, nullptr,
+		field_value, field_destroy},
+	{"vmf.fields.octets", "Octet Field Batch", octets_batch,
+		2, batch_out, 1, batch_settings, 1, 0,
+		field_prepare, nullptr, field_batch, field_destroy},
+	{"vmf.group-presence", "VMF Group Presence", group_presence, 2,
+		controls_out, 1, field_settings, SP_COUNT(field_settings), 0,
+		field_prepare, nullptr, control_value, field_destroy},
+	{"vmf.repeat-count", "VMF Recurrence Count", repeat_count, 2,
+		controls_out, 1, field_settings, SP_COUNT(field_settings), 0,
+		field_prepare, nullptr, control_value, field_destroy},
+	{"vmf.payload", "Assemble VMF payload", assembly, SP_COUNT(assembly),
+		payload, 1, nullptr, 0, 0, codec_prepare, nullptr, assemble,
+		nullptr},
+	{"vmf.rebind", "Rebind VMF Payload", rebind_in, 2, payload, 1, nullptr,
+		0, 0, codec_prepare, nullptr, rebind_payload, nullptr},
+	{"vmf.encode-c", "Encode VMF C", encode_in, SP_COUNT(encode_in),
+		encoded, SP_COUNT(encoded), encode_settings, 1, 0,
+		encode_c_prepare, nullptr, encode, destroy_codec},
+	{"vmf.encode-d", "Encode VMF D", encode_in, SP_COUNT(encode_in),
+		encoded, SP_COUNT(encoded), encode_settings, 1, 0,
+		encode_d_prepare, nullptr, encode, destroy_codec},
 	{"vmf.decode", "Decode VMF", decode_in, 2, json, 1, profile, 1, 0,
-		decode_prepare, nullptr, decode, free}};
+		decode_prepare, nullptr, decode, destroy_codec}};
 
 bool sp_vmf_requires_layout(const sp_action *action)
 {
 	return action->prepare == codec_prepare ||
-	       action->prepare == decode_prepare;
+	       action->prepare == decode_prepare ||
+	       action->prepare == encode_c_prepare ||
+	       action->prepare == encode_d_prepare;
 }
 
 sp_status sp_vmf_register(const sp_host_v3 *host)
@@ -818,9 +1256,14 @@ sp_status sp_vmf_register(const sp_host_v3 *host)
 	if (!host || host->abi_version != SP_ABI_V3 || !host->add_type)
 		return SP_ERROR;
 	const sp_type_descriptor *const types[] = {
-		&layout_type, &field_type_descriptor, &payload_type};
+		&layout_type, &field_type_descriptor, &payload_type,
+		&control_type};
 	for (const sp_type_descriptor *type : types)
 		if (host->add_type(host->context, type) != SP_OK)
 			return SP_ERROR;
-	return sp_register(host, actions, SP_COUNT(actions));
+	sp_status status = sp_vmf_header_register(host);
+	if (status == SP_OK)
+		status = sp_vmf_decode_register(host);
+	return status == SP_OK ? sp_register(host, actions, SP_COUNT(actions)) :
+				 status;
 }

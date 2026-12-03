@@ -27,7 +27,8 @@ const decimalInteger = /^-?\d+$/;
 const numericType = type => type === "f64" || Object.hasOwn(integerBounds, type);
 const groups = {core: "Logic", array: "Arrays", file: "Files", udp: "UDP",
 	multicast: "Multicast", tak: "TAK", cot: "CoT", xml: "XML", json: "JSON",
-	vmf: "VMF", "vmf.field": "VMF Fields", call: "Pipelines", record: "Records"};
+	vmf: "VMF", "vmf.field": "VMF Fields", "vmf.fields": "VMF Field Batches",
+	call: "Pipelines", record: "Records"};
 const actions = new Map();
 const cards = new Map();
 const parameterAnchors = new Map();
@@ -141,7 +142,8 @@ function refreshPalette() {
 				available.push({name: "call." + name, label: "Call " + name, call: name});
 	}
 	for (const action of available) {
-		const group = action.name.startsWith("vmf.field.") ? "vmf.field" : groupOf(action.name);
+		const group = action.name.startsWith("vmf.field.") ? "vmf.field" :
+			action.name.startsWith("vmf.fields.") ? "vmf.fields" : groupOf(action.name);
 		const heading = groups[group] || group;
 		if (!(`${action.label} ${action.name} ${heading}`.toLowerCase().includes(search))) continue;
 		if (!sections.has(group)) {
@@ -384,7 +386,7 @@ function readNumber(type, text) {
 	return parse(String(integer));
 }
 
-function occurrenceInput(parent, title, key, value, change) {
+function occurrenceInput(parent, title, key, value, change, levels = []) {
 	const group = element("fieldset", undefined, "number-array");
 	group.append(element("legend", title));
 	const items = Array.isArray(value) ? value.slice() : [];
@@ -392,10 +394,16 @@ function occurrenceInput(parent, title, key, value, change) {
 	items.forEach((item, index) => {
 		const row = element("div", undefined, "number-array-item");
 		const label = `${title} item ${index + 1}`;
-		field(row, label, `${key}.${index}`, "u64", item, next => {
+		const input = field(row, label, `${key}.${index}`, "u64", item, next => {
 			items[index] = next;
 			change(items.slice());
 		}, true);
+		if (levels[index]) {
+			const level = levels[index];
+			input.setAttribute("aria-description", level.label);
+			if (level.maximum > 0n) input.max = String(level.maximum - 1n);
+			row.prepend(element("span", level.label));
+		}
 		row.append(button("Remove", () => {
 			for (let i = index; i < items.length; ++i) {
 				const next = drafts.get(`${key}.${i + 1}`);
@@ -475,9 +483,121 @@ function setEntry(target, key, value) {
 	else Object.defineProperty(target, key, {value, enumerable: true, configurable: true, writable: true});
 }
 
+function vmfLayoutEntries(elements) {
+	const entries = [];
+	function visit(node, ancestors, levels) {
+		if (Array.isArray(node)) {
+			for (const child of node) visit(child, ancestors, levels);
+		} else if (node && typeof node === "object") {
+			const kind = ["optional", "repeat", "recurrence"].find(name => Object.hasOwn(node, name)) || "field";
+			entries.push({node, kind, ancestors, levels});
+			if (kind === "optional") visit(node.optional, [...ancestors, node], levels);
+			if (kind === "repeat" || kind === "recurrence") {
+				const repeat = node[kind];
+				if (!repeat || typeof repeat !== "object") return;
+				const value = repeat.count ?? repeat.maximum;
+				const count = pretty(value);
+				const maximum = count && decimalInteger.test(count) ? BigInt(count) : 0n;
+				const label = node.key || `Repeat level ${levels.length + 1}`;
+				visit(repeat.body, [...ancestors, node], [...levels, {label, maximum}]);
+			}
+		}
+	}
+	visit(elements, [], []);
+	return entries;
+}
+
+function vmfLayoutFor(card) {
+	const binding = card.inputs?.layout;
+	const producer = binding?.node ? cardById(binding.node) : undefined;
+	if (producer?.action === "vmf.layout") return producer.settings?.elements;
+	const literal = binding?.type === "layout" ? binding : producer?.inputs?.value;
+	if (literal?.type === "layout") return literal.value?.messages?.[0]?.elements;
+	if (binding) return undefined;
+	const layouts = nodes().filter(node => node.action === "vmf.layout");
+	return layouts.length === 1 ? layouts[0].settings?.elements : undefined;
+}
+
+function vmfAddressChoices(card) {
+	const kind = card.action === "vmf.group-presence" ? "optional" :
+		card.action === "vmf.repeat-count" ? "recurrence" : "field";
+	const type = ["vmf.field", "vmf.select-field"].includes(card.action) ? card.settings.type :
+		card.action.split(".").pop();
+	return vmfLayoutEntries(vmfLayoutFor(card)).filter(({node, kind: entry}) => {
+		if (entry !== kind || typeof node.key !== "string" || !node.key) return false;
+		if (kind !== "field") return true;
+		const wire = node.type || "unsigned";
+		const actual = node.scale || wire === "unsigned" || wire === "enum" ? "u64" :
+			["twos_complement", "ones_complement", "sign_magnitude"].includes(wire) ? "i64" :
+			wire === "literal" ? "text" : wire;
+		return !type || type === actual;
+	});
+}
+
+function vmfAddressCard(card) {
+	return card?.action && (card.action === "vmf.field" || card.action.startsWith("vmf.field.") ||
+		card.action.startsWith("vmf.fields.") ||
+		["vmf.group-presence", "vmf.repeat-count", "vmf.select-field"].includes(card.action));
+}
+
+function vmfOccurrenceLevels(card) {
+	return vmfAddressChoices(card).find(({node}) => node.key === card.settings.key)?.levels;
+}
+
+function suggestedText(parent, label, key, value, change, choices) {
+	const input = field(parent, label, key, "text", value, change);
+	const list = element("datalist");
+	list.id = "suggestions-" + key;
+	input.setAttribute("list", list.id);
+	const refresh = () => {
+		list.replaceChildren();
+		for (const name of choices()) {
+			const option = element("option");
+			option.value = name;
+			list.append(option);
+		}
+	};
+	input.addEventListener("focus", refresh);
+	refresh();
+	parent.append(list);
+	return input;
+}
+
+function vmfDependencyChoices(card, consumer) {
+	const entries = vmfLayoutEntries(card.settings.elements);
+	const use = entries.findIndex(entry => entry.node === consumer);
+	if (use < 0) return [];
+	const {ancestors} = entries[use];
+	return entries.slice(0, use).filter(entry => entry.kind === "field" &&
+		entry.node.key && !entry.node.when && !entry.node.scale &&
+		["unsigned", "bool", "enum"].includes(entry.node.type || "unsigned") &&
+		entry.ancestors.every((scope, i) => scope === ancestors[i]))
+		.map(({node}) => node.key);
+}
+
 function addSetting(form, card, setting) {
 	const key = setting.name;
 	const value = card.settings[key];
+	if (key === "precedence" && card.action === "vmf.header") {
+		const meanings = [["routine", "Routine"], ["priority", "Priority"], ["immediate", "Immediate"],
+			["flash", "Flash"], ["emergency-command", "Emergency command (B/C)"],
+			["flash-override", "Flash override (D/D1)"], ["critic-ecp", "CRITIC/ECP (D/D1)"]];
+		const placeholder = Object.hasOwn(card.settings, "raw_precedence") ?
+			"Use raw wire code" : "Routine (default)";
+		picker(form, key, [["", placeholder], ...meanings], value || "", next => {
+			setEntry(card.settings, key, next || undefined);
+			delete card.settings.raw_precedence;
+			drafts.delete(draftKey(card.id + ".settings.raw_precedence"));
+			edit();
+			render();
+		});
+		return;
+	}
+	if (key === "unused_fields") {
+		picker(form, key, [["report", "Report"], ["error", "Reject PDU"]], value || "report",
+			next => { setEntry(card.settings, key, next); edit(); });
+		return;
+	}
 	if (key === "field" && card.action === "record.get") {
 		const keys = Object.keys(members(card.settings.type) || {});
 		picker(form, key, [["", "Choose a field"], ...keys.map(name => [name, name])],
@@ -486,8 +606,9 @@ function addSetting(form, card, setting) {
 	}
 	if (key === "type") {
 		const recordOnly = card.action === "record.make" || card.action === "record.get";
+		const vmfField = card.action === "vmf.select-field" || card.action === "vmf.field";
 		const types = recordOnly ? Object.keys(records()).map(name => `record<${name}>`) :
-			typeChoices(value);
+			vmfField ? primitiveTypes.filter(type => type !== "f64") : typeChoices(value);
 
 		picker(form, key, [["", "Choose a type"], ...types.map(type => [type, type])], value || "",
 			next => {
@@ -498,15 +619,34 @@ function addSetting(form, card, setting) {
 		return;
 	}
 	if (key === "protocol" || key === "profile") {
-		const choices = key === "protocol" ? ["xml-only", "protobuf-only", "negotiated"] : ["C", "D"];
+		const extended = ["vmf.inspect-envelope", "vmf.decode-pdu"].includes(card.action);
+		const choices = key === "protocol" ? ["xml-only", "protobuf-only", "negotiated"] :
+			extended ? ["B", "C", "D", "D1"] : ["C", "D"];
 		picker(form, key, [["", "Choose"], ...choices.map(type => [type, type])], value || "",
 			next => { setEntry(card.settings, key, next || undefined); edit(); });
 		return;
 	}
 	const draft = draftKey(card.id + ".settings." + key);
 	const change = next => setEntry(card.settings, key, next);
+	if (key === "key" && vmfAddressCard(card)) {
+		suggestedText(form, key, draft, value, change,
+			() => vmfAddressChoices(card).map(({node}) => node.key));
+		return;
+	}
+	if (key === "raw_precedence" && card.action === "vmf.header") {
+		field(form, key, draft, setting.type, value, next => {
+			change(next);
+			if (next !== undefined) delete card.settings.precedence;
+			const pick = form.querySelector("select[aria-label=precedence]");
+			pick.value = card.settings.precedence || "";
+			pick.options[0].textContent = next !== undefined ?
+				"Use raw wire code" : "Routine (default)";
+		}, false).max = "7";
+		return;
+	}
 	if (key === "occurrence" && setting.type === "u64[]") {
-		occurrenceInput(form, key, draft, value, change);
+		occurrenceInput(form, key, draft, value, change,
+			vmfAddressCard(card) ? vmfOccurrenceLevels(card) : []);
 		return;
 	}
 	const input = field(form, key, draft, setting.type, value, change);
@@ -576,8 +716,12 @@ function bindingRow(container, port, binding, change, card) {
 					edit(); render();
 				});
 		}
-		field(row, `${port.name} literal`, key,
-			binding.type, binding.value, next => setEntry(binding, "value", next));
+		const changeLiteral = next => setEntry(binding, "value", next);
+		if (port.name === "occurrence" && binding.type === "u64[]" && vmfAddressCard(card))
+			occurrenceInput(row, `${port.name} literal`, key, binding.value, changeLiteral,
+				vmfOccurrenceLevels(card));
+		else
+			field(row, `${port.name} literal`, key, binding.type, binding.value, changeLiteral);
 	}
 	container.append(row);
 	return row;
@@ -629,7 +773,8 @@ function layoutFields(parent, card, values, prefix) {
 		const options = element("div", undefined, "layout-tools");
 		options.append(button("Wrap optional", () => wrap({optional: value})),
 			button("Wrap fixed repeat", () => wrap({repeat: {count: 1, body: value}})),
-			button("Wrap counted repeat", () => wrap({repeat: {count_from: "", maximum: 1, body: value}})));
+			button("Wrap counted repeat", () => wrap({repeat: {count_from: "", maximum: 1, body: value}})),
+			button("Wrap indicator recurrence", () => wrap({recurrence: {maximum: 1, body: value}})));
 		row.append(options);
 		layoutElement(row, card, value, id, wrap);
 		parent.append(row);
@@ -651,40 +796,98 @@ function layoutElement(parent, card, value, path, replace) {
 	if (Object.hasOwn(value, "optional")) {
 		body.append(element("h4", "Optional"),
 			button("Unwrap optional", () => replace(value.optional)));
+		const optional = value.optional;
+		if (Array.isArray(optional) || Object.hasOwn(value, "key") ||
+			(optional && typeof optional === "object" &&
+			["repeat", "recurrence", "optional"].some(key => Object.hasOwn(optional, key))))
+			field(body, "Group key", path + ".key", "text", value.key,
+				next => setEntry(value, "key", next || undefined));
 		layoutElement(body, card, value.optional, path + ".optional",
 			next => { value.optional = next; edit(); render(); });
 		return;
 	}
-	if (value.repeat && typeof value.repeat === "object") {
-		const repeat = value.repeat;
-		body.append(element("h4", "Repeat"), button("Unwrap repeat", () => replace(repeat.body)));
+	const wrapper = value.recurrence && typeof value.recurrence === "object" ?
+		"recurrence" : "repeat";
+	const repeat = value[wrapper];
+	if (repeat && typeof repeat === "object") {
+		const recurrence = wrapper === "recurrence";
+		const title = recurrence ? "Indicator recurrence" : "Repeat";
+		body.append(element("h4", title),
+			button(recurrence ? "Unwrap recurrence" : "Unwrap repeat", () => replace(repeat.body)));
+		field(body, "Repeat key", path + ".key", "text", value.key,
+			next => setEntry(value, "key", next || undefined));
 		const fixed = Object.hasOwn(repeat, "count");
-		for (const key of fixed ? ["count"] : ["count_from", "maximum", "minimum", "bias"]) {
-			field(body, key, path + ".repeat." + key,
-				key === "count_from" ? "text" : key === "bias" ? "i64" : "u64",
+		const keys = recurrence ? ["maximum"] : fixed ? ["count"] :
+			["count_from", "maximum", "minimum", "bias"];
+		for (const key of keys) {
+			if (key === "count_from") {
+				suggestedText(body, key, path + "." + wrapper + "." + key, repeat[key],
+					next => setEntry(repeat, key, next || undefined),
+					() => vmfDependencyChoices(card, value));
+				continue;
+			}
+			field(body, key, path + "." + wrapper + "." + key,
+				key === "bias" ? "i64" : "u64",
 				repeat[key], next => setEntry(repeat, key, next));
 		}
-		layoutElement(body, card, repeat.body, path + ".repeat.body",
+		layoutElement(body, card, repeat.body, path + "." + wrapper + ".body",
 			next => { repeat.body = next; edit(); render(); });
 		return;
 	}
-	if (Object.hasOwn(value, "recurrence")) {
+	if (Object.hasOwn(value, "recurrence") || Object.hasOwn(value, "repeat")) {
 		field(body, "Element JSON", path, "json", value, replace);
 		return;
 	}
 	const types = ["unsigned", "bool", "twos_complement", "ones_complement", "sign_magnitude",
 		"enum", "bits", "octets", "text", "literal"];
 	field(body, "Field key", path + ".key", "text", value.key, next => { value.key = next; });
+	const variableTypes = ["text", "bits", "octets"];
+	const literalEncodings = ["default", "ascii_7"];
 	picker(body, "Wire type", types.map(type => [type, type]), value.type || "unsigned",
-		next => { value.type = next; if (next === "bool") value.number_of_bits = 1; edit(); render(); });
-	field(body, "Width in bits", path + ".number_of_bits", "u64", value.number_of_bits,
+		next => {
+			value.type = next;
+			if (next === "bool") {
+				value.number_of_bits = 1;
+				drafts.delete(path + ".number_of_bits");
+			}
+			if (next !== "text" && (next !== "literal" || !literalEncodings.includes(value.text_encoding)))
+				delete value.text_encoding;
+			if (!variableTypes.includes(next)) {
+				delete value.length_from;
+				delete value.length_bias;
+				drafts.delete(path + ".length_bias");
+			}
+			edit();
+			render();
+		});
+	const width = field(body, "Width in bits", path + ".number_of_bits", "u64", value.number_of_bits,
 		next => setEntry(value, "number_of_bits", next));
-	if (value.type === "text" || value.type === "literal")
-		picker(body, "Text encoding", ["default", "ascii_7", "ascii_8", "latin_1", "utf_8"].map(type => [type, type]),
-			value.text_encoding || "default", next => { value.text_encoding = next; edit(); });
-	if (["text", "bits", "octets"].includes(value.type))
-		field(body, "Length field key", path + ".length_from", "text", value.length_from,
-			next => setEntry(value, "length_from", next || undefined));
+	const textStep = () => value.text_encoding && !literalEncodings.includes(value.text_encoding) ? "8" : "7";
+	if (value.type === "text" || value.type === "literal") {
+		const encodings = value.type === "literal" ? literalEncodings :
+			[...literalEncodings, "ascii_8", "latin_1", "utf_8"];
+		width.step = textStep();
+		picker(body, "Text encoding", encodings.map(type => [type, type]),
+			value.text_encoding || "default", next => {
+				value.text_encoding = next;
+				width.step = textStep();
+				edit();
+			});
+	} else if (value.type === "octets") width.step = "8";
+	if (variableTypes.includes(value.type)) {
+		const units = value.type === "text" ? "wire code units" : value.type;
+		const key = suggestedText(body, "Length field key", path + ".length_from", value.length_from,
+			next => {
+				setEntry(value, "length_from", next || undefined);
+				if (!next) delete value.length_bias;
+				bias.disabled = !next;
+				if (!next) bias.value = "";
+			}, () => vmfDependencyChoices(card, value));
+		key.setAttribute("aria-description", `Length in ${units}`);
+		const bias = field(body, "Length bias", path + ".length_bias", "i64",
+			value.length_bias, next => setEntry(value, "length_bias", next));
+		bias.disabled = !value.length_from;
+	}
 }
 
 function typeChoices(current, all = false) {

@@ -183,6 +183,13 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await second.getByLabel("Field key").fill("note");
 		await second.getByLabel("Wire type").selectOption("text");
 		await second.getByLabel("Text encoding").selectOption("ascii_8");
+		await second.getByLabel("Wire type").selectOption("literal");
+		await expect(second.getByLabel("Text encoding").locator("option"))
+			.toHaveText(["default", "ascii_7"]);
+		await second.getByLabel("Wire type").selectOption("text");
+		await expect(second.getByLabel("Text encoding")).toHaveValue("default");
+		await second.getByLabel("Text encoding").selectOption("ascii_8");
+		await expect(second.locator("datalist option")).toHaveAttribute("value", "code");
 		await second.getByLabel("Width in bits").fill("24");
 		await second.getByRole("button", {name: "Wrap optional", exact: true}).click();
 		await expect(second.getByRole("heading", {name: "Optional"})).toBeVisible();
@@ -191,8 +198,9 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await third.getByLabel("Field key").fill("flag");
 		await third.getByLabel("Wire type").selectOption("bits");
 		await third.getByLabel("Width in bits").fill("5");
-		await third.getByRole("button", {name: "Wrap fixed repeat", exact: true}).click();
-		await third.getByRole("spinbutton", {name: "count", exact: true}).fill("2");
+		await third.getByRole("button", {name: "Wrap indicator recurrence", exact: true}).click();
+		await third.getByLabel("Repeat key", {exact: true}).fill("flags");
+		await third.getByRole("spinbutton", {name: "maximum", exact: true}).fill("2");
 
 		const numberPath = await add("Select XPath");
 		await setting("expression", "/event/detail/sample/@code");
@@ -211,11 +219,13 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await expect(binding).toHaveValue(JSON.stringify(ref(numberPath, "text")));
 		await expect(binding.locator("option:checked")).toContainText("Extract code");
 		const field = await add("Unsigned Integer Field");
+		await expect(config.locator("datalist option")).toHaveAttribute("value", "code");
 		await setting("key", "code");
 		await expect(config.getByLabel("type", {exact: true})).toHaveCount(0);
 		await expect(config.getByLabel("value binding", {exact: true}).locator("option"))
 			.toHaveText(["Unbound", "Typed literal", `${cast} → value (u64)`]);
 		await connect("value", cast, "value");
+		await connect("layout", layout, "layout");
 		const optionalPath = await add("Select XPath");
 		await setting("expression", "/event/detail/sample/@note");
 		await connect("xml", valid, "xml");
@@ -229,6 +239,8 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 			const append = config.getByRole("button", {name: "Add occurrence item", exact: true});
 			await append.click();
 			await config.getByRole("spinbutton", {name: "occurrence item 1", exact: true}).fill(String(index));
+			await expect(config.getByRole("spinbutton", {name: "occurrence item 1", exact: true}))
+				.toHaveAttribute("aria-description", "flags");
 			if (index === 1) {
 				await append.click();
 				await config.getByRole("button", {name: "Remove occurrence item 2", exact: true}).click();
@@ -246,15 +258,29 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 			await config.getByRole("button", {name: "Add item input"}).click();
 			await connect("item." + (index + 2), id, "field");
 		}
+		const count = await add("VMF Recurrence Count");
+		await expect(config.locator("datalist option")).toHaveAttribute("value", "flags");
+		await setting("key", "flags");
+		await choose("value binding", "literal");
+		await setting("value literal", 2);
+		const controls = await add("Build array");
+		await choose("type", "vmf.control");
+		await config.getByRole("button", {name: "Add item input"}).click();
+		await connect("item.0", count, "control");
 		const payload = await add("Assemble VMF payload");
 		await connect("layout", layout, "layout");
 		await connect("fields", join, "values");
+		await connect("controls", controls, "array");
+		const header = await add("VMF Header");
+		await choose("precedence", "priority");
 		const c = await add("Encode VMF C");
 		await connect("layout", layout, "layout");
 		await connect("payload", payload, "payload");
+		await connect("header", header, "header");
 		const d = await add("Encode VMF D");
 		await connect("layout", layout, "layout");
 		await connect("payload", payload, "payload");
+		await connect("header", header, "header");
 		for (const [encoding, socket] of [[c, sinkC], [d, sinkD]]) {
 			await add("Send UDP");
 			await setting("address", host);
@@ -301,6 +327,10 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		expect(saved.nodes.find(card => card.id === legacyField.id)).toEqual({...legacyField, inputs: {}});
 		expect(saved.nodes.find(card => card.id === field)).toMatchObject({
 			action: "vmf.field.u64", settings: {key: "code"},
+		});
+		expect(saved.nodes.find(card => card.id === header).settings.precedence).toBe("priority");
+		expect(saved.nodes.find(card => card.id === layout).settings.elements[2]).toEqual({
+			key: "flags", recurrence: {maximum: 2, body: {key: "flag", type: "bits", number_of_bits: 5}},
 		});
 		expect(saved.nodes.find(card => card.id === numberPath)).toMatchObject({
 			action: "xml.xpath", label: "Extract code", inputs: {xml: ref(valid, "xml")},

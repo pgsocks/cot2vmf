@@ -79,7 +79,7 @@ example, these are layout settings for a synthetic test message.
   "message_standard": "MIL-STD-6017B",
   "elements": [
     {"key":"count","number_of_bits":3},
-    {"repeat":{"count_from":"count","maximum":4,
+    {"key":"samples","repeat":{"count_from":"count","maximum":4,
       "body":{"key":"sample","number_of_bits":8}}},
     {"optional":[{"key":"label","type":"text","text_encoding":"ascii_8",
       "number_of_bits":24}]},
@@ -89,17 +89,54 @@ example, these are layout settings for a synthetic test message.
 }
 ```
 
-In the editor's **VMF Fields** group, choose the field card that accepts
-your value type. Set the exact `key` and any enclosing zero-based repeat
-`occurrence` indexes, outermost first. Bind the value to the card's `value`
-input. The generic `vmf.field` action still works in imported flows.
-Connect the field cards to **Join**, then connect its `values` and the
-startup `layout` to **Assemble VMF payload**. Connect the payload and layout
-to **Encode VMF C**, **Encode VMF D**, or both. **Decode VMF** accepts a
-complete PDU as octets, the startup layout, and a profile of C or D. It
-produces JSON with the decoded message identity and typed field values by
-occurrence. The [synthetic flow](../examples/synthetic.flow.json) shows a
-connected example.
+Validation checks the layout independently of the envelope profile. Each
+codec validates its selected profile when the layout is available. An
+edition supported by D can feed a D-only flow.
+
+Choose a card in **VMF Fields** with the matching native value type. Bind
+the `value` input and configure the field's exact `key`. When the optional
+`layout` input resolves at startup, validation checks the field key and
+type and any occurrence or value known at startup. Set `occurrence` to the
+zero-based indexes of the enclosing repeats, outermost first. A typed
+field card also accepts the path on its `occurrence` input.
+**Field Batch** cards take equally sized `values` and `occurrences` arrays
+and produce `field[]`.
+
+Use **VMF Group Presence** for explicit optional-group presence and
+**VMF Recurrence Count** for indicator-driven repeat counts. Bind the
+control's scope by putting a stable outer `key` on the Layout wrapper.
+Its occurrence path contains the enclosing repeats. A recurrence count
+omits the recurrence's own occurrence from the path. Fixed and
+field-counted repeats get their count from the layout or count field.
+
+**Assemble VMF payload** accepts a `layout`, the optional `fields` tuple
+from **Join**, and optional `field_array` and `controls` arrays. The payload
+is bound to that layout. Use **Rebind VMF Payload** to move its assignments
+to another layout explicitly.
+
+**Encode VMF C** and **Encode VMF D** accept the layout, payload, and an
+optional typed **VMF Header**. Omitted precedence defaults to routine,
+whose wire code is 7 in C and 0 in D. Select a semantic `precedence`
+such as `priority`, or specify a valid `raw_precedence` for the receiving
+profile. Header settings can also supply an originator, recipients and
+information addressees. Each address is a numeric URN or a text name.
+Acknowledgment request flags require the originator and its
+`originator_dtg` in `[year, month, day, hour, minute, second]` order, with
+a two-digit year. A `response` carries a compliance code and the
+acknowledged time and is authored without a payload. The encoder's
+`report` output lists unused entries when any are present. Set
+`unused_fields` to `error` to reject them before emitting octets.
+
+**Decode VMF** accepts a complete PDU as octets, a layout, and a profile of
+C or D. Its JSON output describes one decoded message. **Inspect VMF
+Envelope** reads the header in the explicit profile without needing a
+layout. **Decode VMF PDU** takes an explicit profile and `layout[]` and
+emits a native `vmf.pdu` for exactly one packet, including a header-only
+packet. **Select VMF Field** returns a native value by zero-based
+descriptor index, key, occurrence path, and expected type. An absent
+field produces no value. **VMF JSON Report** exposes envelope routing
+and per-message fields for inspection. The
+[synthetic flow](../examples/synthetic.flow.json) shows a connected example.
 
 ## Registration ABI
 
