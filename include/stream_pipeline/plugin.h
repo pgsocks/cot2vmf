@@ -186,9 +186,10 @@ typedef sp_status (*sp_open)(void *state, sp_diagnostic *diagnostic);
  */
 typedef sp_status (*sp_emit)(void *context, size_t port, const sp_value *value);
 
-/* Borrow inputs for this call. A source poll must return promptly using
- * available input. Never sleep or wait for new input. Bound work and
- * buffering independently of backlog size. Use small steps on large inputs.
+/* Borrow inputs for this call. Prefer simple algorithms and nonblocking
+ * operations. Keep work and scratch space independent of backlog size.
+ * A source poll must return promptly using available input. Never sleep
+ * or wait for new input. Use small steps and bounded buffers.
  * SP_OK publishes one complete event. SP_IDLE emits nothing and may preserve
  * partial input in state. SP_END permanently exhausts the source. SP_ERROR
  * reports one source failure event. Other cards return SP_OK or SP_ERROR.

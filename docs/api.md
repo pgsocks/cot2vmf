@@ -95,21 +95,53 @@ shows a connected example.
 
 ## Registration ABI
 
-`<stream_pipeline/plugin.h>` defines version 1 and is usable from C11. The
-`.hpp` header exposes the same procedural interface. A shared library exports
-`sp_register_v1`. A statically linked module supplies a distinct function of
-type `sp_register_fn`. The static JSON archive declares
-`sp_json_register_v1` in `<stream_pipeline/json_plugin.h>`. Both forms
-receive the same `sp_host_v1`. Check
-`abi_version` before reading the table, then call `add_action` once per
-descriptor. Any registration failure rejects the shared library's complete
-registration. The host borrows descriptors until shutdown.
+`<stream_pipeline/plugin.h>` defines the C11 plug-in interface. The `.hpp`
+header exposes the same procedural interface to C++. An ABI v3 shared module
+exports `sp_register_v3`. Register a statically linked module by passing its
+`sp_register_fn_v3` entry point, such as `sp_json_register_v3`, to
+`sp_runtime_register`. Both forms receive `sp_host_v3`. Check
+`abi_version` before reading the table, then use
+`add_type` to register types and `add_action` to register actions. The host
+borrows immutable descriptors for the module's lifetime and discards the
+entire registration if it fails. The loader also accepts an ABI v2 shared
+module through `sp_register_v2` and its action-only `sp_host_v2` table.
+[C11 plug-in header](../include/stream_pipeline/plugin.h)
 
-The preparation callback receives typed settings and available startup inputs.
-The open callback acquires runtime resources. Inside the invocation callback
-the runner lends inputs and copies output values synchronously through
-`sp_emit`. Report an error if an output is rejected. Source invocations
-return one complete event, idle, end, or error. A non-source callback
-returns success or error. Destroy releases state, including after partial
-open or preparation failures. See the header for ownership and lifetime
-details.
+The runner lends inputs to `invoke` for the duration of the call. When
+`sp_emit` succeeds, the runner retains a reference to the immutable value.
+Release your own reference when you finish using it. Emit at most one value
+per output and return `SP_ERROR` if an emission is rejected. The emit
+callback and its context expire when `invoke` returns. `destroy` releases
+action state after use or after a partial preparation or open failure.
+
+## Writing action callbacks
+
+Each callback runs synchronously on the caller's thread. Its execution time
+directly affects when other producers and the host's event loop can run.
+
+- Keep work and scratch space small and independent of the backlog. Prefer
+  constant work for fixed-size operations and a single pass when processing
+  requires visiting each byte or item. Reuse buffers and prepare reusable
+  state, such as a compiled XPath expression, once at startup.
+- Use nonblocking operations in `invoke`. A producer poll must never sleep,
+  wait for new input, or drain the backlog. Do a small amount of work, save
+  partial progress in action state, and return `SP_IDLE` if no complete event
+  is ready. Emit one complete event on `SP_OK`, return `SP_END` when
+  exhausted, or return `SP_ERROR` to report a source failure event. A
+  non-source invocation returns `SP_OK` or `SP_ERROR`.
+- Leave thread creation to the host. Action callbacks must never create
+  threads, including through a dependency.
+- Compute startup state in `prepare` using the settings JSON and available
+  startup inputs. This phase performs no external I/O. Acquire resources in
+  `open` after validation. For example, `file.read` stages the file at open,
+  when storage can delay startup. A synchronous sink such as `file.write`
+  can extend the time spent in `sp_flow_pump`.
+  [C11 runtime header](../include/stream_pipeline/runtime.h)
+
+Treat a producer poll like a step of a cooperative coroutine. Saving progress
+and returning gives the caller control over when to resume. As with a POSIX
+signal handler, do the immediate work and defer the rest.
+Action callbacks run in ordinary application context and can allocate memory
+and call SDK functions. POSIX async-signal-safety rules govern actual signal
+handlers. [Cooperative scheduling](https://docs.python.org/3/library/asyncio-task.html#task-object)
+· [POSIX signal safety](https://man7.org/linux/man-pages/man7/signal-safety.7.html)
