@@ -208,6 +208,62 @@ def named_pipelines(runner, root):
         raise AssertionError("accepted a recursive call with an unchanged array")
 
 
+def vmf_layouts(runner, root):
+    elements = [{"optional": [
+        {"repeat": {"count": 2, "body": [
+            {"key": "present", "type": "bool"},
+            {"key": "reading", "type": "twos_complement", "number_of_bits": 7},
+        ]}},
+    ]}]
+    message = {"message_number": "K01.1", "subtype": 0, "elements": elements}
+    standard = "MIL-STD-6017B"
+    layout = card("layout", "vmf.layout", {**message, "message_standard": standard})
+    literal = card("layout", "core.constant", {"type": "layout"}, value={
+        "type": "layout",
+        "value": {"format": "vmf-schema/1", "message_standard": standard,
+                  "messages": [message]},
+    })
+    fields = [
+        ("present", 0, "bool", True),
+        ("reading", 0, "i64", -12),
+        ("present", 1, "bool", False),
+        ("reading", 1, "i64", 31),
+    ]
+    assignments = [
+        card(f"field-{i}", f"vmf.field.{type_}", {"key": key, "occurrence": [index]},
+             value={"type": type_, "value": value})
+        for i, (key, index, type_, value) in enumerate(fields)
+    ]
+    join = card("join", "core.join", **{
+        f"item.{i}": output(field["id"], "field")
+        for i, field in enumerate(assignments)
+    })
+    for profile, version in [("C", 8), ("D", 7)]:
+        packets = []
+        for kind, producer, port in [("authored", layout, "layout"),
+                                     ("literal", literal, "value")]:
+            target = root / f"{kind}-{profile}.bin"
+            layout_ref = output("layout", port)
+            flow = flow_file(root, [
+                card("read", "file.read", {"path": str(FIXTURE)}),
+                producer, *assignments, join,
+                card("assemble", "vmf.payload", layout=layout_ref, fields=output("join", "values")),
+                card("encode", f"vmf.encode-{profile.lower()}", layout=layout_ref,
+                     payload=output("assemble", "payload")),
+                card("write", "file.write", {"path": str(target)}, data=output("encode", "data")),
+            ])
+            run(runner, "run", flow)
+            packets.append(target.read_bytes())
+        assert packets[0] == packets[1], profile
+        report = decoded(runner, root, layout, profile, packets[0])
+        assert report["identity"] == {"area": 1, "number": 1, "umf": 2,
+                                      "version": version, "subtype": 0}, report
+        assert report["fields"] == [
+            {"key": key, "occurrence": [index], "type": type_, "value": value}
+            for key, index, type_, value in fields
+        ], report
+
+
 def multicast(runner, root):
     group = "239.255.76.81"
     payload = FIXTURE.read_bytes()
@@ -348,6 +404,7 @@ def main():
             "file": lambda: translate(runner, root),
             "udp": lambda: translate(runner, root, udp=True),
             "named-pipelines": lambda: named_pipelines(runner, root),
+            "vmf-layouts": lambda: vmf_layouts(runner, root),
             "multicast": lambda: multicast(runner, root),
             "tak-xml": lambda: tak(runner, root, encoder, protobuf=False),
             "tak-protobuf": lambda: tak(runner, root, encoder, protobuf=True),

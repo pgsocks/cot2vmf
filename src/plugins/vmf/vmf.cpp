@@ -11,7 +11,7 @@
 static const vmf_envelope_version profiles[] = {VMF_ENVELOPE_C, VMF_ENVELOPE_D};
 
 static sp_value *load_schema(
-	const char *data, size_t size, sp_diagnostic *diag);
+	sp_settings json, bool message_only, sp_diagnostic *diag);
 static sp_value *parse_field_literal(
 	sp_settings json, const sp_literal_reader *reader, sp_diagnostic *diag);
 static sp_value *parse_payload_literal(
@@ -20,7 +20,7 @@ static sp_value *parse_payload_literal(
 static sp_value *parse_layout_literal(
 	sp_settings json, const sp_literal_reader *, sp_diagnostic *diag)
 {
-	return load_schema(json.data, json.size, diag);
+	return load_schema(json, false, diag);
 }
 
 static const sp_type_descriptor layout_type = {
@@ -36,17 +36,15 @@ static void schema_destroy(void *object)
 		static_cast<vmf_schema_json_document *>(object));
 }
 
-static sp_value *load_schema(const char *data, size_t size, sp_diagnostic *diag)
+static sp_value *load_schema(
+	sp_settings json, bool message_only, sp_diagnostic *diag)
 {
-	if (!data) {
-		sp_fail(diag, "could not build VMF schema");
-		return nullptr;
-	}
 	vmf_schema_json_options options = vmf_schema_json_default_options();
 	vmf_schema_json_error error = {};
 	vmf_schema_json_document *document = nullptr;
-	if (vmf_schema_json_load(data, size, &options, &document, &error) !=
-		VMF_OK) {
+	auto load =
+		message_only ? vmf_schema_json_load_message : vmf_schema_json_load;
+	if (load(json.data, json.size, &options, &document, &error) != VMF_OK) {
 		sp_fail(diag, "VMF layout %s: %s", error.path, error.message);
 		return nullptr;
 	}
@@ -84,33 +82,7 @@ static const vmf_schema_set *layout_schema(const sp_value *value)
 static sp_status layout_prepare(void **state, sp_settings settings,
 	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
-	yyjson_doc *input = sp_parse(settings);
-	yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
-	yyjson_mut_val *root = doc ? yyjson_mut_obj(doc) : nullptr;
-	yyjson_mut_doc_set_root(doc, root);
-	yyjson_mut_val *messages =
-		yyjson_mut_obj_add_arr(doc, root, "messages");
-	yyjson_mut_val *message = yyjson_mut_obj(doc);
-	bool ok = input &&
-		  yyjson_mut_obj_add_str(doc, root, "format", "vmf-schema/1") &&
-		  yyjson_mut_arr_append(messages, message);
-	size_t i, count;
-	yyjson_val *key, *val;
-	yyjson_obj_foreach(yyjson_doc_get_root(input), i, count, key, val)
-	{
-		yyjson_mut_val *target =
-			yyjson_equals_str(key, "message_standard") ? root
-								   : message;
-		ok = ok &&
-		     yyjson_mut_obj_add(target, yyjson_val_mut_copy(doc, key),
-			     yyjson_val_mut_copy(doc, val));
-	}
-	size_t size = 0;
-	char *schema = ok ? yyjson_mut_write(doc, 0, &size) : nullptr;
-	yyjson_mut_doc_free(doc);
-	yyjson_doc_free(input);
-	*state = load_schema(schema, size, diag);
-	free(schema);
+	*state = load_schema(settings, true, diag);
 	return *state ? SP_OK : SP_ERROR;
 }
 
