@@ -246,7 +246,7 @@ def varint(number):
     return bytes(result)
 
 
-def tak(runner, root, encoder, protobuf, named=False):
+def tak(runner, root, encoder, protobuf, named=False, multiple=False):
     cert = root / "fixture.pem"
     key = root / "fixture.key"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
@@ -269,9 +269,10 @@ def tak(runner, root, encoder, protobuf, named=False):
         }
         if named:
             settings["server_name"] = HOST
+        xpath = "/event/detail/blob" if multiple else "/event/@uid"
         path = flow_file(root, [
             card("source", "tak.server", settings),
-            card("xpath", "xml.xpath", {"expression": "/event/@uid"},
+            card("xpath", "xml.xpath", {"expression": xpath},
                  xml=output("source", "xml")),
             card("octets", "core.cast", {"type": "octets"},
                  value=output("xpath", "text")),
@@ -283,16 +284,32 @@ def tak(runner, root, encoder, protobuf, named=False):
             payload = subprocess.run([encoder], input=message, capture_output=True,
                                      check=True, timeout=TIMEOUT).stdout
             message = b"\xbf" + varint(len(payload)) + payload
-        with active(runner, path, "--events", "1") as proc:
+        expected = b"synthetic-stream-1"
+        count = 1
+        if multiple:
+            def with_blob(value):
+                return message.replace(b"</detail>", b"<blob>" + value +
+                                       b"</blob></detail>")
+
+            expected = b"x" * 70000
+            messages = (with_blob(b"first") + with_blob(b"second"),
+                        with_blob(expected))
+            count = 3
+        else:
+            messages = (message,)
+        with active(runner, path, "--events", str(count)) as proc:
             try:
                 client, _ = sock.accept()
             except TimeoutError:
                 complete(proc)
                 raise
             with client, context.wrap_socket(client, server_side=True) as tls:
-                tls.sendall(message)
-                complete(proc)
-    assert dest.read_text() == "synthetic-stream-1"
+                for data in messages:
+                    tls.sendall(data)
+                events = complete(proc)
+    assert [row["event"] for row in events if row.get("node") == "write" and
+            row["status"] == "ok"] == list(range(1, count + 1)), events
+    assert dest.read_bytes() == expected
 
 
 def plugins(runner, root, module):
@@ -335,6 +352,7 @@ def main():
             "tak-xml": lambda: tak(runner, root, encoder, protobuf=False),
             "tak-protobuf": lambda: tak(runner, root, encoder, protobuf=True),
             "tak-named": lambda: tak(runner, root, encoder, protobuf=False, named=True),
+            "tak-multiple": lambda: tak(runner, root, encoder, protobuf=False, multiple=True),
             "plugins": lambda: plugins(runner, root, module),
             "runtime": lambda: run(consumer, module),
         }

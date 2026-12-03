@@ -110,4 +110,5 @@ Acceptance uses synthetic CoT fixtures, loopback sockets, and a test-only
 TLS server with a newly generated certificate. The file and UDP scenarios
 decode both VMF variants, with explicit checks for missing optionals,
 count-driven repeats, exact bit lengths, and independent events sharing a CoT
-UID. The TLS scenarios exercise Gateway XML and Protobuf ingress.
+UID. The TLS scenarios exercise Gateway XML and Protobuf ingress, loopback
+hostname resolution, coalesced events, and XML larger than a UDP datagram.

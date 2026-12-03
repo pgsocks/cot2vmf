@@ -1,22 +1,17 @@
-#include "datagram.h"
 #include "plugin_support.h"
 #include "tak_plugin.h"
 #include "xml_plugin.h"
 
 #include <tak_gateway/gateway.h>
 
-#include <arpa/inet.h>
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 struct tak_source {
-	int fd;
-	yyjson_doc *settings;
-	tg_runtime *runtime;
+	tg_config *config;
+	tg_receiver *receiver;
 };
 
 static bool write_toml_text(FILE *file, yyjson_val *settings, const char *key)
@@ -35,8 +30,8 @@ static bool write_toml_text(FILE *file, yyjson_val *settings, const char *key)
 	return written;
 }
 
-static sp_status gateway_config(yyjson_doc *settings, unsigned handoff,
-	tg_config **config, sp_diagnostic *diag)
+static sp_status gateway_config(
+	yyjson_doc *settings, tg_config **config, sp_diagnostic *diag)
 {
 	char *toml = nullptr;
 	size_t size = 0;
@@ -64,15 +59,12 @@ static sp_status gateway_config(yyjson_doc *settings, unsigned handoff,
 		"key_file", "key_password_file", "key_password_env"};
 	for (const char *key : tls)
 		valid = write_toml_text(file, root, key) && valid;
-	fprintf(file,
-		"[[outputs]]\nid = 'runner'\nkind = 'udp'\n"
-		"host = '127.0.0.1'\nport = %u\n",
-		handoff);
 	int closed = fclose(file);
 	char *dir = valid && !closed ? getcwd(nullptr, 0) : nullptr;
 	tg_diagnostic detail = {};
 	tg_status status =
-		dir ? tg_config_parse({reinterpret_cast<uint8_t *>(toml), size},
+		dir ? tg_config_parse_receiver(
+			      {reinterpret_cast<uint8_t *>(toml), size},
 			      dir, config, &detail)
 		    : TG_INVALID;
 	free(dir);
@@ -88,35 +80,19 @@ static sp_status gateway_prepare(void **state, sp_settings settings,
 	auto *source = static_cast<tak_source *>(calloc(1, sizeof(tak_source)));
 	if (!source)
 		return sp_fail(diag, "could not allocate Gateway source");
-	source->fd = -1;
-	source->settings = sp_parse(settings);
 	*state = source;
-	tg_config *config = nullptr;
-	sp_status status = gateway_config(source->settings, 1, &config, diag);
-	tg_config_destroy(config);
+	yyjson_doc *document = sp_parse(settings);
+	sp_status status = gateway_config(document, &source->config, diag);
+	yyjson_doc_free(document);
 	return status;
 }
 
 static sp_status gateway_open(void *state, sp_diagnostic *diag)
 {
 	auto *source = static_cast<tak_source *>(state);
-	source->fd = sp_udp_socket();
-	sockaddr_in local = {};
-	local.sin_family = AF_INET;
-	local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	socklen_t size = sizeof(local);
-	if (source->fd < 0 ||
-		bind(source->fd, reinterpret_cast<sockaddr *>(&local), size) ||
-		getsockname(source->fd, reinterpret_cast<sockaddr *>(&local),
-			&size))
-		return sp_fail(diag, "Gateway handoff: %s", strerror(errno));
-	tg_config *config = nullptr;
-	if (gateway_config(source->settings, ntohs(local.sin_port), &config,
-		    diag) != SP_OK)
-		return SP_ERROR;
 	tg_diagnostic detail = {};
-	tg_status status = tg_runtime_create(config, &source->runtime, &detail);
-	tg_config_destroy(config);
+	tg_status status = tg_receiver_create(
+		source->config, &source->receiver, &detail);
 	return status == TG_OK
 		       ? SP_OK
 		       : sp_fail(diag,
@@ -128,30 +104,25 @@ static sp_status gateway_receive(void *state, uint64_t, const sp_value *const *,
 	size_t, sp_emit emit, void *context, sp_diagnostic *diag)
 {
 	auto *source = static_cast<tak_source *>(state);
-	tg_status status = tg_runtime_poll(source->runtime, 0);
+	tg_buffer xml = {};
+	tg_status status = tg_receiver_poll(source->receiver, 0, &xml);
+	if (status == TG_MORE)
+		return SP_IDLE;
 	if (status == TG_BAD_STATE)
 		return SP_END;
 	if (status != TG_OK)
 		return sp_fail(diag, "Gateway poll failed (%d)", status);
-	uint8_t bytes[SP_UDP_PAYLOAD_LIMIT];
-	sp_span datagram = {};
-	sp_status received = sp_udp_receive(
-		source->fd, bytes, sizeof(bytes), &datagram, diag);
-	if (received != SP_OK)
-		return received;
-	sp_value *value = sp_make_xml(
-		reinterpret_cast<const char *>(datagram.data), datagram.size);
-	return value ? sp_emit_owned(emit, context, 0, value)
-		     : sp_fail(diag, "invalid XML in Gateway output");
+	sp_status emitted = sp_emit_xml(emit, context,
+		reinterpret_cast<const char *>(xml.data), xml.size, diag);
+	tg_buffer_release(&xml);
+	return emitted;
 }
 
 static void gateway_destroy(void *state)
 {
 	auto *source = static_cast<tak_source *>(state);
-	tg_runtime_destroy(source->runtime);
-	if (source->fd >= 0)
-		close(source->fd);
-	yyjson_doc_free(source->settings);
+	tg_receiver_destroy(source->receiver);
+	tg_config_destroy(source->config);
 	free(source);
 }
 

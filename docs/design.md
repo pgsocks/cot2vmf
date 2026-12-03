@@ -195,21 +195,22 @@ explicit `failed` clause that produces a present result. The original
 diagnostic remains in the event history. A failure that reaches an affected
 graph output or sink without recovery leaves the event failed.
 
-TAK server ingress embeds the pinned Gateway runtime as a client of the
-configured TAK server. Gateway owns TLS session framing and CoT
-normalization. All CoT consumers use its CoT pin, `a216ae3`. Gateway sends
-complete XML documents through an ephemeral UDP handoff bound to loopback.
-The handoff uses standard UDP datagram size limits. The runner's UDP and file
-adapters use complete records. Transport cards cover files, UDP, IPv4
-multicast, and the embedded TAK client for this prototype.
+TAK server ingress embeds the pinned Gateway receiver as a client of the
+configured TAK server. Gateway owns TLS authentication, session framing and
+CoT normalization. All CoT consumers use its CoT pin, `a216ae3`. Each source
+poll takes at most one complete XML document directly from the receiver and
+emits it as a pipeline value. Gateway retains any unread TLS bytes for
+subsequent polls. Events are subject to Gateway's message size limit.
+Transport cards cover files, UDP, IPv4 multicast, and the embedded TAK
+client for this prototype.
 [Gateway dependency declaration](../cmake/dependencies/gateway/CMakeLists.txt)
 
 At open, Gateway loads resolver configuration and primes the hosts cache
 for each named endpoint. Reconnects reuse that channel and resolve the
 hostname again. c-ares can check the local hosts file and reload it if the
-cache is stale or unavailable. Literal IP endpoints, including the UDP
-handoff, use a saved socket address. Numeric ports skip service-name
-lookup. Gateway advances network I/O with a zero-wait poll.
+cache is stale or unavailable. Literal IP endpoints use a saved socket
+address. Numeric ports skip service-name lookup. The source advances
+Gateway with a zero-wait poll.
 [c-ares channel setup](https://c-ares.org/docs/ares_init_options.html) ·
 [c-ares hosts lookup](https://c-ares.org/docs/ares_gethostbyname_file.html)
 
