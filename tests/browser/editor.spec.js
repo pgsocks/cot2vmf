@@ -403,6 +403,95 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 	}
 });
 
+test("save and reload optional and literal boolean toggles", async ({page}) => {
+	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-bool-"));
+	const target = path.join(dir, "saved.json");
+	await fs.writeFile(target, JSON.stringify({format: "stream-pipeline/1", nodes: [
+		{id: "header", action: "vmf.header"},
+		{id: "source", action: "file.read", settings: {path: path.join(root, "examples/synthetic.xml")}},
+		{id: "flag", action: "core.constant", settings: {type: "bool"},
+			inputs: {value: {type: "bool", value: true}}},
+	]}));
+	const httpPort = await freeHttp();
+	const service = spawn(runner, ["serve", target, "--port", String(httpPort)],
+		{stdio: ["ignore", "ignore", "inherit"]});
+	try {
+		const url = `http://${host}:${httpPort}`;
+		await waitHttp(url, service);
+		await page.goto(url);
+		const palette = page.getByRole("complementary", {name: "Action palette"});
+		const config = page.getByRole("complementary", {name: "Card configuration"});
+		const checkbox = name => config.getByRole("checkbox", {name, exact: true});
+		const reloadCard = async id => {
+			await page.reload();
+			await page.getByRole("button", {name: "Configure " + id, exact: true}).click();
+		};
+		const saveCard = async id => {
+			await page.getByRole("button", {name: "Save flow", exact: true}).click();
+			await expect(page.getByRole("status")).toHaveText("Flow saved");
+			const saved = JSON.parse(await fs.readFile(target, "utf8"));
+			return saved.nodes.find(card => card.id === id);
+		};
+
+		const machine = checkbox("machine_ack");
+		const operator = checkbox("operator_ack");
+		const useDefault = config.getByRole("button", {name: "Use default for machine_ack", exact: true});
+		await expect(machine).toHaveJSProperty("indeterminate", true);
+		await expect(operator).toHaveJSProperty("indeterminate", true);
+		await machine.click();
+		await operator.click();
+		await expect(machine).toBeChecked();
+		await expect(machine).toHaveJSProperty("indeterminate", false);
+		expect((await saveCard("header")).settings).toMatchObject({machine_ack: true, operator_ack: true});
+
+		await reloadCard("header");
+		await expect(machine).toBeChecked();
+		await machine.click();
+		await expect(machine).not.toBeChecked();
+		expect((await saveCard("header")).settings).toMatchObject({machine_ack: false, operator_ack: true});
+
+		await reloadCard("header");
+		await expect(machine).not.toBeChecked();
+		await expect(machine).toHaveJSProperty("indeterminate", false);
+		await useDefault.click();
+		await expect(machine).toHaveJSProperty("indeterminate", true);
+		expect((await saveCard("header")).settings).toEqual({operator_ack: true});
+		await reloadCard("header");
+		await expect(machine).toHaveJSProperty("indeterminate", true);
+		await expect(operator).toBeChecked();
+
+		await palette.getByRole("button", {name: "Constant", exact: true}).click();
+		const constant = await config.locator(".config-heading + small").textContent();
+		await config.getByLabel("type", {exact: true}).selectOption("bool");
+		const binding = config.getByLabel("value binding", {exact: true});
+		await binding.selectOption("literal");
+		const literal = checkbox("value literal");
+		await expect(literal).not.toBeChecked();
+		await expect(literal).toHaveJSProperty("indeterminate", false);
+		await expect(config.getByRole("button", {name: /Use default/})).toHaveCount(0);
+		await literal.press("Space");
+		await expect(literal).toBeChecked();
+		expect((await saveCard(constant)).inputs.value).toEqual({type: "bool", value: true});
+
+		await reloadCard(constant);
+		await expect(literal).toBeChecked();
+		await literal.press("Space");
+		await expect(literal).not.toBeChecked();
+		expect((await saveCard(constant)).inputs.value).toEqual({type: "bool", value: false});
+		const reference = ref("flag", "value");
+		await binding.selectOption(JSON.stringify(reference));
+		await expect(literal).toHaveCount(0);
+		expect((await saveCard(constant)).inputs.value).toEqual(reference);
+		await reloadCard(constant);
+		await expect(binding).toHaveValue(JSON.stringify(reference));
+		await expect(literal).toHaveCount(0);
+	} finally {
+		await stop(service);
+		await fs.rm(dir, {recursive: true, force: true});
+	}
+});
+
 test("save an IPv4 multicast card with an automatic, IPv4, or named interface", async ({page}) => {
 	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-multicast-"));

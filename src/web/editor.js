@@ -420,7 +420,54 @@ function occurrenceInput(parent, title, key, value, change, levels = []) {
 	return group;
 }
 
+function booleanField(parent, title, value, change, optional = false) {
+	const row = element("div", undefined, "boolean-field");
+	const input = labeled(row, title, element("input"));
+	input.type = "checkbox";
+	const label = input.parentElement;
+	const control = element("span", undefined, "boolean-control");
+	const track = element("span", undefined, "boolean-track");
+	const status = element("span");
+	track.setAttribute("aria-hidden", "true");
+	status.setAttribute("aria-hidden", "true");
+	control.append(input, track, status);
+	label.append(control);
+
+	const reset = optional ? button("Use default", () => {
+		update(undefined);
+		input.focus();
+	}, `Use default for ${title}`) : null;
+	if (reset) row.append(reset);
+
+	function paint(next) {
+		const unset = next === undefined;
+		const invalid = !unset && typeof next !== "boolean";
+		input.checked = next === true;
+		input.indeterminate = unset || invalid;
+		status.textContent = invalid ? "Invalid value" : unset ?
+			(optional ? "Default" : "Unset") : (next ? "On" : "Off");
+		if (input.indeterminate)
+			input.setAttribute("aria-description", status.textContent);
+		else input.removeAttribute("aria-description");
+		if (invalid) input.setAttribute("aria-invalid", "true");
+		else input.removeAttribute("aria-invalid");
+		if (reset) reset.disabled = unset;
+	}
+
+	function update(next) {
+		change(next);
+		edit();
+		paint(next);
+	}
+
+	input.addEventListener("change", () => update(input.checked));
+	paint(value);
+	parent.append(row);
+	return input;
+}
+
 function field(parent, title, key, type, value, change, required = false) {
+	if (type === "bool") return booleanField(parent, title, value, change);
 	const form = moduleTypes.get(type);
 	const isText = type === "text" || form === "text";
 	const isNumber = numericType(type);
@@ -578,6 +625,11 @@ function vmfDependencyChoices(card, consumer) {
 function addSetting(form, card, setting) {
 	const key = setting.name;
 	const value = card.settings[key];
+	const change = next => setEntry(card.settings, key, next);
+	if (setting.type === "bool") {
+		booleanField(form, key, value, change, !setting.required);
+		return;
+	}
 	if (key === "precedence" && card.action === "vmf.header") {
 		const meanings = [["routine", "Routine"], ["priority", "Priority"], ["immediate", "Immediate"],
 			["flash", "Flash"], ["emergency-command", "Emergency command (B/C)"],
@@ -627,7 +679,6 @@ function addSetting(form, card, setting) {
 		return;
 	}
 	const draft = draftKey(card.id + ".settings." + key);
-	const change = next => setEntry(card.settings, key, next);
 	if (key === "key" && vmfAddressCard(card)) {
 		suggestedText(form, key, draft, value, change,
 			() => vmfAddressChoices(card).map(({node}) => node.key));
