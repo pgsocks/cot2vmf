@@ -69,10 +69,16 @@ TEST(LatticeEvents, CatalogRegistersOneTypedSourceOnExplicitLoad)
 	ASSERT_EQ(1u, card.output_count);
 	EXPECT_STREQ("event", card.outputs[0].name);
 	EXPECT_STREQ("json", card.outputs[0].type);
-	ASSERT_EQ(1u, card.setting_count);
+	ASSERT_EQ(3u, card.setting_count);
 	EXPECT_STREQ("snapshot", card.settings[0].name);
 	EXPECT_STREQ("bool", card.settings[0].type);
 	EXPECT_FALSE(card.settings[0].required);
+	EXPECT_STREQ("components", card.settings[1].name);
+	EXPECT_STREQ("json", card.settings[1].type);
+	EXPECT_FALSE(card.settings[1].required);
+	EXPECT_STREQ("include_all_components", card.settings[2].name);
+	EXPECT_STREQ("bool", card.settings[2].type);
+	EXPECT_FALSE(card.settings[2].required);
 	ASSERT_EQ(SP_OK, sp_compile(&fixture.registry, text.data(), text.size(),
 		&graph, &fixture.diag)) << fixture.diag.text;
 	sp_graph_destroy(graph);
@@ -117,6 +123,30 @@ TEST(LatticeEvents, ValidatesSettingsBeforeCheckingCredentialsAtOpen)
 	ASSERT_EQ(0, setenv(environment_token.name, "fixture-secret", 1));
 	ASSERT_EQ(0, setenv(sandboxes_token.name, "Bearer fixture-secret", 1));
 	ASSERT_NO_FATAL_FAILURE(expect_open_error(sandboxes_token.name));
+
+	auto expect_invalid_settings = [&](const char *settings) {
+		std::string invalid = flow(settings);
+		sp_graph *invalid_graph = nullptr;
+		EXPECT_EQ(SP_ERROR, sp_compile(&fixture.registry, invalid.data(),
+			invalid.size(), &invalid_graph, &fixture.diag));
+		sp_graph_destroy(invalid_graph);
+	};
+	expect_invalid_settings(R"({"components":"location"})");
+	expect_invalid_settings(R"({"components":["Location"]})");
+	expect_invalid_settings(
+		R"({"components":["location"],"include_all_components":true})");
+	expect_invalid_settings(R"({"include_all_components":"true"})");
+
+	for (const char *valid_settings : {
+		R"({"components":[]})",
+		R"({"components":["aliases","location","geo_shape"]})",
+		R"({"include_all_components":true})"}) {
+		std::string valid = flow(valid_settings);
+		sp_graph *valid_graph = nullptr;
+		ASSERT_EQ(SP_OK, sp_compile(&fixture.registry, valid.data(),
+			valid.size(), &valid_graph, &fixture.diag)) << fixture.diag.text;
+		sp_graph_destroy(valid_graph);
+	}
 }
 
 class LatticeFrame : public ::testing::Test {

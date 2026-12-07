@@ -118,9 +118,26 @@ static bool valid_event(const em::StreamEntityComponentsResponse &message)
 		event.has_time() && !event.entity().entity_id().empty();
 }
 
+static void set_components(em::StreamEntityComponentsRequest *request,
+	const char *components)
+{
+	if (!*components)
+		return;
+	const char *start = components;
+	for (const char *next = components;; ++next) {
+		if (*next != ',' && *next)
+			continue;
+		request->add_components_to_include(
+			std::string(start, static_cast<size_t>(next - start)));
+		if (!*next)
+			return;
+		start = next + 1;
+	}
+}
+
 static attempt_result read_events(em::EntityManagerAPI::Stub *stub,
 	const sandbox_credentials &credentials, bool snapshot,
-	peer_monitor *monitor)
+	bool all_components, const char *components, peer_monitor *monitor)
 {
 	grpc::ClientContext context;
 	context.AddMetadata("authorization",
@@ -132,7 +149,10 @@ static attempt_result read_events(em::EntityManagerAPI::Stub *stub,
 			std::chrono::seconds(60));
 
 	em::StreamEntityComponentsRequest request;
-	request.add_components_to_include("aliases");
+	if (all_components)
+		request.set_include_all_components(true);
+	else
+		set_components(&request, components);
 	request.set_heartbeat_period_millis(5000);
 	request.set_preexisting_only(snapshot);
 	if (!set_active_rpc(monitor, &context))
@@ -213,7 +233,7 @@ static bool wait_before_retry(peer_monitor *monitor, unsigned delay_ms)
 
 static int subscribe(em::EntityManagerAPI::Stub *stub,
 	const sandbox_credentials &credentials, bool snapshot,
-	peer_monitor *monitor)
+	bool all_components, const char *components, peer_monitor *monitor)
 {
 	constexpr unsigned initial_delay_ms = 1000;
 	constexpr unsigned maximum_delay_ms = 30000;
@@ -221,7 +241,8 @@ static int subscribe(em::EntityManagerAPI::Stub *stub,
 	auto seed = std::chrono::steady_clock::now().time_since_epoch().count();
 	std::minstd_rand random(static_cast<unsigned>(seed) ^ getpid());
 	while (true) {
-		auto result = read_events(stub, credentials, snapshot, monitor);
+		auto result = read_events(stub, credentials, snapshot,
+			all_components, components, monitor);
 		if (result.stopped)
 			return 0;
 		if (result.error)
@@ -247,10 +268,40 @@ static int subscribe(em::EntityManagerAPI::Stub *stub,
 	}
 }
 
+static bool parse_arguments(int argc, char **argv, bool *snapshot,
+	bool *all_components, const char **components)
+{
+	bool components_seen = false;
+	for (int index = 1; index < argc; ++index) {
+		if (!strcmp(argv[index], "--snapshot") && !*snapshot) {
+			*snapshot = true;
+		} else if (!strcmp(argv[index], "--all-components") &&
+			!*all_components) {
+			*all_components = true;
+		} else if (!strcmp(argv[index], "--components") &&
+			!components_seen && index + 1 < argc) {
+			*components = argv[++index];
+			components_seen = true;
+		} else {
+			return false;
+		}
+	}
+	if (*all_components && components_seen)
+		return false;
+	if (*all_components)
+		return true;
+	if (!components_seen)
+		*components = "aliases";
+	return lattice_component_list_valid(*components);
+}
+
 int main(int argc, char **argv)
 {
-	bool snapshot = argc == 2 && !strcmp(argv[1], "--snapshot");
-	if (argc != 1 && !snapshot)
+	bool snapshot = false;
+	bool all_components = false;
+	const char *components = nullptr;
+	if (!parse_arguments(argc, argv, &snapshot, &all_components,
+		&components))
 		return 2;
 
 	sockaddr_storage peer = {};
@@ -299,7 +350,8 @@ int main(int argc, char **argv)
 		return send_error("could not monitor the Lattice "
 			"subscriber socket");
 	}
-	int status = subscribe(stub.get(), credentials, snapshot, &monitor);
+	int status = subscribe(stub.get(), credentials, snapshot,
+		all_components, components, &monitor);
 	while (eventfd_write(monitor.finished_fd, 1) < 0 && errno == EINTR) {
 	}
 	pthread_join(watcher, nullptr);

@@ -707,9 +707,14 @@ def lattice_server(server, root, mode):
         yield state, environment, proc
 
 
-def lattice_json_nodes(snapshot=False):
+def lattice_json_nodes(snapshot=False, components=None):
+    settings = {}
+    if snapshot:
+        settings["snapshot"] = True
+    if components is not None:
+        settings["components"] = components
     return [
-        card("lattice", "lattice.entity.stream", {"snapshot": True} if snapshot else None),
+        card("lattice", "lattice.entity.stream", settings or None),
         card("serialize", "json.serialize", value=output("lattice", "event")),
         card("octets", "core.cast", {"type": "octets"}, value=output("serialize", "text")),
     ]
@@ -738,6 +743,21 @@ def lattice_snapshot(runner, root, module, server):
             assert [(row["event"], row["status"]) for row in rows
                     if row["node"] == "lattice"] == [(1, "ok")], rows
             assert json.loads(dest.read_text()) == lattice_event("PREEXISTING", "Training fixture")
+
+
+def lattice_components(runner, root, module, server):
+    dest = root / "components.json"
+    path = flow_file(root, lattice_json_nodes(
+        snapshot=True, components=["aliases", "location", "geo_shape"]) + [
+        card("save", "file.write", {"path": str(dest)}, data=output("octets", "value")),
+    ])
+    with lattice_server(server, root, "components") as (_state, environment, _fixture):
+        with running(runner, "--module", module, "run", path, env=environment) as proc:
+            rows = complete(proc)
+    assert [(row["node"], row["status"]) for row in rows
+            if row["node"] in ("lattice", "save")] == [
+                ("lattice", "ok"), ("save", "ok")], rows
+    assert json.loads(dest.read_text()) == lattice_event("PREEXISTING", "Training fixture")
 
 
 def lattice_live(runner, root, module, server):
@@ -810,6 +830,7 @@ def main():
             "plugins": lambda: plugins(runner, root, module),
             "runtime": lambda: run(consumer, module),
             "lattice-snapshot": lambda: lattice_snapshot(runner, root, lattice_events_module, server),
+            "lattice-components": lambda: lattice_components(runner, root, lattice_events_module, server),
             "lattice-live": lambda: lattice_live(runner, root, lattice_events_module, server),
             "lattice-auth": lambda: lattice_auth(runner, root, lattice_events_module, server),
         }

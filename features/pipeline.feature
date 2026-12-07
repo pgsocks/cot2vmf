@@ -44,6 +44,9 @@ Feature: Run a typed stream pipeline
   Scenario: Subscribe to finite snapshots of simulated Lattice entities
     Then the "lattice-snapshot" pipeline check succeeds
 
+  Scenario: Request selected Lattice entity components
+    Then the "lattice-components" pipeline check succeeds
+
   Scenario: Reconnect a live Lattice stream and receive entity changes alongside UDP
     Then the "lattice-live" pipeline check succeeds
 

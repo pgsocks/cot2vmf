@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -14,16 +15,61 @@
 #include <unistd.h>
 
 static const char subscriber_name[] = "stream-lattice-subscriber";
+static const char default_components[] = "aliases";
 
 struct lattice_source {
 	lattice_frame_reader frame;
 	int fd;
 	pid_t child;
+	char *components;
 	bool snapshot;
+	bool all_components;
 	bool closing;
 	bool killed;
 	timespec reap_at;
 };
+
+static char *copy_components(yyjson_val *value)
+{
+	size_t total = 0;
+	size_t count = 0;
+	size_t index;
+	size_t size;
+	yyjson_val *item;
+	yyjson_arr_foreach(value, index, size, item) {
+		if (!yyjson_is_str(item))
+			return nullptr;
+		const char *component = yyjson_get_str(item);
+		size_t length = yyjson_get_len(item);
+		if (!lattice_component_name_valid(component, length))
+			return nullptr;
+		if (length > SIZE_MAX - total)
+			return nullptr;
+		total += length;
+		if (count) {
+			if (total == SIZE_MAX)
+				return nullptr;
+			++total;
+		}
+		++count;
+	}
+	char *result = static_cast<char *>(malloc(total + 1));
+	if (!result)
+		return nullptr;
+	char *next = result;
+	count = 0;
+	yyjson_arr_foreach(value, index, size, item) {
+		const char *component = yyjson_get_str(item);
+		size_t length = yyjson_get_len(item);
+		if (count)
+			*next++ = ',';
+		memcpy(next, component, length);
+		next += length;
+		++count;
+	}
+	*next = 0;
+	return result;
+}
 
 static sp_status prepare_source(void **state, sp_settings settings,
 	const sp_value *const *, size_t, sp_diagnostic *diag)
@@ -31,19 +77,42 @@ static sp_status prepare_source(void **state, sp_settings settings,
 	yyjson_doc *doc = sp_parse(settings);
 	yyjson_val *root = yyjson_doc_get_root(doc);
 	yyjson_val *snapshot = yyjson_obj_get(root, "snapshot");
+	yyjson_val *components = yyjson_obj_get(root, "components");
+	yyjson_val *all_components =
+		yyjson_obj_get(root, "include_all_components");
 	bool valid = yyjson_is_obj(root) &&
-		(!snapshot || yyjson_is_bool(snapshot));
-	bool preexisting = yyjson_get_bool(snapshot);
-	yyjson_doc_free(doc);
-	if (!valid)
+		(!snapshot || yyjson_is_bool(snapshot)) &&
+		(!components || yyjson_is_arr(components)) &&
+		(!all_components || yyjson_is_bool(all_components)) &&
+		!(components && yyjson_get_bool(all_components));
+	char *component_list = nullptr;
+	if (valid && components)
+		component_list = copy_components(components);
+	if (valid && components && !component_list)
+		valid = false;
+	if (!valid) {
+		yyjson_doc_free(doc);
+		free(component_list);
 		return sp_fail(diag, "invalid Lattice stream settings");
+	}
+	bool preexisting = yyjson_get_bool(snapshot);
+	bool include_all = yyjson_get_bool(all_components);
+	if (!include_all && !components)
+		component_list = strdup(default_components);
+	yyjson_doc_free(doc);
+	if (!component_list && !include_all)
+		return sp_fail(diag, "could not allocate Lattice component settings");
 
 	auto *source = static_cast<lattice_source *>(
 		calloc(1, sizeof(lattice_source)));
-	if (!source)
+	if (!source) {
+		free(component_list);
 		return sp_fail(diag, "could not allocate Lattice stream state");
+	}
 	source->fd = -1;
+	source->components = component_list;
 	source->snapshot = preexisting;
+	source->all_components = include_all;
 	*state = source;
 	return SP_OK;
 }
@@ -81,7 +150,19 @@ static int spawn_subscriber(lattice_source *source, char *path, int socket)
 		error = posix_spawn_file_actions_addclosefrom_np(&actions,
 			LATTICE_SUBSCRIBER_FD + 1);
 	char snapshot[] = "--snapshot";
-	char *argv[] = {path, source->snapshot ? snapshot : nullptr, nullptr};
+	char all_components[] = "--all-components";
+	char components[] = "--components";
+	char *argv[6] = {path};
+	size_t count = 1;
+	if (source->snapshot)
+		argv[count++] = snapshot;
+	if (source->all_components) {
+		argv[count++] = all_components;
+	} else {
+		argv[count++] = components;
+		argv[count++] = source->components;
+	}
+	argv[count] = nullptr;
 	pid_t child;
 	if (!error)
 		error = posix_spawn(&child, path, &actions, nullptr, argv,
@@ -174,6 +255,7 @@ static void destroy_source(void *state)
 	if (source->child)
 		while (waitpid(source->child, nullptr, 0) < 0 && errno == EINTR)
 			;
+	free(source->components);
 	free(source);
 }
 
@@ -216,7 +298,10 @@ static sp_status poll_source(void *state, uint64_t, const sp_value *const *,
 	return status;
 }
 
-static const sp_setting settings[] = {{"snapshot", "bool", 0}};
+static const sp_setting settings[] = {
+	{"snapshot", "bool", 0},
+	{"components", "json", 0},
+	{"include_all_components", "bool", 0}};
 static const sp_port outputs[] = {{"event", "json", 0}};
 static const sp_action actions[] = {
 	{"lattice.entity.stream", "Stream Lattice Entities", nullptr, 0,

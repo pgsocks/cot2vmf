@@ -54,6 +54,39 @@ static inline bool lattice_token_valid(const char *token)
 	return true;
 }
 
+static inline bool lattice_component_name_valid(const char *name,
+	size_t length)
+{
+	if (!name || !length || name[0] < 'a' || name[0] > 'z')
+		return false;
+	for (size_t i = 1; i < length; ++i) {
+		char ch = name[i];
+		if ((ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') &&
+			ch != '_')
+			return false;
+	}
+	return true;
+}
+
+static inline bool lattice_component_list_valid(const char *list)
+{
+	if (!list)
+		return false;
+	const char *start = list;
+	for (const char *next = list;; ++next) {
+		if (*next != ',' && *next)
+			continue;
+		size_t length = static_cast<size_t>(next - start);
+		if (!length)
+			return next == list && !*next;
+		if (!lattice_component_name_valid(start, length))
+			return false;
+		if (!*next)
+			return true;
+		start = next + 1;
+	}
+}
+
 /* Returns a fixed diagnostic or NULL. Credential values remain private. */
 static inline const char *lattice_config_error(const char *endpoint,
 	const char *environment_token, const char *sandboxes_token)

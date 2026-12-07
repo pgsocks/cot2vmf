@@ -58,13 +58,20 @@ public:
 		grpc::ServerWriter<em::StreamEntityComponentsResponse> *writer)
 		override
 	{
-		const bool snapshot = mode_ == "snapshot" || mode_ == "empty";
+		const bool snapshot = mode_ == "snapshot" || mode_ == "empty" ||
+			mode_ == "components";
 		const auto remaining = context->deadline() -
 			std::chrono::system_clock::now();
+		const bool custom_components = mode_ == "components";
+		const bool expected_components =
+			request->components_to_include_size() ==
+				(custom_components ? 3 : 1) &&
+			request->components_to_include(0) == "aliases" &&
+			(custom_components ?
+				request->components_to_include(1) == "location" &&
+				request->components_to_include(2) == "geo_shape" : true);
 		if (request->preexisting_only() != snapshot ||
-			request->components_to_include_size() != 1 ||
-			request->components_to_include(0) != "aliases" ||
-			request->include_all_components() ||
+			!expected_components || request->include_all_components() ||
 			request->has_filter() ||
 			request->heartbeat_period_millis() != 5000 ||
 			(snapshot ? remaining < 30s || remaining > 65s :
