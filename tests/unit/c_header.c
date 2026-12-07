@@ -39,7 +39,8 @@ int sp_check_c_header(void)
 
 	sp_value_release(number);
 	return works && sp_json_register_v3(&host) == SP_OK &&
-		count.actions == 3 && count.types == 1 &&
+		count.actions == 4 && count.types == 1 &&
 		sp_json_register_v2(&legacy) == SP_OK &&
-		legacy_count.actions == 3 && legacy_count.types == 0;
+		legacy_count.actions == count.actions &&
+		legacy_count.types == 0;
 }

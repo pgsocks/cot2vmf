@@ -2,6 +2,7 @@
 #include "plugin_support.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 static sp_value *parse_json_literal(
 	sp_settings json, const sp_literal_reader *, sp_diagnostic *diag)
@@ -77,4 +78,76 @@ sp_status sp_json_register_type(const sp_host_v3 *host)
 	if (!host || host->abi_version != SP_ABI_V3 || !host->add_type)
 		return SP_ERROR;
 	return host->add_type(host->context, &json_type);
+}
+
+sp_json_scalar_kind sp_json_scalar_type(const char *type)
+{
+	if (!type)
+		return SP_JSON_NOT_SCALAR;
+	if (!strcmp(type, "bool"))
+		return SP_JSON_BOOL;
+	if (!strcmp(type, "text"))
+		return SP_JSON_TEXT;
+	if (!strcmp(type, "i64"))
+		return SP_JSON_I64;
+	if (!strcmp(type, "u64"))
+		return SP_JSON_U64;
+	if (!strcmp(type, "f64"))
+		return SP_JSON_F64;
+	return SP_JSON_NOT_SCALAR;
+}
+
+static bool float_matches(yyjson_val *value)
+{
+	double rounded = yyjson_get_num(value);
+	if (yyjson_is_uint(value))
+		return rounded < 0x1p64 &&
+		       static_cast<uint64_t>(rounded) == yyjson_get_uint(value);
+	if (yyjson_is_sint(value))
+		return rounded >= -0x1p63 && rounded < 0x1p63 &&
+		       static_cast<int64_t>(rounded) == yyjson_get_sint(value);
+	return yyjson_is_real(value);
+}
+
+bool sp_json_scalar_matches(sp_json_scalar_kind kind, yyjson_val *value)
+{
+	switch (kind) {
+	case SP_JSON_BOOL:
+		return yyjson_is_bool(value);
+	case SP_JSON_TEXT:
+		return yyjson_is_str(value);
+	case SP_JSON_I64:
+		return yyjson_is_sint(value) ||
+		       (yyjson_is_uint(value) &&
+			yyjson_get_uint(value) <= INT64_MAX);
+	case SP_JSON_U64:
+		return yyjson_is_uint(value);
+	case SP_JSON_F64:
+		return float_matches(value);
+	case SP_JSON_NOT_SCALAR:
+		return false;
+	}
+	return false;
+}
+
+sp_value *sp_json_to_scalar(sp_json_scalar_kind kind, yyjson_val *value)
+{
+	if (!sp_json_scalar_matches(kind, value))
+		return nullptr;
+	switch (kind) {
+	case SP_JSON_BOOL:
+		return sp_make_bool(yyjson_get_bool(value));
+	case SP_JSON_TEXT:
+		return sp_make_text(
+			yyjson_get_str(value), yyjson_get_len(value));
+	case SP_JSON_I64:
+		return sp_make_i64(yyjson_get_sint(value));
+	case SP_JSON_U64:
+		return sp_make_u64(yyjson_get_uint(value));
+	case SP_JSON_F64:
+		return sp_make_f64(yyjson_get_num(value));
+	case SP_JSON_NOT_SCALAR:
+		return nullptr;
+	}
+	return nullptr;
 }

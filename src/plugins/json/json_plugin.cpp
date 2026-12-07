@@ -46,6 +46,34 @@ static sp_status select_value(void *state, uint64_t, const sp_value *const *in,
 		     : SP_OK;
 }
 
+static sp_status prepare_scalar(void **state, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
+{
+	yyjson_doc *doc = sp_parse(settings);
+	const char *type =
+		sp_string(yyjson_obj_get(yyjson_doc_get_root(doc), "type"));
+	bool supported = sp_json_scalar_type(type) != SP_JSON_NOT_SCALAR;
+	if (supported)
+		*state = strdup(type);
+	yyjson_doc_free(doc);
+	if (!supported)
+		return sp_fail(diag, "JSON scalar expects bool, text, i64, u64, or f64");
+	return *state ? SP_OK : sp_fail(diag, "could not allocate scalar state");
+}
+
+/* A missing required input is skipped by the runner. JSON null is a value. */
+static sp_status extract_scalar(void *state, uint64_t,
+	const sp_value *const *in, size_t, sp_emit emit, void *context,
+	sp_diagnostic *diag)
+{
+	const char *type = static_cast<const char *>(state);
+	sp_value *value = sp_json_to_scalar(sp_json_scalar_type(type),
+		sp_get_json(in[0]));
+	if (!value)
+		return sp_fail(diag, "cannot extract JSON scalar as %s", type);
+	return sp_emit_owned(emit, context, 0, value);
+}
+
 static sp_status serialize(void *, uint64_t, const sp_value *const *in, size_t,
 	sp_emit emit, void *context, sp_diagnostic *)
 {
@@ -60,12 +88,16 @@ static sp_status serialize(void *, uint64_t, const sp_value *const *in, size_t,
 
 static const sp_port json[] = {{"value", "json", 0}};
 static const sp_port text[] = {{"text", "text", 0}};
+static const sp_port scalar[] = {{"value", "$type", 0}};
 static const sp_setting pointer[] = {{"pointer", "text", 1}};
+static const sp_setting scalar_type[] = {{"type", "text", 1}};
 static const sp_action actions[] = {
 	{"json.parse", "Parse JSON", text, 1, json, 1, nullptr, 0, 0, nullptr,
 		nullptr, parse, nullptr},
 	{"json.select", "Select JSON", json, 1, json, 1, pointer, 1, 0,
 		prepare_pointer, nullptr, select_value, free},
+	{"json.scalar", "Extract JSON Scalar", json, 1, scalar, 1,
+		scalar_type, 1, 0, prepare_scalar, nullptr, extract_scalar, free},
 	{"json.serialize", "Serialize JSON", json, 1, text, 1, nullptr, 0, 0,
 		nullptr, nullptr, serialize, nullptr}};
 

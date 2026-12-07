@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "json_value.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -46,37 +47,11 @@ static bool bits_valid(yyjson_val *value)
 	return true;
 }
 
-static bool float_literal(yyjson_val *value)
+static bool binary_literal(const char *type, yyjson_val *value)
 {
-	double rounded = yyjson_get_num(value);
-	if (yyjson_is_uint(value))
-		return rounded < 0x1p64 &&
-		       static_cast<uint64_t>(rounded) == yyjson_get_uint(value);
-	if (yyjson_is_sint(value))
-		return rounded >= -0x1p63 && rounded < 0x1p63 &&
-		       static_cast<int64_t>(rounded) == yyjson_get_sint(value);
-	return yyjson_is_real(value);
-}
-
-static bool core_literal(const char *type, yyjson_val *value)
-{
-	if (!strcmp(type, "bool"))
-		return yyjson_is_bool(value);
-	if (!strcmp(type, "i64"))
-		return yyjson_is_sint(value) ||
-		       (yyjson_is_uint(value) &&
-			       yyjson_get_uint(value) <= INT64_MAX);
-	if (!strcmp(type, "u64"))
-		return yyjson_is_uint(value);
-	if (!strcmp(type, "f64"))
-		return float_literal(value);
-	if (!strcmp(type, "text"))
-		return yyjson_is_str(value);
 	if (!strcmp(type, "octets"))
 		return hex_valid(value);
-	if (!strcmp(type, "bits"))
-		return bits_valid(value);
-	return !strcmp(type, "tuple") && yyjson_is_arr(value);
+	return !strcmp(type, "bits") && bits_valid(value);
 }
 
 bool sp_literal(
@@ -86,7 +61,9 @@ bool sp_literal(
 		return false;
 	if (!sp_registry_type(registry, type))
 		return false;
-	if (core_literal(type, value))
+	if (sp_json_scalar_matches(sp_json_scalar_type(type), value) ||
+	    binary_literal(type, value) ||
+	    (!strcmp(type, "tuple") && yyjson_is_arr(value)))
 		return true;
 	char item[32];
 	if (sp_item_type(type, item, sizeof(item))) {
@@ -249,20 +226,10 @@ sp_value *sp_from_json(const sp_registry *registry, const char *type,
 		return sequence(registry, type, item, value, diag, depth);
 	if (!strcmp(type, "tuple"))
 		return sequence(registry, type, nullptr, value, diag, depth);
-	if (!core_literal(type, value))
-		return nullptr;
-	if (!strcmp(type, "bool"))
-		return sp_make_bool(yyjson_get_bool(value));
-	if (!strcmp(type, "i64"))
-		return sp_make_i64(yyjson_get_sint(value));
-	if (!strcmp(type, "u64"))
-		return sp_make_u64(yyjson_get_uint(value));
-	if (!strcmp(type, "f64"))
-		return sp_make_f64(yyjson_get_num(value));
-	if (!strcmp(type, "text"))
-		return sp_make_text(
-			yyjson_get_str(value), yyjson_get_len(value));
-	if (!strcmp(type, "octets") || !strcmp(type, "bits"))
+	sp_json_scalar_kind kind = sp_json_scalar_type(type);
+	if (kind != SP_JSON_NOT_SCALAR)
+		return sp_json_to_scalar(kind, value);
+	if (binary_literal(type, value))
 		return binary(type, value);
 	return nullptr;
 }
