@@ -21,7 +21,7 @@ RUN cmake --preset no-tests -DSP_BUILD_WEB="${SP_BUILD_WEB}" \
 
 FROM ${DEBIAN_IMAGE} AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libstdc++6 \
+    && apt-get install -y --no-install-recommends ca-certificates libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 10001 -g 10001 /workspace
 

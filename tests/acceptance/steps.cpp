@@ -14,6 +14,7 @@ THEN("^the \"([a-z-]+)\" pipeline check succeeds$")
 	if (!child) {
 		execl(PYTHON, PYTHON, PROBE, scenario.c_str(), RUNNER,
 			JSON_MODULE, COT_ENCODE, RUNTIME_CONSUMER,
+			LATTICE_EVENTS_MODULE, LATTICE_SERVER,
 			static_cast<const char *>(nullptr));
 		_exit(127);
 	}

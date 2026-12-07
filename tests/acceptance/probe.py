@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import errno
 import json
+import os
 from pathlib import Path
 import socket
 import ssl
@@ -48,8 +49,8 @@ def logged(out):
 
 
 @contextmanager
-def active(runner, *args):
-    with subprocess.Popen([runner, "run", *args], cwd=ROOT,
+def running(runner, *args, env=None):
+    with subprocess.Popen([runner, *args], cwd=ROOT, env=env,
                           text=True, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as proc:
         try:
@@ -62,6 +63,10 @@ def active(runner, *args):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.communicate()
+
+
+def active(runner, *args):
+    return running(runner, "run", *args)
 
 
 def complete(proc):
@@ -663,8 +668,130 @@ def plugins(runner, root, module):
         assert target.read_text() == "18446744073709551615"
 
 
+def wait_fixture_file(path, proc):
+    deadline = time.monotonic() + TIMEOUT
+    while proc.poll() is None and time.monotonic() < deadline:
+        try:
+            contents = path.read_text()
+            if contents:
+                return contents
+        except FileNotFoundError:
+            pass
+        time.sleep(0.01)
+    detail = proc.communicate(timeout=1) if proc.poll() is not None else ()
+    raise AssertionError(f"fixture did not create {path}: {detail}")
+
+
+@contextmanager
+def lattice_server(server, root, mode):
+    state = root / mode
+    state.mkdir()
+    cert = state / "fixture.pem"
+    key = state / "fixture.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-noenc", "-days", "1", "-subj", f"/CN={HOST}",
+                    "-addext", f"subjectAltName=IP:{HOST}", "-keyout", key,
+                    "-out", cert], check=True, capture_output=True, timeout=TIMEOUT)
+    with running(server, mode, state, key, cert) as proc:
+        port = int(wait_fixture_file(state / "port", proc))
+        environment = {
+            **os.environ,
+            "LATTICE_ENDPOINT": "localhost",
+            "ENVIRONMENT_TOKEN": ("fixture-expired-token" if mode == "auth"
+                                  else "fixture-environment-token"),
+            "SANDBOXES_TOKEN": "fixture-sandbox-token",
+            "SP_TEST_LATTICE_ADDRESS": f"{HOST}:{port}",
+            "SP_TEST_LATTICE_ROOTS": str(cert),
+            "no_grpc_proxy": HOST,
+        }
+        yield state, environment, proc
+
+
+def lattice_json_nodes(snapshot=False):
+    return [
+        card("lattice", "lattice.entity.stream", {"snapshot": True} if snapshot else None),
+        card("serialize", "json.serialize", value=output("lattice", "event")),
+        card("octets", "core.cast", {"type": "octets"}, value=output("serialize", "text")),
+    ]
+
+
+def lattice_event(kind, alias=None):
+    entity = {"entityId": "sim-demo-1"}
+    if alias:
+        entity["aliases"] = {"name": alias}
+    return {"eventType": f"EVENT_TYPE_{kind}", "time": "2025-01-01T00:00:00.250Z",
+            "entity": entity}
+
+
+def lattice_snapshot(runner, root, module, server):
+    for mode in ("snapshot", "empty"):
+        dest = root / f"{mode}.json"
+        path = flow_file(root, lattice_json_nodes(snapshot=True) + [
+            card("save", "file.write", {"path": str(dest)}, data=output("octets", "value")),
+        ])
+        with lattice_server(server, root, mode) as (_state, environment, _fixture):
+            with running(runner, "--module", module, "run", path, env=environment) as proc:
+                rows = complete(proc)
+        if mode == "empty":
+            assert not rows and not dest.exists(), rows
+        else:
+            assert [(row["event"], row["status"]) for row in rows
+                    if row["node"] == "lattice"] == [(1, "ok")], rows
+            assert json.loads(dest.read_text()) == lattice_event("PREEXISTING", "Training fixture")
+
+
+def lattice_live(runner, root, module, server):
+    dest = root / "unrelated-message"
+    with bound_udp() as sink, bound_udp() as sender:
+        with bound_udp() as reservation:
+            port = reservation.getsockname()[1]
+        path = flow_file(root, lattice_json_nodes() + [
+            card("send", "udp.send", {"address": HOST, "port": sink.getsockname()[1]},
+                 data=output("octets", "value")),
+            card("unrelated", "udp.receive", {"address": HOST, "port": port}),
+            card("save", "file.write", {"path": str(dest)}, data=output("unrelated", "data")),
+        ])
+        with lattice_server(server, root, "live") as (state, environment, fixture):
+            with running(runner, "--module", module, "run", path, env=environment) as proc:
+                wait_fixture_file(state / "quiet", fixture)
+                children = Path(f"/proc/{proc.pid}/task/{proc.pid}/children").read_text().split()
+                assert len(children) == 1, children
+                wait_udp(proc, HOST, port)
+                udp_send(sender, b"ready while Lattice is quiet", port)
+                assert wait_fixture_file(dest, proc) == "ready while Lattice is quiet"
+                (state / "resume").touch()
+                payloads = [json.loads(sink.recv(65507)) for _ in range(4)]
+                proc.terminate()
+                rows = complete(proc)
+            wait_fixture_file(state / "cancelled", fixture)
+            assert not Path(f"/proc/{children[0]}").exists(), "subscriber was not reaped"
+
+    assert payloads == [lattice_event("PREEXISTING", "Training fixture"),
+                        lattice_event("PREEXISTING", "Training fixture"),
+                        lattice_event("UPDATE", "Updated fixture"), lattice_event("DELETED")], payloads
+    source_rows = [(row["node"], row["event"], row["status"]) for row in rows
+                   if row["node"] in ("lattice", "unrelated")]
+    assert source_rows == [("unrelated", 1, "ok")] + [
+        ("lattice", event, "ok") for event in range(2, 6)
+    ], rows
+
+
+def lattice_auth(runner, root, module, server):
+    path = flow_file(root, [card("lattice", "lattice.entity.stream")])
+    with lattice_server(server, root, "auth") as (_state, environment, _fixture):
+        proc = subprocess.run([runner, "--module", module, "run", path], cwd=ROOT,
+                              env=environment, capture_output=True, text=True, timeout=TIMEOUT)
+    rows = logged(proc.stdout)
+    assert proc.returncode == 1 and len(rows) == 1, proc
+    row = rows[0]
+    assert row["node"] == "lattice" and row["status"] == "error", row
+    assert "UNAUTHENTICATED" in row["diagnostic"], row
+    assert environment["ENVIRONMENT_TOKEN"] not in proc.stdout + proc.stderr, proc
+    assert environment["SANDBOXES_TOKEN"] not in proc.stdout + proc.stderr, proc
+
+
 def main():
-    scenario, runner, module, encoder, consumer = sys.argv[1:]
+    scenario, runner, module, encoder, consumer, lattice_events_module, server = sys.argv[1:]
     with TemporaryDirectory(prefix="stream-acceptance-") as temp:
         root = Path(temp)
         cases = {
@@ -682,6 +809,9 @@ def main():
             "tak-multiple": lambda: tak(runner, root, encoder, protobuf=False, multiple=True),
             "plugins": lambda: plugins(runner, root, module),
             "runtime": lambda: run(consumer, module),
+            "lattice-snapshot": lambda: lattice_snapshot(runner, root, lattice_events_module, server),
+            "lattice-live": lambda: lattice_live(runner, root, lattice_events_module, server),
+            "lattice-auth": lambda: lattice_auth(runner, root, lattice_events_module, server),
         }
         cases[scenario]()
 

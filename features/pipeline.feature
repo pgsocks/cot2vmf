@@ -40,3 +40,12 @@ Feature: Run a typed stream pipeline
 
   Scenario: A C11 host pumps events through a statically registered producer and shared JSON actions
     Then the "runtime" pipeline check succeeds
+
+  Scenario: Subscribe to finite snapshots of simulated Lattice entities
+    Then the "lattice-snapshot" pipeline check succeeds
+
+  Scenario: Reconnect a live Lattice stream and receive entity changes alongside UDP
+    Then the "lattice-live" pipeline check succeeds
+
+  Scenario: Report Lattice authentication failure without exposing credentials
+    Then the "lattice-auth" pipeline check succeeds

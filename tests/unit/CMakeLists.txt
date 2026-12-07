@@ -1,14 +1,18 @@
-add_executable(unit_tests main.cpp pipeline.cpp project.cpp c_header.c)
-target_link_libraries(unit_tests PRIVATE GTest::gtest sp_runner sp_files)
+add_executable(unit_tests main.cpp pipeline.cpp project.cpp c_header.c
+	lattice_events.cpp)
+target_link_libraries(unit_tests PRIVATE GTest::gtest sp_runner sp_files
+	sp_lattice_frame)
 foreach(module type_module conflict_module legacy_module)
 	add_library(${module} MODULE type_module.c)
 	target_link_libraries(${module} PRIVATE sp_values)
 endforeach()
 target_compile_definitions(conflict_module PRIVATE TEST_CONFLICTING_TYPE)
 target_compile_definitions(legacy_module PRIVATE TEST_LEGACY_TYPE)
-add_dependencies(unit_tests stream_json type_module conflict_module legacy_module)
+add_dependencies(unit_tests stream_json type_module
+	conflict_module legacy_module stream_lattice_events)
 target_compile_definitions(unit_tests PRIVATE
 	JSON_MODULE="$<TARGET_FILE:stream_json>"
+	LATTICE_EVENTS_MODULE="$<TARGET_FILE:stream_lattice_events>"
 	TYPE_MODULE="$<TARGET_FILE:type_module>"
 	CONFLICT_MODULE="$<TARGET_FILE:conflict_module>"
 	LEGACY_MODULE="$<TARGET_FILE:legacy_module>")

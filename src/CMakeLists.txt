@@ -18,6 +18,7 @@ add_subdirectory(plugins/xml)
 add_subdirectory(plugins/tak)
 add_subdirectory(plugins/json)
 add_subdirectory(plugins/vmf)
+add_subdirectory(plugins/lattice_events)
 
 add_library(sp_runner STATIC config_value.cpp graph.cpp project.cpp record.cpp
 	registry.cpp builtin.cpp)

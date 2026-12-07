@@ -1,0 +1,197 @@
+#include "event_frame.h"
+#include "internal.h"
+
+#include <gtest/gtest.h>
+
+#include <arpa/inet.h>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <string>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace
+{
+
+struct registry_fixture {
+	sp_registry registry{};
+	sp_diagnostic diag{};
+
+	~registry_fixture() { sp_registry_destroy(&registry); }
+};
+
+struct scoped_env {
+	const char *name;
+	std::optional<std::string> original;
+
+	explicit scoped_env(const char *name) : name(name)
+	{
+		if (const char *value = getenv(name))
+			original = value;
+	}
+
+	~scoped_env()
+	{
+		if (original)
+			setenv(name, original->c_str(), 1);
+		else
+			unsetenv(name);
+	}
+};
+
+std::string flow(const char *settings)
+{
+	return std::string(R"({"format":"stream-pipeline/1","nodes":[)") +
+	       R"({"id":"lattice","action":"lattice.entity.stream",)"
+	       R"("settings":)" +
+	       settings + "}]}";
+}
+
+TEST(LatticeEvents, CatalogRegistersOneTypedSourceOnExplicitLoad)
+{
+	registry_fixture fixture;
+	ASSERT_EQ(SP_OK, sp_registry_init(&fixture.registry, false,
+		&fixture.diag));
+	size_t count = fixture.registry.count;
+	const std::string text = flow("{}");
+	sp_graph *graph = nullptr;
+	EXPECT_EQ(SP_ERROR, sp_compile(&fixture.registry, text.data(),
+		text.size(), &graph, &fixture.diag));
+	ASSERT_EQ(SP_OK, sp_registry_load(&fixture.registry,
+		LATTICE_EVENTS_MODULE, &fixture.diag)) << fixture.diag.text;
+	ASSERT_EQ(count + 1, fixture.registry.count);
+	const sp_action &card = *fixture.registry.actions[count];
+	EXPECT_STREQ("lattice.entity.stream", card.name);
+	EXPECT_EQ(SP_SOURCE, card.flags);
+	EXPECT_EQ(0u, card.input_count);
+	ASSERT_EQ(1u, card.output_count);
+	EXPECT_STREQ("event", card.outputs[0].name);
+	EXPECT_STREQ("json", card.outputs[0].type);
+	ASSERT_EQ(1u, card.setting_count);
+	EXPECT_STREQ("snapshot", card.settings[0].name);
+	EXPECT_STREQ("bool", card.settings[0].type);
+	EXPECT_FALSE(card.settings[0].required);
+	ASSERT_EQ(SP_OK, sp_compile(&fixture.registry, text.data(), text.size(),
+		&graph, &fixture.diag)) << fixture.diag.text;
+	sp_graph_destroy(graph);
+}
+
+TEST(LatticeEvents, ValidatesSettingsBeforeCheckingCredentialsAtOpen)
+{
+	registry_fixture fixture;
+	ASSERT_EQ(SP_OK, sp_registry_init(&fixture.registry, true,
+		&fixture.diag));
+	ASSERT_EQ(SP_OK, sp_registry_load(&fixture.registry,
+		LATTICE_EVENTS_MODULE, &fixture.diag)) << fixture.diag.text;
+	scoped_env endpoint("LATTICE_ENDPOINT");
+	scoped_env environment_token("ENVIRONMENT_TOKEN");
+	scoped_env sandboxes_token("SANDBOXES_TOKEN");
+	ASSERT_EQ(0, unsetenv(endpoint.name));
+	ASSERT_EQ(0, unsetenv(environment_token.name));
+	ASSERT_EQ(0, unsetenv(sandboxes_token.name));
+
+	sp_graph *graph = nullptr;
+	std::string text = flow(R"({"snapshot":"true"})");
+	EXPECT_EQ(SP_ERROR, sp_compile(&fixture.registry, text.data(),
+		text.size(), &graph, &fixture.diag));
+	EXPECT_NE(nullptr, strstr(fixture.diag.text, "snapshot"));
+
+	text = flow(R"({"snapshot":true})");
+	auto expect_open_error = [&](const char *name) {
+		ASSERT_EQ(SP_OK, sp_compile(&fixture.registry, text.data(),
+			text.size(), &graph, &fixture.diag))
+			<< fixture.diag.text;
+		std::unique_ptr<sp_graph, decltype(&sp_graph_destroy)> owned(
+			graph, sp_graph_destroy);
+		EXPECT_EQ(SP_ERROR, sp_graph_open(graph, &fixture.diag));
+		EXPECT_NE(nullptr, strstr(fixture.diag.text, name));
+		EXPECT_EQ(nullptr, strstr(fixture.diag.text, "fixture-secret"));
+	};
+	ASSERT_NO_FATAL_FAILURE(expect_open_error(endpoint.name));
+	ASSERT_EQ(0, setenv(endpoint.name, "https://fixture-secret", 1));
+	ASSERT_NO_FATAL_FAILURE(expect_open_error(endpoint.name));
+	ASSERT_EQ(0, setenv(endpoint.name, "simulated.example", 1));
+	ASSERT_NO_FATAL_FAILURE(expect_open_error(environment_token.name));
+	ASSERT_EQ(0, setenv(environment_token.name, "fixture-secret", 1));
+	ASSERT_EQ(0, setenv(sandboxes_token.name, "Bearer fixture-secret", 1));
+	ASSERT_NO_FATAL_FAILURE(expect_open_error(sandboxes_token.name));
+}
+
+class LatticeFrame : public ::testing::Test {
+protected:
+	int sockets[2] = {-1, -1};
+	lattice_frame_reader frame{};
+	sp_diagnostic diag{};
+
+	void SetUp() override
+	{
+		ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
+	}
+
+	void TearDown() override
+	{
+		for (int fd : sockets)
+			if (fd >= 0)
+				close(fd);
+		lattice_frame_clear(&frame);
+	}
+
+	void send_bytes(const void *bytes, size_t size)
+	{
+		ASSERT_EQ(static_cast<ssize_t>(size),
+			send(sockets[1], bytes, size, MSG_NOSIGNAL));
+	}
+
+	void send_header(uint8_t kind, uint32_t size)
+	{
+		uint8_t header[LATTICE_FRAME_HEADER_SIZE] = {kind};
+		size = htonl(size);
+		memcpy(header + 1, &size, sizeof(size));
+		send_bytes(header, sizeof(header));
+	}
+
+	sp_status poll()
+	{
+		return lattice_frame_read(sockets[0], &frame, &diag);
+	}
+};
+
+TEST_F(LatticeFrame, KeepsPartialHeaderAndBodyAndReadsOneFrameAtATime)
+{
+	EXPECT_EQ(SP_IDLE, poll());
+	const uint8_t partial[] = {LATTICE_EVENT_FRAME, 0, 0};
+	const uint8_t remaining[] = {0, 2, '{'};
+	send_bytes(partial, sizeof(partial));
+	EXPECT_EQ(SP_IDLE, poll());
+	send_bytes(remaining, sizeof(remaining));
+	EXPECT_EQ(SP_IDLE, poll());
+	send_bytes("}", 1);
+	send_header(LATTICE_END_FRAME, 0);
+	ASSERT_EQ(SP_OK, poll());
+	EXPECT_EQ("{}", std::string(frame.body, frame.size));
+	lattice_frame_clear(&frame);
+	ASSERT_EQ(SP_OK, poll());
+	EXPECT_EQ(LATTICE_END_FRAME, frame.header[0]);
+	EXPECT_EQ(0u, frame.size);
+}
+
+TEST_F(LatticeFrame, RejectsAnOversizedEventWithoutAllocatingItsBody)
+{
+	send_header(LATTICE_EVENT_FRAME, SP_VALUE_MAX_BYTES + 1);
+	EXPECT_EQ(SP_ERROR, poll());
+	EXPECT_EQ(nullptr, frame.body);
+}
+
+TEST_F(LatticeFrame, ReportsAnUnexpectedCloseDuringAFrame)
+{
+	send_header(LATTICE_EVENT_FRAME, 2);
+	send_bytes("{", 1);
+	ASSERT_EQ(0, shutdown(sockets[1], SHUT_WR));
+	EXPECT_EQ(SP_IDLE, poll());
+	EXPECT_EQ(SP_ERROR, poll());
+	EXPECT_NE(nullptr, strstr(diag.text, "closed"));
+}
+
+}
