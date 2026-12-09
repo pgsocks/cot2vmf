@@ -127,6 +127,7 @@ function notice(text, error = false) {
 }
 
 function edit() {
+	byId("memory-estimate").hidden = true;
 	if (!dirty) notice("Unsaved changes");
 	dirty = true;
 }
@@ -1493,6 +1494,13 @@ function flowText() {
 	return pretty(flow) + "\n";
 }
 
+function showMemoryEstimate(bytes, snapshot) {
+	if (drafts.size || snapshot !== pretty(flow) + "\n") return;
+	const estimate = byId("memory-estimate");
+	estimate.textContent = `Pipeline memory pool: ${bytes.toLocaleString()} bytes (excludes SDK heap)`;
+	estimate.hidden = false;
+}
+
 async function init() {
 	flow = empty();
 	const [catalog, types] = await Promise.all([api("catalog"), api("types")]);
@@ -1532,10 +1540,17 @@ async function init() {
 		link.click();
 		setTimeout(() => URL.revokeObjectURL(url), 1000);
 	});
-	runClick("validate", async () => notice((await api("validate", "POST", flowText())).message));
+	runClick("validate", async () => {
+		const snapshot = flowText();
+		byId("memory-estimate").hidden = true;
+		const result = await api("validate", "POST", snapshot);
+		showMemoryEstimate(result.memory_bytes, snapshot);
+		notice(result.message);
+	});
 	runClick("save", async () => {
 		const snapshot = flowText();
 		const result = await api("flow", "POST", snapshot);
+		showMemoryEstimate(result.memory_bytes, snapshot);
 		dirty = drafts.size > 0 || snapshot !== pretty(flow) + "\n";
 		notice(dirty ? "Saved snapshot · unsaved changes" : result.message);
 	});

@@ -89,6 +89,13 @@ void sp_runtime_destroy(sp_runtime *runtime);
 sp_status sp_flow_compile(sp_runtime *runtime, const char *json, size_t size,
 	sp_flow **out, sp_diagnostic *diagnostic);
 
+/* Bytes reserved for the compiled flow's allocation pool, including block
+ * metadata within the pool. This excludes the pool header, graph storage,
+ * and allocations owned by SDKs. The reservation is made during compilation.
+ * NULL returns zero.
+ */
+size_t sp_flow_memory_bytes(const sp_flow *flow);
+
 /* Open resources and stage any one-shot file input. Destroy the flow after
  * an open failure. A successful open permits pump or run.
  */

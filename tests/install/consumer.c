@@ -147,8 +147,12 @@ int main(int argc, char **argv)
 	CHECK(metadata && strstr(metadata, "\"json\""));
 	CHECK(sp_flow_compile(runtime, flow_json, sizeof(flow_json) - 1,
 		&flow, &diag) == SP_OK);
+	CHECK(sp_flow_memory_bytes(NULL) == 0);
+	size_t memory_bytes = sp_flow_memory_bytes(flow);
+	CHECK(memory_bytes > 0);
 	CHECK(sp_runtime_register(runtime, register_late, &diag) == SP_ERROR);
 	CHECK(sp_flow_open(flow, &diag) == SP_OK);
+	CHECK(sp_flow_memory_bytes(flow) == memory_bytes);
 	if (argc == 3) {
 		CHECK(sp_flow_compile(runtime, legacy_json,
 			sizeof(legacy_json) - 1, &legacy, &diag) == SP_OK);

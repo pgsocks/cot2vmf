@@ -315,8 +315,15 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await literal.fill("-0.125");
 		await page.getByRole("button", {name: "Validate", exact: true}).click();
 		await expect(notice).toHaveText("Valid flow");
+		const memory = page.locator("#memory-estimate");
+		await expect(memory).toContainText(/Pipeline memory pool: [\d,]+ bytes/);
+		await expect(memory).toContainText("excludes SDK heap");
+		await literal.fill("-0.25");
+		await expect(memory).toBeHidden();
+		await literal.fill("-0.125");
 		await page.getByRole("button", {name: "Save flow", exact: true}).click();
 		await expect(notice).toHaveText("Flow saved");
+		await expect(memory).toBeVisible();
 
 		const savedText = await fs.readFile(target, "utf8");
 		expect(savedText).toContain("18446744073709551615");

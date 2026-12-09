@@ -111,6 +111,11 @@ sp_status sp_flow_compile(sp_runtime *runtime, const char *json, size_t size,
 	return SP_OK;
 }
 
+size_t sp_flow_memory_bytes(const sp_flow *flow)
+{
+	return flow ? sp_graph_memory_bytes(flow->graph) : 0;
+}
+
 sp_status sp_flow_open(sp_flow *flow, sp_diagnostic *diag)
 {
 	return flow ? sp_graph_open(flow->graph, diag)

@@ -114,6 +114,7 @@ struct sp_graph {
 	queued_event *events;
 	size_t event_capacity;
 	sp_memory_pool *memory;
+	size_t memory_bytes;
 	size_t free_event;
 	producer_context *producers;
 	size_t producer_count;
@@ -1113,8 +1114,15 @@ static sp_status reserve_flow_memory(sp_graph *graph, sp_diagnostic *diag)
 		!sp_memory_reservation(1, 1, &bytes))
 		return sp_fail(diag, "flow memory exceeds limits");
 	graph->memory = sp_memory_pool_create(bytes);
+	if (graph->memory)
+		graph->memory_bytes = bytes;
 	return graph->memory ? SP_OK :
 		sp_fail(diag, "could not reserve flow memory");
+}
+
+size_t sp_graph_memory_bytes(const sp_graph *graph)
+{
+	return graph->memory_bytes;
 }
 
 sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,

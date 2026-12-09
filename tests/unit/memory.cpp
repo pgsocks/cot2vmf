@@ -313,4 +313,25 @@ TEST(FlowMemory, OpenAndDispatchUseTheCompiledPool)
 	EXPECT_FALSE(event.failed);
 }
 
+TEST(FlowMemory, PublicQueryReportsTheCompiledReservation)
+{
+	static const char project[] = R"({
+		"format":"stream-pipeline/3",
+		"records":{},"pipelines":{},
+		"entry":{"name":"run","nodes":[
+			{"id":"probe","action":"test.pool"}
+		]}
+	})";
+	program_scope program;
+	ASSERT_EQ(SP_OK, sp_registry_init(
+		&program.registry, false, &program.diag));
+	ASSERT_EQ(SP_OK, sp_registry_register_v4(
+		&program.registry, add_probe, &program.diag));
+	ASSERT_EQ(SP_OK, program.compile(project)) << program.diag.text;
+	size_t bytes = sp_graph_memory_bytes(program.graph);
+	EXPECT_GT(bytes, 0u);
+	ASSERT_EQ(SP_OK, sp_graph_open(program.graph, &program.diag));
+	EXPECT_EQ(bytes, sp_graph_memory_bytes(program.graph));
+}
+
 }
