@@ -69,7 +69,7 @@ static sp_status udp_sink(void *, uint64_t, const sp_value *const *in, size_t,
 
 static sp_status register_sinks(const sp_host_v4 *host)
 {
-	static const sp_port identifier[] = {{"value", "text", 0}};
+	static const sp_port identifier[] = {{"value", "octets", 0}};
 	static const sp_port packet[] = {{"data", "octets", 0}};
 	static const sp_action actions[] = {
 		{"benchmark.entity-id", "Benchmark Entity ID", identifier, 1,
@@ -131,16 +131,23 @@ static void send_samples(uint16_t port, size_t count, std::atomic_bool &failed)
 	close(fd);
 }
 
-static std::string flow_document(bool snapshot, uint16_t udp_port)
+static std::string flow_document(const lattice_benchmark_case &workload,
+	uint16_t udp_port)
 {
 	std::string nodes =
-		R"({"id":"lattice","action":"lattice.entity.stream")";
-	if (snapshot)
-		nodes += R"(,"settings":{"snapshot":true})";
-	nodes += R"(},{"id":"identity","action":"lattice.event.entity-id",
+		R"({"id":"lattice","action":"lattice.entity.stream",)"
+		R"("settings":{"max_message_bytes":)" +
+		std::to_string(workload.alias_bytes + 65536u);
+	if (workload.snapshot)
+		nodes += R"(,"snapshot":true)";
+	nodes += "}";
+	nodes += R"(},{"id":"identity","action":"lattice.field.path",
+		"settings":{"path":"entity.entity_id"},
 		"inputs":{"event":{"node":"lattice","output":"event"}}},
+		{"id":"field","action":"lattice.field.info",
+		"inputs":{"event":{"node":"identity","output":"event"}}},
 		{"id":"check","action":"benchmark.entity-id",
-		"inputs":{"value":{"node":"identity","output":"value"}}})";
+		"inputs":{"value":{"node":"field","output":"part"}}})";
 	if (udp_port)
 		nodes += R"(,{"id":"udp","action":"udp.receive",
 			"settings":{"address":"127.0.0.1","port":)" +
@@ -263,7 +270,7 @@ int main(int argc, char **argv)
 	measure.udp.reserve(workload->udp_messages);
 	result = &measure;
 	const std::string document =
-		flow_document(workload->snapshot, udp_port);
+		flow_document(*workload, udp_port);
 	uint64_t start = now_ns();
 	bool ready = sp_runtime_create(true, &runtime, &diagnostic) == SP_OK;
 	ready = ready &&

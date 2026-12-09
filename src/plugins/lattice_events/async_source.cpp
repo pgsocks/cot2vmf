@@ -1,5 +1,6 @@
 #include "async_source.h"
 #include "entity_event.h"
+#include "field_event.h"
 #include "plugin_support.h"
 #include "protocol.h"
 
@@ -9,6 +10,7 @@
 #include <grpcpp/grpcpp.h>
 
 #include <new>
+#include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +27,7 @@ enum async_phase {
 	READ_READY,
 	READ_PENDING,
 	EVENT_READY,
+	WALK_READY,
 	FINISH_READY,
 	FINISH_PENDING,
 	RETRY_WAIT,
@@ -46,11 +49,15 @@ struct lattice_async_source {
 	gpr_timespec retry_at;
 	unsigned retry_ms;
 	unsigned jitter;
+	lattice_field_walk *walk;
 	async_phase phase;
 	bool snapshot;
 	bool received_response;
 	bool failed;
 	bool cancelled;
+	bool pending_abort_error;
+	int max_message_bytes;
+	sp_diagnostic abort_error;
 };
 
 static_assert(alignof(lattice_async_source) <= alignof(max_align_t));
@@ -151,7 +158,8 @@ static bool load_fixture_roots(grpc::SslCredentialsOptions *tls,
 #endif
 
 sp_status lattice_async_open(bool snapshot, bool all_components,
-	const char *components, lattice_async_source **out, sp_diagnostic *diag)
+	const char *components, int max_message_bytes, lattice_async_source **out,
+	sp_diagnostic *diag)
 {
 	*out = nullptr;
 	const char *endpoint = getenv("LATTICE_ENDPOINT");
@@ -178,7 +186,7 @@ sp_status lattice_async_open(bool snapshot, bool all_components,
 	if (!load_fixture_roots(&tls, roots))
 		return sp_fail(diag, "could not read Lattice fixture CA");
 #endif
-	void *storage = sp_allocate(sizeof(lattice_async_source));
+	void *storage = sp_allocate_class(4, sizeof(lattice_async_source));
 	if (!storage)
 		return sp_fail(diag, "could not allocate Lattice async state");
 
@@ -187,6 +195,7 @@ sp_status lattice_async_open(bool snapshot, bool all_components,
 	source->authorization.assign("Bearer ").append(environment_token);
 	source->sandbox_authorization.assign("Bearer ").append(sandboxes_token);
 	source->snapshot = snapshot;
+	source->max_message_bytes = max_message_bytes;
 	source->retry_ms = 1000;
 	gpr_timespec now = gpr_now(GPR_CLOCK_MONOTONIC);
 	source->jitter = static_cast<unsigned>(now.tv_nsec) ^
@@ -198,7 +207,7 @@ sp_status lattice_async_open(bool snapshot, bool all_components,
 	else
 		set_components(&source->request, components);
 	grpc::ChannelArguments args;
-	args.SetMaxReceiveMessageSize(SP_VALUE_MAX_BYTES);
+	args.SetMaxReceiveMessageSize(max_message_bytes);
 	source->stub = em::EntityManagerAPI::NewStub(grpc::CreateCustomChannel(
 		target, grpc::SslCredentials(tls), args)).release();
 	start_attempt(source);
@@ -222,7 +231,8 @@ static sp_status report_failure(grpc::StatusCode status, sp_diagnostic *diag)
 		return sp_fail(diag, "Lattice stream failed: INVALID_ARGUMENT");
 	case grpc::StatusCode::RESOURCE_EXHAUSTED:
 		return sp_fail(
-			diag, "Lattice stream failed: RESOURCE_EXHAUSTED");
+			diag, "Lattice stream failed: RESOURCE_EXHAUSTED "
+			"(check max_message_bytes)");
 	case grpc::StatusCode::UNAVAILABLE:
 		return sp_fail(diag, "Lattice stream failed: UNAVAILABLE");
 	default:
@@ -300,16 +310,61 @@ static sp_status poll_completion(lattice_async_source *source,
 static sp_status publish_event(lattice_async_source *source,
 	sp_event_writer *writer, sp_event_permit permit, sp_diagnostic *diag)
 {
-	const sp_value *event = lattice_entity_event_take(
-		source->response.release_entity_event(), diag);
-	if (event) {
+	if (!source->walk) {
+		if (source->response.ByteSizeLong() >
+			static_cast<size_t>(source->max_message_bytes)) {
+			source->failed = true;
+			source->rpc->TryCancel();
+			source->phase = FINISH_READY;
+			return sp_fail(diag, "Lattice response exceeds max_message_bytes");
+		}
+		auto *message = source->response.release_entity_event();
+		source->walk = lattice_field_walk_create(message, true, diag);
+		if (!source->walk) {
+			delete message;
+			source->failed = true;
+			source->rpc->TryCancel();
+			source->phase = FINISH_READY;
+			return SP_ERROR;
+		}
+		source->phase = WALK_READY;
+		return SP_IDLE;
+	}
+	sp_value *event = nullptr;
+	sp_status next = SP_IDLE;
+	for (unsigned step = 0; step < 16 && next == SP_IDLE; ++step)
+		next = lattice_field_walk_next(source->walk, &event, diag);
+	if (next == SP_OK) {
 		sp_status status = sp_event_push(writer, permit, &event, 1);
 		sp_value_release(event);
-		if (status == SP_OK) {
-			source->phase = READ_READY;
+		if (status == SP_OK)
 			return SP_OK;
-		}
 		sp_fail(diag, "could not publish Lattice entity event");
+	}
+	if (next == SP_IDLE)
+		return SP_IDLE;
+	if (next == SP_END) {
+		lattice_field_walk_destroy(source->walk);
+		source->walk = nullptr;
+		source->phase = READ_READY;
+		return SP_IDLE;
+	}
+	if (next == SP_ERROR) {
+		if (diag)
+			source->abort_error = *diag;
+		sp_value *abort = nullptr;
+		sp_diagnostic abort_diag = {};
+		if (lattice_field_walk_abort(source->walk, &abort,
+			    &abort_diag) == SP_OK) {
+			sp_status pushed = sp_event_push(writer, permit, &abort, 1);
+			sp_value_release(abort);
+			if (pushed == SP_OK) {
+				lattice_field_walk_destroy(source->walk);
+				source->walk = nullptr;
+				source->pending_abort_error = true;
+				return SP_OK;
+			}
+		}
 	}
 	source->failed = true;
 	source->rpc->TryCancel();
@@ -322,6 +377,15 @@ sp_status lattice_async_poll(lattice_async_source *source,
 {
 	if (source->cancelled)
 		return SP_END;
+	if (source->pending_abort_error) {
+		source->pending_abort_error = false;
+		if (diag)
+			*diag = source->abort_error;
+		source->failed = true;
+		source->rpc->TryCancel();
+		source->phase = FINISH_READY;
+		return SP_ERROR;
+	}
 	sp_event_permit permit;
 	switch (source->phase) {
 	case START_PENDING:
@@ -330,6 +394,7 @@ sp_status lattice_async_poll(lattice_async_source *source,
 	case READ_READY:
 	case READ_PENDING:
 	case EVENT_READY:
+	case WALK_READY:
 		/* Permits expire at the end of a poll. A read in flight or a
 		 * staged response uses this source's single response slot.
 		 */
@@ -370,6 +435,8 @@ void lattice_async_destroy(lattice_async_source *source)
 {
 	if (!source)
 		return;
+	lattice_field_walk_destroy(source->walk);
+	source->walk = nullptr;
 	lattice_async_cancel(source);
 	void *tag;
 	bool ok;

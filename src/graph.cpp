@@ -1,4 +1,5 @@
 #include "memory.h"
+#include "json_value.h"
 #include "record.h"
 #include "vmf_plugin.h"
 
@@ -38,6 +39,7 @@ struct binding {
 	result literal;
 	size_t variable; /* One-based reference to a clause variable. */
 	sp_argument_mode mode;
+	char type[SP_TYPE_MAX_BYTES + 1];
 };
 
 enum card_kind { NATIVE_CARD, CALL_CARD, MAKE_RECORD_CARD, GET_RECORD_CARD };
@@ -67,12 +69,29 @@ struct node {
 	yyjson_val *inputs;
 	binding in[SP_PORT_LIMIT];
 	result out[SP_PORT_LIMIT];
+	const node *last_consumer[SP_PORT_LIMIT];
+	bool terminal_output[SP_PORT_LIMIT];
+	sp_value_bound output_bounds[SP_PORT_LIMIT];
+	bool inline_output[SP_PORT_LIMIT];
+	size_t inline_size[SP_PORT_LIMIT];
+	sp_action_memory planned_memory;
+	sp_allocation_class builtin_classes[2];
+	sp_memory_account *account;
+	size_t account_index;
+	size_t account_limit;
 	char types[SP_PORT_LIMIT][32];
 	size_t input_count;
 	void *state;
 	bool ordered;
 	bool active;
 	bool event_dependent;
+	bool pipeline_owned_outputs;
+	bool class_outputs;
+	bool disabled_plan;
+	bool planned_array;
+	bool planned_join;
+	bool planned_record;
+	bool planned_length;
 	bool exhausted;
 	bool needed;
 	bool failed;
@@ -107,6 +126,7 @@ struct sp_graph {
 	node *nodes;
 	node **order;
 	call_frame *call_frames;
+	sp_memory_account *framework_account;
 	size_t count;
 	node **sources;
 	size_t source_count;
@@ -160,8 +180,12 @@ void sp_graph_destroy(sp_graph *graph)
 		node *card = graph->order && graph->order[i - 1]
 				     ? graph->order[i - 1]
 				     : nullptr;
-		if (card && card->action->destroy && card->state)
+		if (card && card->action->destroy && card->state) {
+			sp_memory_account *previous_account =
+				sp_memory_use_account(card->account);
 			card->action->destroy(card->state);
+			sp_memory_use_account(previous_account);
+		}
 	}
 	for (size_t i = 0; graph->nodes && i < graph->count; ++i) {
 		node *card = graph->nodes + i;
@@ -177,10 +201,10 @@ void sp_graph_destroy(sp_graph *graph)
 	if (graph->document)
 		sp_project_destroy(graph->project);
 	yyjson_doc_free(graph->document);
-	free(graph->call_frames);
-	free(graph->sources);
-	free(graph->events);
-	free(graph->producers);
+	sp_deallocate(graph->call_frames);
+	sp_deallocate(graph->sources);
+	sp_deallocate(graph->events);
+	sp_deallocate(graph->producers);
 	free(graph->nodes);
 	free(graph->order);
 	free(graph);
@@ -188,6 +212,8 @@ void sp_graph_destroy(sp_graph *graph)
 		sp_memory_use(previous);
 		sp_memory_pool_release(memory);
 	}
+	if (!sp_memory_has_current())
+		sp_backing_leases_drain();
 }
 
 static bool resolve_type(const sp_graph *graph, const node *card,
@@ -425,6 +451,10 @@ static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 				return SP_ERROR;
 		}
 		const sp_action *action = card->action;
+		card->pipeline_owned_outputs =
+			sp_registry_action_abi(registry, action) == SP_ABI_V5;
+		card->class_outputs =
+		        sp_registry_class_outputs(registry, action);
 		for (size_t j = 0; j < action->output_count; ++j) {
 			if (!resolve_type(graph, card, action->outputs[j].type,
 				    card->types[j]) ||
@@ -586,6 +616,7 @@ static sp_status bind_input(sp_graph *graph, node *card, const sp_port *port,
 		return sp_fail(diag, "%s: too many inputs", card->id);
 	size_t index = card->input_count++;
 	binding *bind = card->in + index;
+	snprintf(bind->type, sizeof(bind->type), "%s", type);
 	bind->mode = card->target ? card->target->inputs[index].mode
 		     : (port->flags & SP_OPTIONAL) ? SP_OPTIONAL_ARGUMENT
 						   : SP_REQUIRED_ARGUMENT;
@@ -694,14 +725,50 @@ static sp_status assign_domains(sp_graph *graph, sp_diagnostic *diag)
 	return SP_OK;
 }
 
+static bool within_output_bound(
+	const node *card, size_t port, const sp_value *value)
+{
+	if (card->class_outputs && value &&
+		!sp_memory_is_account_class(value, card->account))
+		return false;
+	const sp_value_bound *bound = card->output_bounds + port;
+	if (!bound->bounded || !value)
+		return true;
+	if (!strcmp(card->types[port], "tuple"))
+		return bound->bytes % sizeof(sp_value *) == 0 &&
+		       sp_get_count(value) <= bound->bytes / sizeof(sp_value *);
+	char element[SP_TYPE_MAX_BYTES + 1];
+	size_t length = 0;
+	if (sp_list_type(card->types[port], element, sizeof(element), &length))
+		return bound->bytes % sizeof(sp_value *) == 0 &&
+		       sp_get_count(value) <= bound->bytes / sizeof(sp_value *);
+	if (!strcmp(card->types[port], "json")) {
+		size_t content = 0;
+		if (!bound->content_bounded ||
+			!sp_json_content_bound(value, &content) ||
+			content > bound->content_bytes)
+			return false;
+	}
+	if (card->inline_output[port]) {
+		size_t size = 0;
+		return sp_value_inline_size(value, &size) &&
+			size >= card->inline_size[port] && size <= bound->bytes;
+	}
+	sp_span span = sp_get_span(value);
+	return !span.data || span.size <= bound->bytes;
+}
+
 static sp_status capture(void *context, size_t port, const sp_value *value)
 {
 	auto *card = static_cast<node *>(context);
 	if (port >= card->action->output_count || card->out[port].value ||
-		!sp_matches(card->types[port], sp_value_type(value)))
+		!sp_matches(card->types[port], sp_value_type(value)) ||
+		!within_output_bound(card, port, value))
 		return SP_ERROR;
-	card->out[port].value = sp_value_retain(value);
-	return SP_OK;
+	card->out[port].value = card->pipeline_owned_outputs
+	                                ? sp_value_copy_to_current_pool(value)
+	                                : sp_internal_value_retain(value);
+	return card->out[port].value ? SP_OK : SP_ERROR;
 }
 
 static sp_status prepare_nodes(sp_graph *graph, sp_diagnostic *diag)
@@ -739,14 +806,21 @@ static sp_status prepare_nodes(sp_graph *graph, sp_diagnostic *diag)
 					     : nullptr;
 			if (card->settings && !data)
 				return sp_fail(diag, "could not copy settings");
+			sp_memory_account *previous_account =
+				sp_memory_use_account(card->account);
 			status = card->action->prepare(&card->state,
 				{data ? data : "{}", size}, inputs,
 				card->input_count, &detail);
+			sp_memory_use_account(previous_account);
 			free(data);
 		}
-		if (status == SP_OK && (card->action->flags & SP_STARTUP))
+		if (status == SP_OK && (card->action->flags & SP_STARTUP)) {
+			sp_memory_account *previous_account =
+				sp_memory_use_account(card->account);
 			status = card->action->invoke(card->state, 0, inputs,
 				card->input_count, capture, card, &detail);
+			sp_memory_use_account(previous_account);
+		}
 		if (status != SP_OK)
 			return sp_fail(diag, "%s: %s", card->id,
 				*detail.text ? detail.text
@@ -821,7 +895,26 @@ static sp_status compile_cards(const sp_registry *registry, sp_graph *graph,
 		order_nodes(graph, diag) != SP_OK ||
 		assign_domains(graph, diag) != SP_OK)
 		return SP_ERROR;
-	return graph->clause ? compile_term(graph, diag) : SP_OK;
+	if (graph->clause && compile_term(graph, diag) != SP_OK)
+		return SP_ERROR;
+	for (size_t i = 0; i < graph->count; ++i) {
+		node *card = graph->order[i];
+		for (size_t j = 0; j < card->input_count; ++j) {
+			const binding *input = card->in + j;
+			if (!input->producer)
+				continue;
+			size_t port = input->upstream - input->producer->out;
+			input->producer->last_consumer[port] = card;
+		}
+	}
+	for (size_t i = 0; i < graph->terminal_count; ++i) {
+		const binding *terminal = graph->terminal + i;
+		if (!terminal->producer)
+			continue;
+		size_t port = terminal->upstream - terminal->producer->out;
+		terminal->producer->terminal_output[port] = true;
+	}
+	return SP_OK;
 }
 
 static sp_status compile_project_graphs(
@@ -880,6 +973,243 @@ static bool add_memory(size_t *total, size_t bytes, size_t count = 1)
 	return true;
 }
 
+static sp_value_bound input_bound(const sp_graph *graph, const binding *bind)
+{
+	const char *type = bind->type;
+	if (bind->producer) {
+		size_t port = bind->upstream - bind->producer->out;
+		sp_value_bound bound = bind->producer->output_bounds[port];
+		if (bound.bounded)
+			return bound;
+		type = bind->producer->types[port];
+	}
+	if (bind->literal.value) {
+		type = sp_value_type(bind->literal.value);
+		if (!strcmp(type, "text") || !strcmp(type, "octets") ||
+			!strcmp(type, "bits"))
+			return {true, sp_get_span(bind->literal.value).size};
+		if (!strcmp(type, "json")) {
+			size_t content = 0;
+			const sp_type_memory *memory =
+				sp_registry_type_memory(graph->registry, type);
+			if (memory && sp_json_content_bound(
+					bind->literal.value, &content))
+				return {true, memory->size, true, content};
+		}
+	}
+	(void)graph;
+	if (!strcmp(type, "bool") || !strcmp(type, "i64") ||
+		!strcmp(type, "u64") || !strcmp(type, "f64"))
+		return {true, 0};
+	return {};
+}
+
+static void plan_forwarded_bounds(const sp_graph *graph, node *card)
+{
+	const char *name = card->action->name;
+	if (!name)
+		return;
+	size_t first;
+	if (!strcmp(name, "core.constant"))
+		first = 0;
+	else if (!strcmp(name, "core.condition"))
+		first = 1;
+	else if (!strcmp(name, "core.fallback"))
+		first = 0;
+	else
+		return;
+	if (first >= card->input_count)
+		return;
+	sp_value_bound output = {true, 0, true, 0};
+	for (size_t i = first; i < card->input_count; ++i) {
+		const binding *input = card->in + i;
+		if (!input->producer && !input->variable &&
+		    !input->literal.value)
+			continue;
+		sp_value_bound bound = input_bound(graph, input);
+		if (!bound.bounded) {
+			output = {};
+			break;
+		}
+		if (bound.bytes > output.bytes)
+			output.bytes = bound.bytes;
+		if (!bound.content_bounded)
+			output.content_bounded = false;
+		else if (bound.content_bytes > output.content_bytes)
+			output.content_bytes = bound.content_bytes;
+		if (strcmp(name, "core.fallback"))
+			break;
+	}
+	for (size_t i = 0; i < card->action->output_count; ++i)
+		card->output_bounds[i] = output;
+}
+
+static void plan_fixed_array(node *card)
+{
+	if (card->action->name && !strcmp(card->action->name, "array.length")) {
+		card->output_bounds[0] = {true, 0};
+		card->builtin_classes[0] = {sp_value_allocation_size(0), 0, 1};
+		card->class_outputs = true;
+		card->pipeline_owned_outputs = true;
+		card->planned_length = true;
+		return;
+	}
+	if (card->kind == MAKE_RECORD_CARD) {
+		size_t size = sp_record_storage_size(card->input_count);
+		if (!size)
+			return;
+		card->builtin_classes[0] = {sp_value_storage_size(), 0, 1};
+		card->builtin_classes[1] = {size, 0, 1};
+		card->class_outputs = true;
+		card->pipeline_owned_outputs = true;
+		card->planned_record = true;
+		return;
+	}
+	if (card->action->name && !strcmp(card->action->name, "core.join")) {
+		card->output_bounds[0] = {true,
+			card->input_count * sizeof(const sp_value *)};
+		card->builtin_classes[0] = {SP_ALLOCATION_CLASS_OUTPUT, 0, 1};
+		card->class_outputs = true;
+		card->pipeline_owned_outputs = true;
+		card->planned_join = true;
+		return;
+	}
+	if (card->action != sp_fixed_array_action() &&
+	    (!card->action->name || strcmp(card->action->name, "array.make")))
+		return;
+	char item[SP_TYPE_MAX_BYTES + 1];
+	size_t count = 0;
+	if (!sp_list_type(card->types[0], item, sizeof(item), &count) ||
+		(count != SP_LIST_DYNAMIC && count != card->input_count))
+		return;
+	card->output_bounds[0] = {true,
+		card->input_count * sizeof(const sp_value *)};
+	card->builtin_classes[0] = {SP_ALLOCATION_CLASS_OUTPUT, 0, 1};
+	card->builtin_classes[1] = {SP_TYPE_MAX_BYTES + 1u, 1, 0};
+	card->class_outputs = true;
+	card->pipeline_owned_outputs = true;
+	card->planned_array = true;
+}
+
+static bool deferred_legacy_action(const sp_action *action);
+
+static bool deferred_binding(const binding *bind, size_t depth)
+{
+	if (depth > 256)
+		return false;
+	if (bind->literal.value &&
+		!strcmp(sp_value_type(bind->literal.value), "xml"))
+		return true;
+	const node *source = bind->producer;
+	if (!source)
+		return false;
+	if (deferred_legacy_action(source->action))
+		return true;
+	for (size_t i = 0; i < source->input_count; ++i)
+		if (deferred_binding(source->in + i, depth + 1))
+			return true;
+	return false;
+}
+
+static sp_status plan_graph_memory(sp_graph *graph, sp_diagnostic *diag)
+{
+	for (size_t i = 0; i < graph->count; ++i) {
+		node *card = graph->order[i];
+		sp_plan_memory plan =
+			sp_registry_memory_plan(graph->registry, card->action);
+		if (!plan) {
+			plan_forwarded_bounds(graph, card);
+			plan_fixed_array(card);
+			continue;
+		}
+		const char *input_types[SP_PORT_LIMIT];
+		sp_value_bound inputs[SP_PORT_LIMIT] = {};
+		const char *output_types[SP_PORT_LIMIT];
+		for (size_t j = 0; j < card->input_count; ++j) {
+			const binding *input = card->in + j;
+			input_types[j] = input->type;
+			if (input->producer) {
+				size_t port =
+				        input->upstream - input->producer->out;
+				input_types[j] = input->producer->types[port];
+			} else if (input->literal.value) {
+				input_types[j] =
+				        sp_value_type(input->literal.value);
+			} else if (input->variable && graph->clause) {
+				input_types[j] = graph->clause->variables[
+					input->variable - 1].type;
+			}
+			inputs[j] = input_bound(graph, input);
+		}
+		for (size_t j = 0; j < card->action->output_count; ++j)
+			output_types[j] = card->types[j];
+		size_t size = 2;
+		char *settings = card->settings ?
+			yyjson_val_write(card->settings, 0, &size) : nullptr;
+		if (card->settings && !settings)
+			return sp_fail(diag, "could not copy settings");
+		sp_diagnostic detail = {};
+		sp_status status = plan({settings ? settings : "{}", size},
+			input_types, inputs, card->input_count, output_types,
+			card->output_bounds, card->action->output_count,
+			&card->planned_memory, &detail);
+		free(settings);
+		if (status != SP_OK)
+			return sp_fail(diag, "%s: %s", card->id,
+			               *detail.text ? detail.text
+			                            : "memory planning failed");
+		if (card->action->name &&
+			!strcmp(card->action->name, "core.cast") &&
+			card->action->output_count == 1 &&
+			!card->output_bounds[0].bounded) {
+			if (!deferred_binding(card->in, 0))
+				return sp_fail(diag,
+				               "%s: cast output requires a "
+				               "finite bound",
+				               card->id);
+			card->disabled_plan = true;
+			card->class_outputs = false;
+			card->pipeline_owned_outputs = false;
+			continue;
+		}
+		for (size_t j = 0; j < card->action->output_count; ++j) {
+			if (!card->output_bounds[j].bounded)
+				return sp_fail(diag,
+				               "%s.%s: output type %s "
+				               "requires a finite memory bound",
+				               card->id,
+				               card->action->outputs[j].name,
+				               card->types[j]);
+			const sp_type_memory *memory = sp_registry_type_memory(
+				graph->registry, card->types[j]);
+			char element[SP_TYPE_MAX_BYTES + 1];
+			size_t length = 0;
+			bool sequence = sp_list_type(card->types[j], element,
+				sizeof(element), &length);
+			if (!strcmp(card->types[j], "tuple") ||
+			    (!sp_core_type(card->types[j]) && !memory &&
+			     !sequence))
+				return sp_fail(diag, "%s.%s: bounded output "
+					"type %s is not supported", card->id,
+					card->action->outputs[j].name,
+					card->types[j]);
+			if (memory && !sp_core_type(card->types[j])) {
+				if (memory->size > card->output_bounds[j].bytes)
+					return sp_fail(
+					        diag,
+					        "%s.%s: output bound "
+					        "is smaller than registered "
+					        "type",
+					        card->id,
+					        card->action->outputs[j].name);
+				card->inline_output[j] = true;
+				card->inline_size[j] = memory->size;
+			}
+		}
+	}
+	return SP_OK;
+}
+
 static bool memory_type_known(const sp_graph *graph, const char *type,
 	sp_diagnostic *diag)
 {
@@ -899,10 +1229,31 @@ struct flow_budget {
 	size_t resident;
 	size_t scratch;
 	size_t queued;
+	size_t account_count;
+	size_t class_count;
+	size_t event_capacity;
+	size_t tail_views;
+	size_t diagnostic_views;
+	size_t call_sites;
 	size_t records[SP_PROJECT_LIMIT];
 	/* 0 = unchecked, 1 = no tuples, 2 = contains tuples. */
 	unsigned char record_tuples[SP_PROJECT_LIMIT];
 };
+
+static bool concurrent_slots(const sp_graph *graph, const flow_budget *budget,
+	size_t *slots)
+{
+	if (budget->event_capacity > SIZE_MAX - 2)
+		return false;
+	*slots = budget->event_capacity + 2;
+	if (graph->clause) {
+		if (budget->call_sites == SIZE_MAX ||
+			budget->call_sites + 1 > SIZE_MAX / *slots)
+			return false;
+		*slots *= budget->call_sites + 1;
+	}
+	return true;
+}
 
 static bool contains_tuple(const sp_project *project, const char *type,
 	flow_budget *budget)
@@ -936,12 +1287,8 @@ static bool reserve_shape(const sp_graph *graph, const char *type,
 	char item[SP_TYPE_MAX_BYTES + 1];
 	size_t length;
 	if (sp_list_type(type, item, sizeof(item), &length)) {
-		/* Legacy lists have a bounded pointer table and use a
-		 * conservative aggregate allowance for their elements.
-		 */
 		if (length == SP_LIST_DYNAMIC)
-			return sp_memory_reservation(
-				header + SP_VALUE_MAX_BYTES, 2, total);
+			return false;
 		if (length >= SP_LIST_TAIL)
 			return sp_memory_reservation(header, 1, total);
 		size_t children = 0;
@@ -956,8 +1303,7 @@ static bool reserve_shape(const sp_graph *graph, const char *type,
 		return sp_memory_reservation(
 			header + SP_VALUE_MAX_BYTES + 1, 1, total);
 	if (!strcmp(type, "tuple"))
-		return sp_memory_reservation(
-			header + SP_VALUE_MAX_BYTES, 1, total);
+		return false;
 	const sp_record *record =
 		sp_project_record(graph->project, type);
 	if (!sp_memory_reservation(header, 1, total))
@@ -979,40 +1325,246 @@ static bool reserve_shape(const sp_graph *graph, const char *type,
 	}
 	if (sp_core_type(type))
 		return true;
+	if (!strcmp(type, "json") ||
+		!strcmp(type, "layout") || !strcmp(type, "field") ||
+		!strcmp(type, "vmf.control") || !strcmp(type, "payload")) {
+		size_t backing = 0;
+		if (!sp_backing_memory_required(1, &backing) ||
+			!add_memory(total, backing))
+			return false;
+		if ((!strcmp(type, "field") || !strcmp(type, "vmf.control")) &&
+			!sp_memory_reservation(256, 1, total))
+			return false;
+		/* Payload tables have no finite legacy shape. A producing
+		 * action must use fixed classes or forward an existing payload.
+		 */
+		if (!strcmp(type, "payload"))
+			return false;
+	}
 	const sp_type_memory *memory =
 		sp_registry_type_memory(graph->registry, type);
 	return !memory || !memory->size ||
 		sp_memory_reservation(memory->size, 1, total);
 }
 
-static sp_status budget_card(const sp_graph *graph, const node *card,
+static bool forwards_input(const node *card)
+{
+	if (card->kind == GET_RECORD_CARD)
+		return true;
+	const char *name = card->action->name;
+	return name && (!strcmp(name, "core.constant") ||
+		!strcmp(name, "core.condition") ||
+		!strcmp(name, "core.fallback") ||
+		!strcmp(name, "array.index"));
+}
+
+static bool deferred_legacy_action(const sp_action *action)
+{
+	const char *name = action->name;
+	return name && (!strcmp(name, "xml.parse") ||
+		!strcmp(name, "xml.xpath") || !strcmp(name, "cot.validate") ||
+		!strcmp(name, "cot.normalize") || !strcmp(name, "tak.server") ||
+		!strcmp(name, "tak.datagram"));
+}
+
+static bool class_allocation_size(const node *card,
+	const sp_allocation_class *class_info, size_t *size)
+{
+	if (class_info->size == SP_ALLOCATION_CLASS_PERSISTENT) {
+		*size = card->planned_memory.persistent_bytes;
+		return *size != 0;
+	}
+	if (class_info->size == SP_ALLOCATION_CLASS_OUTPUT_MEMORY) {
+		*size = card->planned_memory.output_bytes;
+		return *size != 0;
+	}
+	if (class_info->size == SP_ALLOCATION_CLASS_SCRATCH) {
+		*size = card->planned_memory.scratch_bytes;
+		return *size != 0;
+	}
+	size_t output = 0;
+	if (class_info->size == SP_ALLOCATION_CLASS_OUTPUT) {
+		if (card->action->output_count != 1)
+			return false;
+	} else if (class_info->size >= SP_ALLOCATION_CLASS_OUTPUT_AT(63) &&
+		class_info->size <= SP_ALLOCATION_CLASS_OUTPUT_AT(0)) {
+		output = SP_ALLOCATION_CLASS_OUTPUT_AT(0) - class_info->size;
+	} else {
+		*size = class_info->size;
+		return true;
+	}
+	if (output >= card->action->output_count ||
+		!card->output_bounds[output].bounded ||
+		card->output_bounds[output].bytes == SIZE_MAX)
+		return false;
+	*size = sp_value_allocation_size(card->output_bounds[output].bytes + 1);
+	return *size != 0;
+}
+
+static bool class_event_count(const node *card,
+	const sp_allocation_class *class_info, size_t *count)
+{
+	*count = class_info->per_event_count;
+	if (*count != SP_ALLOCATION_COUNT_OUTPUT_ITEMS)
+		return true;
+	if (card->action->output_count != 1 ||
+		!card->output_bounds[0].bounded ||
+		card->output_bounds[0].bytes % sizeof(sp_value *))
+		return false;
+	*count = card->output_bounds[0].bytes / sizeof(sp_value *);
+	return true;
+}
+
+static const sp_allocation_class *node_allocation_classes(
+	const sp_graph *graph, const node *card, size_t *count)
+{
+	if (card->planned_array) {
+		*count = 2;
+		return card->builtin_classes;
+	}
+	if (card->planned_record) {
+		*count = 2;
+		return card->builtin_classes;
+	}
+	if (card->planned_join || card->planned_length) {
+		*count = 1;
+		return card->builtin_classes;
+	}
+	return sp_registry_allocation_classes(graph->registry, card->action,
+		count);
+}
+
+static sp_status budget_card(const sp_graph *graph, node *card,
 	flow_budget *budget, sp_diagnostic *diag)
 {
 	const sp_action *action = card->action;
 	const bool strict = graph->project && graph->project->fixed_lists;
 	const sp_action_memory *memory =
 		sp_registry_action_memory(graph->registry, action);
+	const bool planned = card->planned_array || card->planned_join ||
+	                     card->planned_record || card->planned_length ||
+	                     (!card->disabled_plan &&
+	                      sp_registry_memory_plan(graph->registry, action));
+	if (card->kind == NATIVE_CARD && !planned && !card->disabled_plan &&
+		!forwards_input(card) && !deferred_legacy_action(action))
+		return sp_fail(diag,
+		               "%s: action requires a v5 finite memory plan",
+		               card->id);
+	if (!planned && !card->disabled_plan &&
+		sp_registry_action_abi(graph->registry, action) == SP_ABI_V5)
+		return sp_fail(diag,
+		               "%s: v5 action requires a finite memory plan",
+		               card->id);
+	if (planned && !card->planned_array && !card->planned_join &&
+		!card->planned_record && !card->planned_length &&
+		!sp_registry_class_allocations(graph->registry, action))
+		return sp_fail(diag, "%s: v5 actions require class-only pool "
+			"allocations", card->id);
 	const sp_action_memory fixed_array = {256, 0, 0};
 	const sp_action_memory legacy = {
 		action->prepare ? SP_VALUE_MAX_BYTES + 4096u : 0, 0, 0};
+	const sp_action_memory none = {};
 	if (action == sp_fixed_array_action())
 		memory = &fixed_array;
-	if (!memory && strict && card->kind == NATIVE_CARD)
+	if (!memory && strict && card->kind == NATIVE_CARD && !planned)
 		return sp_fail(diag, "%s: %s requires v4 memory bounds",
 			card->id, action->name);
 	if (!memory)
-		memory = &legacy;
+		memory = planned ? &none : &legacy;
+	size_t persistent = memory->persistent_bytes;
+	size_t scratch = memory->scratch_bytes;
 	size_t outputs = memory->output_bytes;
+	size_t account_persistent = persistent;
+	if (planned) {
+		if (card->planned_memory.persistent_bytes > persistent)
+			persistent = card->planned_memory.persistent_bytes;
+		if (card->planned_memory.scratch_bytes > scratch)
+			scratch = card->planned_memory.scratch_bytes;
+		if (card->planned_memory.output_bytes > outputs)
+			outputs = card->planned_memory.output_bytes;
+		account_persistent = persistent;
+		/* A class-only action cannot consume the general arena, and its
+		 * class slots are reserved separately below. */
+		if (card->planned_array || card->planned_join ||
+		    card->planned_record || card->planned_length ||
+		    sp_registry_class_allocations(graph->registry, action)) {
+			persistent = 0;
+			account_persistent = 0;
+			scratch = 0;
+			outputs = 0;
+		}
+	}
 	for (size_t i = 0; i < action->output_count; ++i) {
 		const char *type = card->types[i];
 		if (!memory_type_known(graph, type, diag))
 			return SP_ERROR;
-		bool joined =
-			action->name && !strcmp(action->name, "core.join");
-		if (!(joined ? sp_memory_reservation(sp_value_storage_size() +
+		/* Call results retain values owned by the callee's planned
+		 * slots; tail views are accounted for in the clause budget. */
+		if (card->class_outputs || card->kind == CALL_CARD ||
+			forwards_input(card))
+			continue;
+		if (planned &&
+		    (!strcmp(type, "text") || !strcmp(type, "octets") ||
+		     !strcmp(type, "bits") || !strcmp(type, "tuple")))
+			return sp_fail(
+			        diag,
+			        "%s: variable-size output requires fixed "
+			        "allocation classes",
+			        card->id);
+		bool sequence = action->name &&
+			(!strcmp(action->name, "core.join") ||
+			 !strcmp(action->name, "array.make"));
+		size_t shape = 0;
+		bool valid;
+		if (sequence) {
+			valid = sp_memory_reservation(sp_value_storage_size() +
 				card->input_count * sizeof(const sp_value *),
-				1, &outputs)
-			     : reserve_shape(graph, type, budget, &outputs)))
+				1, &shape);
+		} else if (card->kind == MAKE_RECORD_CARD) {
+			valid = sp_memory_reservation(sp_value_storage_size(),
+			                              1, &shape) &&
+			        sp_memory_reservation(
+			                sizeof(size_t) +
+			                        card->input_count *
+			                                sizeof(const sp_value
+			                                               *),
+			                1, &shape);
+		} else {
+			valid = reserve_shape(graph, type, budget, &shape);
+		}
+		if (!valid && !strcmp(type, "payload"))
+			return sp_fail(diag,
+			               "%s: payload output requires fixed "
+			               "allocation classes",
+			               card->id);
+		if (!valid) {
+			char item[SP_TYPE_MAX_BYTES + 1];
+			size_t length = 0;
+			if (sp_list_type(type, item, sizeof(item), &length) &&
+				length == SP_LIST_DYNAMIC)
+				return sp_fail(
+				        diag,
+				        "%s: dynamic list output requires "
+				        "fixed allocation classes",
+				        card->id);
+		}
+		if (!valid)
+			return sp_fail(diag, "%s: output memory exceeds limits",
+				card->id);
+		if (planned) {
+			size_t size = sp_value_storage_size();
+			size_t declared = 0;
+			if (!add_memory(&size, card->output_bounds[i].bytes) ||
+				!add_memory(&size, 1) ||
+				!sp_memory_reservation(size, 1, &declared))
+				return sp_fail(
+				        diag,
+				        "%s: output memory exceeds limits",
+				        card->id);
+			if (declared > shape)
+				shape = declared;
+		}
+		if (!add_memory(&outputs, shape))
 			return sp_fail(diag, "%s: output memory exceeds limits",
 				card->id);
 	}
@@ -1021,17 +1573,110 @@ static sp_status budget_card(const sp_graph *graph, const node *card,
 		if (literal &&
 			!memory_type_known(graph, sp_value_type(literal), diag))
 			return SP_ERROR;
+		if (literal &&
+		    !sp_literal_memory_required(literal, &budget->resident))
+			return sp_fail(diag,
+			               "%s: literal type %s cannot be placed "
+			               "in the pipeline pool",
+			               card->id, sp_value_type(literal));
 	}
-	if (!add_memory(&budget->resident, outputs) ||
-		!add_memory(&budget->resident, memory->persistent_bytes))
+	size_t live_outputs = graph->clause ? budget->call_sites + 1 : 1;
+	if (!add_memory(&budget->resident, outputs, live_outputs) ||
+		!add_memory(&budget->resident, persistent))
 		return sp_fail(
 			diag, "%s: flow memory exceeds limits", card->id);
-	if (memory->scratch_bytes > budget->scratch)
-		budget->scratch = memory->scratch_bytes;
+	if (planned) {
+		size_t limit = account_persistent;
+		size_t count = 1;
+		if (card->producer || (action->flags & SP_SOURCE)) {
+			if (budget->event_capacity == SIZE_MAX)
+				return sp_fail(
+				        diag,
+				        "%s: memory account exceeds limits",
+				        card->id);
+			count += budget->event_capacity;
+		}
+		if (graph->clause) {
+			if (budget->call_sites == SIZE_MAX ||
+				budget->call_sites + 1 > SIZE_MAX / count)
+				return sp_fail(
+				        diag,
+				        "%s: memory account exceeds limits",
+				        card->id);
+			count *= budget->call_sites + 1;
+		}
+		if (!add_memory(&limit, scratch) ||
+			!add_memory(&limit, outputs, count) ||
+			budget->account_count == SIZE_MAX)
+			return sp_fail(diag,
+			               "%s: memory account exceeds limits",
+			               card->id);
+		size_t class_count = 0;
+		const sp_allocation_class *classes = node_allocation_classes(
+			graph, card, &class_count);
+		size_t event_slots = 0;
+		if (!concurrent_slots(graph, budget, &event_slots) ||
+			class_count > SIZE_MAX - budget->class_count)
+			return sp_fail(diag,
+			               "%s: allocation classes exceed limits",
+			               card->id);
+		for (size_t i = 0; i < class_count; ++i) {
+			size_t slots = classes[i].persistent_count;
+			size_t reserved = 0;
+			size_t class_size = 0;
+			size_t per_event = 0;
+			if (!class_event_count(card, classes + i, &per_event) ||
+			    !class_allocation_size(card, classes + i,
+			                           &class_size) ||
+			    !add_memory(&slots, per_event, event_slots) ||
+			    !sp_memory_reservation(class_size, slots,
+			                           &reserved) ||
+			    !add_memory(&limit, reserved))
+				return sp_fail(diag,
+				               "%s: allocation class exceeds "
+				               "limits",
+				               card->id);
+		}
+		budget->class_count += class_count;
+		card->account_index = ++budget->account_count;
+		card->account_limit = limit;
+	}
+	if (scratch > budget->scratch)
+		budget->scratch = scratch;
 	if ((card->producer || (action->flags & SP_SOURCE)) &&
 		outputs > budget->queued)
 		budget->queued = outputs;
 	return SP_OK;
+}
+
+static bool layout_classes(const sp_graph *graph, const flow_budget *budget,
+	sp_memory_class_layout *layouts, size_t *next)
+{
+	size_t event_slots = 0;
+	if (!concurrent_slots(graph, budget, &event_slots))
+		return false;
+	for (size_t i = 0; i < graph->count; ++i) {
+		const node *card = graph->nodes + i;
+		if (!card->account_index)
+			continue;
+		size_t count = 0;
+		const sp_allocation_class *classes = node_allocation_classes(
+			graph, card, &count);
+		for (size_t j = 0; j < count; ++j) {
+			const sp_allocation_class *class_info = classes + j;
+			size_t class_size = 0;
+			size_t per_event = 0;
+			if (!class_allocation_size(card, class_info,
+			                           &class_size) ||
+			    !class_event_count(card, class_info, &per_event))
+				return false;
+			size_t slots = class_info->persistent_count +
+				per_event * event_slots;
+			layouts[(*next)++] = {card->account_index - 1, j,
+				class_size, slots};
+		}
+	}
+	return true;
 }
 
 static sp_status budget_graph(const sp_graph *graph, flow_budget *budget,
@@ -1041,9 +1686,10 @@ static sp_status budget_graph(const sp_graph *graph, flow_budget *budget,
 	 * outputs from its ancestors until its descendants finish, so those
 	 * domains' active tuples are counted even while execution moves on.
 	 */
-	for (size_t i = 0; i < graph->count; ++i)
+	for (size_t i = 0; i < graph->count; ++i) {
 		if (budget_card(graph, graph->nodes + i, budget, diag) != SP_OK)
 			return SP_ERROR;
+	}
 	if (!graph->clause)
 		return SP_OK;
 	for (size_t i = 0; i < graph->terminal_count; ++i) {
@@ -1051,26 +1697,166 @@ static sp_status budget_graph(const sp_graph *graph, flow_budget *budget,
 		if (literal &&
 			!memory_type_known(graph, sp_value_type(literal), diag))
 			return SP_ERROR;
+		if (literal &&
+		    !sp_literal_memory_required(literal, &budget->resident))
+			return sp_fail(
+			        diag,
+			        "terminal literal type %s cannot be placed "
+			        "in the pipeline pool",
+			        sp_value_type(literal));
 	}
 	for (size_t i = 0; i < graph->clause->variable_count; ++i) {
 		const sp_variable *var = graph->clause->variables + i;
-		size_t bytes = sp_value_storage_size();
-		if (var->origin == SP_VARIABLE_DIAGNOSTIC)
-			bytes += sizeof(sp_diagnostic);
-		else if (var->origin != SP_VARIABLE_TAIL)
+		if (var->origin == SP_VARIABLE_TAIL) {
+			if (budget->tail_views == SIZE_MAX)
+				return sp_fail(diag, "too many tail views");
+			++budget->tail_views;
 			continue;
-		if (!sp_memory_reservation(bytes, 1, &budget->resident))
-			return sp_fail(diag, "clause memory exceeds limits");
+		}
+		if (var->origin == SP_VARIABLE_DIAGNOSTIC) {
+			if (budget->diagnostic_views == SIZE_MAX)
+				return sp_fail(diag,
+				               "too many diagnostic views");
+			++budget->diagnostic_views;
+		}
 	}
 	return SP_OK;
+}
+
+static void initialize_accounts(const sp_graph *graph, sp_memory_pool *pool)
+{
+	for (size_t i = 0; i < graph->count; ++i) {
+		node *card = graph->nodes + i;
+		if (card->account_index) {
+			card->account = sp_memory_account_at(pool,
+				card->account_index - 1, card->account_limit);
+			if (card->planned_array || card->planned_join ||
+				card->planned_record || card->planned_length ||
+				sp_registry_class_allocations(
+					graph->registry, card->action))
+				sp_memory_account_require_classes(
+				        card->account);
+			sp_memory_account_bind_backing_leases(card->account,
+				graph->registry->backing_leases,
+				graph->registry->backing_lease_count);
+		}
+	}
+}
+
+static bool count_call_sites(const sp_graph *graph, size_t *count)
+{
+	for (size_t i = 0; i < graph->count; ++i) {
+		if (graph->nodes[i].kind != CALL_CARD)
+			continue;
+		if (*count == SIZE_MAX - 1)
+			return false;
+		++*count;
+	}
+	return true;
+}
+
+struct scheduler_shape {
+	size_t sources;
+	size_t producers;
+	size_t frames;
+};
+
+static bool scheduler_size(const sp_graph *graph, scheduler_shape *shape)
+{
+	*shape = {};
+	size_t depth = 0;
+	for (size_t i = 0; i < graph->count; ++i) {
+		const node *card = graph->nodes + i;
+		shape->sources += (card->action->flags & SP_SOURCE) != 0;
+		shape->producers += card->producer ||
+			(card->action->flags & SP_SOURCE);
+		if (card->target && card->target->call_depth > depth)
+			depth = card->target->call_depth;
+	}
+	if (depth > SIZE_MAX / 2)
+		return false;
+	shape->frames = 2 * depth;
+	return shape->sources <= SIZE_MAX / sizeof(node *) &&
+		shape->producers <= SIZE_MAX / sizeof(producer_context) &&
+		shape->frames <= SIZE_MAX / sizeof(call_frame) &&
+		graph->event_capacity <= SIZE_MAX / sizeof(queued_event);
+}
+
+static bool reserve_scheduler(const sp_graph *graph, size_t *total)
+{
+	scheduler_shape shape = {};
+	return scheduler_size(graph, &shape) &&
+	       (!shape.sources ||
+	        sp_memory_reservation(shape.sources * sizeof(node *), 1,
+	                              total)) &&
+	       (!shape.producers ||
+	        sp_memory_reservation(shape.producers *
+	                                      sizeof(producer_context),
+	                              1, total)) &&
+	       sp_memory_reservation(graph->event_capacity *
+	                                     sizeof(queued_event),
+	                             1, total) &&
+	       (!shape.frames ||
+	        sp_memory_reservation(shape.frames * sizeof(call_frame), 1,
+	                              total));
+}
+
+static sp_status prepare_scheduler(sp_graph *graph, sp_diagnostic *diag)
+{
+	scheduler_shape shape = {};
+	if (!scheduler_size(graph, &shape))
+		return sp_fail(diag, "event scheduler exceeds memory limits");
+	if (shape.sources)
+		graph->sources = static_cast<node **>(
+			sp_allocate_zeroed(shape.sources, sizeof(node *)));
+	if (shape.producers)
+		graph->producers =
+		        static_cast<producer_context *>(sp_allocate_zeroed(
+		                shape.producers, sizeof(producer_context)));
+	graph->events = static_cast<queued_event *>(sp_allocate_zeroed(
+	        graph->event_capacity, sizeof(queued_event)));
+	if (shape.frames)
+		graph->call_frames = static_cast<call_frame *>(
+			sp_allocate_zeroed(shape.frames, sizeof(call_frame)));
+	return (!shape.sources || graph->sources) &&
+		(!shape.producers || graph->producers) && graph->events &&
+		(!shape.frames || graph->call_frames) ? SP_OK :
+		sp_fail(diag, "could not allocate event scheduler");
+}
+
+static bool framework_slots(size_t views, const flow_budget *budget,
+	size_t *slots)
+{
+	*slots = 0;
+	if (!views)
+		return true;
+	if (budget->event_capacity > SIZE_MAX - 2 ||
+		budget->call_sites == SIZE_MAX ||
+		!add_memory(slots, views, budget->call_sites + 1) ||
+		*slots > SIZE_MAX / (budget->event_capacity + 2))
+		return false;
+	*slots *= budget->event_capacity + 2;
+	return add_memory(slots, *slots);
 }
 
 static sp_status reserve_flow_memory(sp_graph *graph, sp_diagnostic *diag)
 {
 	flow_budget budget = {};
+	budget.event_capacity = graph->event_capacity;
+	if (!reserve_scheduler(graph, &budget.resident))
+		return sp_fail(diag, "event scheduler exceeds memory limits");
+	const sp_project *project = graph->project;
+	if (!count_call_sites(graph, &budget.call_sites))
+		return sp_fail(diag, "too many call sites");
+	for (size_t i = 0; project && i < project->pipeline_count; ++i) {
+		const sp_pipeline *def = project->pipelines + i;
+		for (size_t j = 0; j < def->clause_count; ++j)
+			if (!count_call_sites(def->clauses[j].graph,
+			                      &budget.call_sites))
+				return sp_fail(diag, "too many call sites");
+	}
 	if (budget_graph(graph, &budget, diag) != SP_OK)
 		return SP_ERROR;
-	const sp_project *project = graph->project;
 	for (size_t i = 0; project && i < project->record_count; ++i) {
 		const sp_record *record = project->records + i;
 		for (size_t j = 0; j < record->field_count; ++j)
@@ -1085,12 +1871,11 @@ static sp_status reserve_flow_memory(sp_graph *graph, sp_diagnostic *diag)
 		bool recursive = false;
 		for (size_t j = 0; j < def->clause_count; ++j)
 			recursive |= def->clauses[j].tail != nullptr;
-		/* A callable's current and next tail arguments may hold values
-		 * after the card outputs that produced them have been cleared.
-		 */
+		/* Call arguments retain the already-budgeted source values.
+		 * Slots for callee outputs cover simultaneous call-site
+		 * retention. */
 		for (size_t j = 0; j < def->input_count; ++j) {
 			const char *type = def->inputs[j].type;
-			size_t argument = 0;
 			if (!memory_type_known(graph, type, diag))
 				return SP_ERROR;
 			if (project->fixed_lists && recursive &&
@@ -1098,24 +1883,87 @@ static sp_status reserve_flow_memory(sp_graph *graph, sp_diagnostic *diag)
 				return sp_fail(diag, "%s.%s: recursive "
 					"input has no bounded tuple shape",
 					def->name, def->inputs[j].name);
-			if (!reserve_shape(graph, type, &budget, &argument) ||
-				!add_memory(&budget.resident, argument, 2))
-				return sp_fail(diag, "%s: call frame memory "
-					"exceeds limits", def->name);
 		}
 		for (size_t j = 0; j < def->clause_count; ++j)
 			if (budget_graph(def->clauses[j].graph, &budget,
 				    diag) != SP_OK)
 				return SP_ERROR;
 	}
+	size_t tail_slots = 0;
+	size_t diagnostic_slots = 0;
+	size_t framework_bytes = 0;
+	size_t tail_account = budget.account_count;
+	if (!framework_slots(budget.tail_views, &budget, &tail_slots) ||
+	    !framework_slots(budget.diagnostic_views, &budget,
+	                     &diagnostic_slots) ||
+	    !sp_memory_reservation(sp_value_storage_size(), tail_slots,
+	                           &framework_bytes) ||
+	    !sp_memory_reservation(
+	            sp_value_allocation_size(sizeof(sp_diagnostic)),
+	            diagnostic_slots, &framework_bytes))
+		return sp_fail(diag, "call-frame memory exceeds limits");
+	if (tail_slots || diagnostic_slots) {
+		size_t classes = !!tail_slots + !!diagnostic_slots;
+		if (budget.account_count == SIZE_MAX ||
+			classes > SIZE_MAX - budget.class_count)
+			return sp_fail(diag,
+			               "call-frame memory exceeds limits");
+		++budget.account_count;
+		budget.class_count += classes;
+	}
 	size_t bytes = budget.resident;
 	if (!add_memory(&bytes, budget.queued, graph->event_capacity) ||
 		!add_memory(&bytes, budget.scratch) ||
 		!sp_memory_reservation(1, 1, &bytes))
 		return sp_fail(diag, "flow memory exceeds limits");
-	graph->memory = sp_memory_pool_create(bytes);
-	if (graph->memory)
-		graph->memory_bytes = bytes;
+	sp_memory_class_layout *layouts =
+	        budget.class_count
+	                ? static_cast<sp_memory_class_layout *>(
+	                          calloc(budget.class_count,
+	                                 sizeof(sp_memory_class_layout)))
+	                : nullptr;
+	if (budget.class_count && !layouts)
+		return sp_fail(diag, "could not allocate memory class layout");
+	size_t next = 0;
+	bool valid_layout = layout_classes(graph, &budget, layouts, &next);
+	for (size_t i = 0; project && i < project->pipeline_count; ++i) {
+		const sp_pipeline *def = project->pipelines + i;
+		for (size_t j = 0; j < def->clause_count; ++j)
+			valid_layout = valid_layout && layout_classes(
+				def->clauses[j].graph, &budget, layouts, &next);
+	}
+	if (tail_slots)
+		layouts[next++] = {tail_account, 0, sp_value_storage_size(),
+			tail_slots};
+	if (diagnostic_slots)
+		layouts[next++] = {
+		        tail_account, 1,
+		        sp_value_allocation_size(sizeof(sp_diagnostic)),
+		        diagnostic_slots};
+	if (!valid_layout) {
+		free(layouts);
+		return sp_fail(diag, "invalid memory class layout");
+	}
+	graph->memory = sp_memory_pool_create_classes(
+	        bytes, budget.account_count, layouts, budget.class_count);
+	free(layouts);
+	if (graph->memory) {
+		graph->memory_bytes = sp_memory_pool_reserved(graph->memory);
+		if (tail_slots || diagnostic_slots) {
+			graph->framework_account = sp_memory_account_at(
+			        graph->memory, tail_account, framework_bytes);
+			sp_memory_account_require_classes(
+			        graph->framework_account);
+		}
+		initialize_accounts(graph, graph->memory);
+		for (size_t i = 0; project && i < project->pipeline_count;
+		     ++i) {
+			const sp_pipeline *def = project->pipelines + i;
+			for (size_t j = 0; j < def->clause_count; ++j)
+				initialize_accounts(def->clauses[j].graph,
+					graph->memory);
+		}
+	}
 	return graph->memory ? SP_OK :
 		sp_fail(diag, "could not reserve flow memory");
 }
@@ -1125,12 +1973,49 @@ size_t sp_graph_memory_bytes(const sp_graph *graph)
 	return graph->memory_bytes;
 }
 
+size_t sp_graph_live_allocations(const sp_graph *graph)
+{
+	return graph ? sp_memory_live_allocations(graph->memory) : 0;
+}
+
+static sp_status materialize_literals(sp_graph *graph, sp_diagnostic *diag)
+{
+	for (size_t i = 0; i < graph->count; ++i) {
+		node *card = graph->nodes + i;
+		for (size_t j = 0; j < card->input_count; ++j) {
+			result *literal = &card->in[j].literal;
+			if (!literal->value)
+				continue;
+			sp_value *copy =
+			        sp_literal_copy_to_current_pool(literal->value);
+			if (!copy)
+				return sp_fail(
+				        diag,
+				        "%s: could not materialize literal",
+				        card->id);
+			sp_value_release(literal->value);
+			literal->value = copy;
+		}
+	}
+	for (size_t i = 0; i < graph->terminal_count; ++i) {
+		result *literal = &graph->terminal[i].literal;
+		if (!literal->value)
+			continue;
+		sp_value *copy =
+		        sp_literal_copy_to_current_pool(literal->value);
+		if (!copy)
+			return sp_fail(
+			        diag, "could not materialize terminal literal");
+		sp_value_release(literal->value);
+		literal->value = copy;
+	}
+	return SP_OK;
+}
+
 sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
 	sp_graph **out, sp_diagnostic *diag)
 {
 	*out = nullptr;
-	if (size > SP_VALUE_LIMIT)
-		return sp_fail(diag, "flow exceeds size limit");
 	yyjson_read_err error = {};
 	yyjson_doc *doc = yyjson_read_opts(
 		const_cast<char *>(data), size, 0, nullptr, &error);
@@ -1157,6 +2042,9 @@ sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
 	}
 	const char *format = sp_string(yyjson_obj_get(root, "format"));
 	sp_memory_pool *outer = sp_memory_use(nullptr);
+	sp_literal_handlers old_handlers =
+	        sp_literal_use_handlers({sp_vmf_literal_memory_required,
+	                                 sp_vmf_literal_copy_to_current_pool});
 	sp_status status;
 	if (format && (!strcmp(format, "stream-pipeline/2") ||
 			      !strcmp(format, "stream-pipeline/3"))) {
@@ -1179,16 +2067,48 @@ sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
 		}
 	}
 	if (status == SP_OK)
+		status = plan_graph_memory(graph, diag);
+	if (status == SP_OK && graph->project) {
+		for (size_t i = 0; status == SP_OK &&
+			i < graph->project->pipeline_count; ++i) {
+			const sp_pipeline *pipeline =
+				graph->project->pipelines + i;
+			for (size_t j = 0; status == SP_OK &&
+				j < pipeline->clause_count; ++j)
+				status = plan_graph_memory(
+					pipeline->clauses[j].graph, diag);
+		}
+	}
+	if (status == SP_OK)
 		status = reserve_flow_memory(graph, diag);
 	if (status == SP_OK) {
 		sp_memory_pool *previous = sp_memory_use(graph->memory);
-		status = prepare_graphs(graph, diag);
+		sp_memory_account *previous_account =
+		        sp_memory_use_account(nullptr);
+		sp_memory_linear previous_linear =
+		        sp_memory_begin_linear(graph->memory);
+		status = materialize_literals(graph, diag);
+		for (size_t i = 0; status == SP_OK && graph->project &&
+			i < graph->project->pipeline_count; ++i) {
+			sp_pipeline *pipeline = graph->project->pipelines + i;
+			for (size_t j = 0; status == SP_OK &&
+				j < pipeline->clause_count; ++j)
+				status = materialize_literals(
+				        pipeline->clauses[j].graph, diag);
+		}
+		if (status == SP_OK)
+			status = prepare_scheduler(graph, diag);
+		sp_memory_restore_linear(previous_linear);
+		if (status == SP_OK)
+			status = prepare_graphs(graph, diag);
+		sp_memory_use_account(previous_account);
 		sp_memory_use(previous);
 	}
 	if (status == SP_OK)
 		*out = graph;
 	else
 		sp_graph_destroy(graph);
+	sp_literal_use_handlers(old_handlers);
 	sp_memory_use(outer);
 	return status;
 }
@@ -1198,26 +2118,6 @@ sp_status sp_graph_open(sp_graph *graph, sp_diagnostic *diag)
 	if (graph->state != GRAPH_COMPILED)
 		return sp_fail(diag, "flow already opened");
 	graph->state = GRAPH_FAILED;
-	size_t source_count = 0;
-	size_t producer_count = 0;
-	size_t depth = 0;
-	for (size_t i = 0; i < graph->count; ++i) {
-		const node *card = graph->nodes + i;
-		source_count += (card->action->flags & SP_SOURCE) != 0;
-		producer_count += card->producer ||
-			(card->action->flags & SP_SOURCE);
-		const sp_pipeline *target = card->target;
-		if (target && target->call_depth > depth)
-			depth = target->call_depth;
-	}
-	graph->sources = static_cast<node **>(
-		calloc(source_count, sizeof(node *)));
-	graph->producers = static_cast<producer_context *>(
-		calloc(producer_count, sizeof(producer_context)));
-	graph->events = static_cast<queued_event *>(
-		calloc(graph->event_capacity, sizeof(queued_event)));
-	if (!graph->sources || !graph->producers || !graph->events)
-		return sp_fail(diag, "could not allocate event scheduler");
 	for (size_t i = 1; i < graph->event_capacity; ++i)
 		graph->events[i - 1].next = i + 1;
 	graph->free_event = 1;
@@ -1231,19 +2131,16 @@ sp_status sp_graph_open(sp_graph *graph, sp_diagnostic *diag)
 		if (card->action->flags & SP_SOURCE)
 			graph->sources[graph->source_count++] = card;
 	}
-	if (depth) {
-		graph->call_frames = static_cast<call_frame *>(
-			calloc(2 * depth, sizeof(call_frame)));
-		if (!graph->call_frames)
-			return sp_fail(diag, "could not allocate call frames");
-	}
 	for (size_t i = 0; i < graph->count; ++i) {
 		node *card = graph->order[i];
 		if (!card->action->open)
 			continue;
 		sp_diagnostic detail = {};
 		sp_memory_pool *previous = sp_memory_use(graph->memory);
+		sp_memory_account *previous_account =
+			sp_memory_use_account(card->account);
 		sp_status status = card->action->open(card->state, &detail);
+		sp_memory_use_account(previous_account);
 		sp_memory_use(previous);
 		if (status != SP_OK)
 			return sp_fail(diag, "%s: %s", card->id,
@@ -1292,6 +2189,7 @@ struct event_context {
 	void *user;
 	call_frame *next_frame;
 	producer_context *origin;
+	sp_memory_account *framework_account;
 };
 
 static void activate_producer(
@@ -1302,7 +2200,7 @@ static void activate_producer(
 	child->parent = parent;
 	child->parent_event = event->id;
 	for (size_t i = 0; i < card->input_count; ++i)
-		child->inputs[i] = sp_value_retain(inputs[i]);
+		child->inputs[i] = sp_internal_value_retain(inputs[i]);
 	if (parent->last_child)
 		parent->last_child->sibling = child;
 	else
@@ -1382,23 +2280,33 @@ static sp_status dispatch_card(const sp_graph *graph, node *card,
 	sp_diagnostic detail = {};
 	sp_status status = SP_OK;
 	switch (card->kind) {
-	case NATIVE_CARD:
+	case NATIVE_CARD: {
+		sp_memory_account *previous_account =
+			sp_memory_use_account(card->account);
 		status = card->action->invoke(card->state, event->id, inputs,
 			card->input_count, capture, card, &detail);
+		sp_memory_use_account(previous_account);
 		break;
+	}
 	case CALL_CARD:
 		status = evaluate_call(card->target, params, event,
 			&card->out[0].value, &detail);
 		if (status == SP_END)
 			return SP_END;
 		break;
-	case MAKE_RECORD_CARD:
-		card->out[0].value = sp_make_record(card->record, inputs);
+	case MAKE_RECORD_CARD: {
+		sp_memory_account *previous_account =
+			sp_memory_use_account(card->account);
+		card->out[0].value = card->planned_record ?
+			sp_make_record_class(card->record, inputs, 0, 1) :
+			sp_make_record(card->record, inputs);
+		sp_memory_use_account(previous_account);
 		if (!card->out[0].value)
 			status = sp_fail(&detail, "could not construct record");
 		break;
+	}
 	case GET_RECORD_CARD:
-		card->out[0].value = sp_value_retain(sp_record_item(
+		card->out[0].value = sp_internal_value_retain(sp_record_item(
 			inputs[0], card->record->type, card->field));
 		break;
 	}
@@ -1433,6 +2341,18 @@ static sp_status dispatch_cards(
 			continue;
 		if (dispatch_card(graph, card, frame, event) == SP_END)
 			return SP_END;
+		for (size_t j = 0; j < card->input_count; ++j) {
+			const binding *input = card->in + j;
+			node *producer = input->producer;
+			if (!producer || producer->action->flags & SP_STARTUP)
+				continue;
+			size_t port = input->upstream - producer->out;
+			if (producer->last_consumer[port] != card ||
+				producer->terminal_output[port])
+				continue;
+			sp_value_release(producer->out[port].value);
+			producer->out[port].value = nullptr;
+		}
 	}
 	return SP_OK;
 }
@@ -1489,7 +2409,8 @@ static const sp_clause *matched_clause(
 	return nullptr;
 }
 
-static bool bind_variables(const sp_clause *clause, call_frame *f)
+static bool bind_variables(const sp_clause *clause, call_frame *f,
+	sp_memory_account *framework_account)
 {
 	for (size_t i = 0; i < clause->variable_count; ++i) {
 		const sp_variable *var = clause->variables + i;
@@ -1504,7 +2425,12 @@ static bool bind_variables(const sp_clause *clause, call_frame *f)
 			slot->value = sp_get_item(arg->value, 0);
 			break;
 		case SP_VARIABLE_TAIL:
-			slot->value = sp_array_tail(arg->value);
+			{
+			sp_memory_account *previous =
+			        sp_memory_use_account(framework_account);
+			slot->value = sp_array_tail_class(arg->value, 0);
+			sp_memory_use_account(previous);
+			}
 			f->aliases[i] = slot->value;
 			if (!slot->value)
 				return false;
@@ -1517,8 +2443,14 @@ static bool bind_variables(const sp_clause *clause, call_frame *f)
 			slot->value = arg->value;
 			break;
 		case SP_VARIABLE_DIAGNOSTIC:
-			slot->value = sp_make_text(arg->diagnostic->text,
-				strlen(arg->diagnostic->text));
+			{
+			sp_memory_account *previous =
+			        sp_memory_use_account(framework_account);
+			slot->value = sp_make_text_class(
+			        arg->diagnostic->text,
+			        strlen(arg->diagnostic->text), 1);
+			sp_memory_use_account(previous);
+			}
 			f->aliases[i] = slot->value;
 			if (!slot->value)
 				return false;
@@ -1531,7 +2463,7 @@ static bool bind_variables(const sp_clause *clause, call_frame *f)
 static void set_argument(call_frame *f, size_t index, const result *arg)
 {
 	result *slot = f->args + index;
-	*slot = {sp_value_retain(arg->value), nullptr};
+	*slot = {sp_internal_value_retain(arg->value), nullptr};
 	if (arg->diagnostic) {
 		f->errors[index] = *arg->diagnostic;
 		slot->diagnostic = f->errors + index;
@@ -1594,7 +2526,7 @@ static sp_status collect_term(const sp_graph *body, call_frame *f,
 	if (!returned)
 		return SP_IDLE;
 	if (returned->value) {
-		*output = sp_value_retain(returned->value);
+		*output = sp_internal_value_retain(returned->value);
 		return SP_OK;
 	}
 	if (*pending->text) {
@@ -1659,7 +2591,8 @@ static sp_status evaluate_call(const sp_pipeline *def, const result *params,
 		if (status != SP_IDLE)
 			break;
 		const sp_clause *clause = matched_clause(def, f);
-		if (!clause || !bind_variables(clause, f)) {
+		if (!clause ||
+		    !bind_variables(clause, f, event->framework_account)) {
 			status = sp_fail(diag,
 				"%s: could not bind a matching clause",
 				def->name);
@@ -1744,8 +2677,12 @@ static void discard_events(sp_graph *graph, producer_context *producer)
 static void reset_producer(producer_context *producer)
 {
 	node *card = producer->card;
-	if (producer->started && card->producer && card->producer->reset)
+	if (producer->started && card->producer && card->producer->reset) {
+		sp_memory_account *previous =
+		        sp_memory_use_account(card->account);
 		card->producer->reset(card->state);
+		sp_memory_use_account(previous);
+	}
 	for (size_t i = 0; i < card->input_count; ++i)
 		sp_value_release(producer->inputs[i]);
 	*producer = {};
@@ -1822,14 +2759,26 @@ static sp_status push_event(void *context, sp_event_permit permit,
 		return SP_ERROR;
 	}
 	for (size_t i = 0; i < count; ++i) {
-		if (values[i] && !sp_matches(card->types[i],
-					      sp_value_type(values[i]))) {
+		if (values[i] && (!sp_matches(card->types[i],
+					      sp_value_type(values[i])) ||
+				!within_output_bound(card, i, values[i]))) {
 			writer->rejected = true;
 			return SP_ERROR;
 		}
 	}
-	for (size_t i = 0; i < count; ++i)
-		entry->values[i] = sp_value_retain(values[i]);
+	for (size_t i = 0; i < count; ++i) {
+		entry->values[i] = card->pipeline_owned_outputs && values[i] ?
+			sp_value_copy_to_current_pool(values[i]) :
+			sp_internal_value_retain(values[i]);
+		if (values[i] && !entry->values[i]) {
+			for (size_t j = 0; j < i; ++j) {
+				sp_value_release(entry->values[j]);
+				entry->values[j] = nullptr;
+			}
+			writer->rejected = true;
+			return SP_ERROR;
+		}
+	}
 	entry->permit = 0;
 	queue_event(graph, writer->producer, permit.slot);
 	return SP_OK;
@@ -1874,10 +2823,12 @@ static sp_status poll_producer(sp_graph *graph, producer_context *producer)
 	sp_diagnostic detail = {};
 	writer_state state = {graph, producer, 0, false};
 	sp_event_writer writer = {&state, reserve_event, push_event};
+	sp_memory_account *previous = sp_memory_use_account(card->account);
 	sp_status status = card->producer ? card->producer->poll(card->state,
 		producer->parent_event, !producer->started, producer->inputs,
 		card->input_count, &writer, &detail) :
 		poll_legacy(graph, card, &writer, &detail);
+	sp_memory_use_account(previous);
 	producer->started = true;
 	release_permits(&state);
 	if (state.rejected || status < SP_OK || status > SP_END ||
@@ -1926,7 +2877,8 @@ static sp_pump_status dispatch_event(sp_graph *graph,
 	 * slot so that descendants can publish with an otherwise full queue. */
 	return_event_slot(graph, slot);
 	event_context context = {
-		id, stop, report, user, graph->call_frames, producer};
+		id, stop, report, user, graph->call_frames, producer,
+		graph->framework_account};
 	bool cancelled = dispatch_cards(graph, nullptr, &context) == SP_END;
 	bool failed = !cancelled && terminal_failure(graph);
 	for (size_t i = 0; i < graph->count; ++i)

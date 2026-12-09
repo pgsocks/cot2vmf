@@ -1,0 +1,1104 @@
+#include "internal.h"
+#include "memory.h"
+
+#include <gtest/gtest.h>
+
+#include <cstring>
+#include <cstdlib>
+#include <string>
+#include <thread>
+
+namespace
+{
+
+TEST(MemoryPlanner, PoolReservationIncludesControlHeader)
+{
+	sp_memory_pool *pool = sp_memory_pool_create(4096);
+	ASSERT_NE(nullptr, pool);
+	EXPECT_EQ(4096u + sp_memory_pool_control_size(),
+		sp_memory_pool_reserved(pool));
+	sp_memory_pool_release(pool);
+}
+
+TEST(MemoryPlanner, AllocationAccountTracksLiveBlocksAcrossCallbacks)
+{
+	size_t limit = 0;
+	ASSERT_TRUE(sp_memory_required(128, 2, &limit));
+	sp_memory_pool *pool = sp_memory_pool_create_accounts(4096, 1);
+	ASSERT_NE(nullptr, pool);
+	EXPECT_GT(sp_memory_pool_reserved(pool), 4096u);
+	sp_memory_account *account = sp_memory_account_at(pool, 0, limit);
+	ASSERT_NE(nullptr, account);
+	sp_memory_pool *previous = sp_memory_use(pool);
+	sp_memory_account *old_account = sp_memory_use_account(account);
+	void *first = sp_allocate(64);
+	void *second = sp_allocate(64);
+	ASSERT_NE(nullptr, first);
+	ASSERT_NE(nullptr, second);
+	EXPECT_TRUE(sp_memory_owns_current(first));
+	EXPECT_EQ(nullptr, sp_allocate(64));
+	sp_memory_use_account(old_account);
+	std::thread other_thread([first] { sp_deallocate(first); });
+	other_thread.join();
+	sp_memory_use_account(account);
+	void *replacement = sp_allocate(64);
+	EXPECT_NE(nullptr, replacement);
+	sp_deallocate(second);
+	sp_memory_use_account(old_account);
+	sp_memory_use(previous);
+	sp_memory_pool_release(pool);
+	/* Outstanding blocks keep the pool and their account alive. */
+	sp_deallocate(replacement);
+}
+
+TEST(MemoryPlanner, LinearConstructionFallsBackSafelyAfterAFree)
+{
+	sp_memory_pool *pool = sp_memory_pool_create(4096);
+	ASSERT_NE(nullptr, pool);
+	sp_memory_pool *previous = sp_memory_use(pool);
+	sp_memory_linear old = sp_memory_begin_linear(pool);
+	void *first = sp_allocate(64);
+	void *second = sp_allocate(64);
+	ASSERT_NE(nullptr, first);
+	ASSERT_NE(nullptr, second);
+	sp_deallocate(first);
+	void *reused = sp_allocate(64);
+	EXPECT_EQ(first, reused);
+	sp_memory_restore_linear(old);
+	sp_deallocate(second);
+	sp_deallocate(reused);
+	sp_memory_use(previous);
+	sp_memory_pool_release(pool);
+}
+
+TEST(MemoryPlanner, FixedAllocationClassesReuseOnlyTheirOwnSlots)
+{
+	const sp_memory_class_layout layouts[] = {
+		{0, 0, 31, 2}, {0, 1, 128, 1}};
+	EXPECT_EQ(nullptr, sp_memory_pool_create_classes(4096, SIZE_MAX,
+		layouts, 2));
+	const sp_memory_class_layout overflow[] = {{0, 0, SIZE_MAX, 1}};
+	EXPECT_EQ(nullptr, sp_memory_pool_create_classes(4096, 1, overflow, 1));
+	sp_memory_pool *pool = sp_memory_pool_create_classes(4096, 1,
+		layouts, 2);
+	ASSERT_NE(nullptr, pool);
+	sp_memory_account *account = sp_memory_account_at(pool, 0, 4096);
+	ASSERT_NE(nullptr, account);
+	sp_memory_pool *previous = sp_memory_use(pool);
+	sp_memory_account *old_account = sp_memory_use_account(account);
+	void *first = sp_allocate_class(0, 31);
+	void *second = sp_allocate_class(0, 31);
+	void *other = sp_allocate_class(1, 128);
+	ASSERT_NE(nullptr, first);
+	ASSERT_NE(nullptr, second);
+	ASSERT_NE(nullptr, other);
+	EXPECT_EQ(nullptr, sp_allocate_class(0, 1));
+	EXPECT_EQ(nullptr, sp_allocate_class(2, 1));
+	EXPECT_EQ(nullptr, sp_resize(first, 32));
+	sp_deallocate(first);
+	void *reused = sp_allocate_class(0, 16);
+	EXPECT_EQ(first, reused);
+	EXPECT_EQ(nullptr, sp_allocate_class(1, 1));
+	sp_deallocate(second);
+	sp_deallocate(other);
+	sp_memory_use_account(old_account);
+	sp_memory_use(previous);
+	sp_memory_pool_release(pool);
+	sp_deallocate(reused);
+}
+
+TEST(MemoryPlanner, ClassOnlyAccountRejectsGeneralPoolAllocation)
+{
+	const sp_memory_class_layout layout[] = {{0, 0, 32, 1}};
+	sp_memory_pool *pool =
+	        sp_memory_pool_create_classes(4096, 1, layout, 1);
+	ASSERT_NE(nullptr, pool);
+	sp_memory_account *account = sp_memory_account_at(pool, 0, 4096);
+	ASSERT_NE(nullptr, account);
+	sp_memory_pool *previous = sp_memory_use(pool);
+	sp_memory_account *old = sp_memory_use_account(account);
+	void *general = sp_allocate(16);
+	ASSERT_NE(nullptr, general);
+	sp_memory_account_require_classes(account);
+	EXPECT_EQ(nullptr, sp_allocate(16));
+	EXPECT_EQ(nullptr, sp_allocate_zeroed(1, 16));
+	EXPECT_EQ(nullptr, sp_resize(general, 1024));
+	void *fixed = sp_allocate_class(0, 16);
+	ASSERT_NE(nullptr, fixed);
+	EXPECT_EQ(nullptr, sp_resize(fixed, 33));
+	sp_deallocate(fixed);
+	sp_deallocate(general);
+	sp_memory_use_account(old);
+	sp_memory_use(previous);
+	sp_memory_pool_release(pool);
+}
+
+static sp_status plan_unbounded(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *,
+	sp_value_bound *outputs, size_t, sp_action_memory *, sp_diagnostic *)
+{
+	outputs[0] = {false, 0};
+	return SP_OK;
+}
+
+static sp_status invoke_unused(void *, uint64_t, bool,
+	const sp_value *const *, size_t, sp_event_writer *, sp_diagnostic *)
+{
+	return SP_END;
+}
+
+static sp_status register_unbounded(const sp_host_v5 *host)
+{
+	static const sp_port output[] = {{"data", "octets", 0}};
+	static const sp_producer producer = {
+		{"test.unbounded", "Unbounded", nullptr, 0, output, 1,
+			nullptr, 0, SP_SOURCE, nullptr, nullptr, nullptr,
+			nullptr},
+		invoke_unused, nullptr};
+	if (host->add_producer(host->context, &producer) != SP_OK)
+		return SP_ERROR;
+	return host->add_memory_plan(host->context, &producer.action,
+		plan_unbounded);
+}
+
+TEST(MemoryPlanner, RejectsAnUnboundedEventOutput)
+{
+	static const char project[] = R"({
+		"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"entry":{"name":"main","nodes":[
+			{"id":"unknown","action":"test.unbounded"}
+		]}})";
+	sp_registry registry = {};
+	sp_graph *graph = nullptr;
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry, register_unbounded,
+	                                         &diagnostic));
+	EXPECT_EQ(SP_ERROR, sp_compile(&registry, project,
+		std::strlen(project), &graph, &diagnostic));
+	EXPECT_EQ(nullptr, graph);
+	EXPECT_NE(nullptr, std::strstr(diagnostic.text,
+	                               "unknown.data: output type octets "
+	                               "requires a finite memory bound"));
+	sp_graph_destroy(graph);
+	sp_registry_destroy(&registry);
+}
+
+static const sp_type_descriptor custom_type = {
+	"test.inline", SP_LITERAL_NONE, nullptr};
+static const sp_type_memory custom_memory = {sizeof(int), alignof(int)};
+
+static const sp_type_descriptor large_type = {
+	"test.large-inline", SP_LITERAL_NONE, nullptr};
+static const sp_type_memory large_memory = {
+	SP_VALUE_MAX_BYTES + 1u, alignof(char)};
+
+static sp_status plan_large(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *,
+	sp_value_bound *outputs, size_t, sp_action_memory *, sp_diagnostic *)
+{
+	outputs[0] = {true, SP_VALUE_MAX_BYTES + 1u};
+	return SP_OK;
+}
+
+static sp_status emit_large(void *, uint64_t, bool, const sp_value *const *,
+	size_t, sp_event_writer *writer, sp_diagnostic *)
+{
+	sp_event_permit permit;
+	if (!sp_event_try_reserve(writer, &permit))
+		return SP_IDLE;
+	void *data = std::calloc(1, large_memory.size);
+	if (!data)
+		return SP_ERROR;
+	sp_value *value = sp_make_inline_object_class(&large_type,
+	                                              &large_memory, data, 0);
+	std::free(data);
+	if (!value)
+		return SP_ERROR;
+	const sp_value *outputs[] = {value};
+	sp_status status = sp_event_push(writer, permit, outputs, 1);
+	sp_value_release(value);
+	return status;
+}
+
+static sp_status register_large(const sp_host_v5 *host)
+{
+	static const sp_port output[] = {{"data", "test.large-inline", 0}};
+	static const sp_allocation_class classes[] = {
+		{SP_ALLOCATION_CLASS_OUTPUT, 0, 1}};
+	static const sp_producer producer = {
+		{"test.large-source", "Large", nullptr, 0, output, 1, nullptr,
+			0, SP_SOURCE, nullptr, nullptr, nullptr, nullptr},
+		emit_large, nullptr};
+	return host->add_type(host->context, &large_type) == SP_OK &&
+	                       host->add_type_memory(host->context, &large_type,
+	                                             &large_memory) == SP_OK &&
+	                       host->add_producer(host->context, &producer) ==
+	                               SP_OK &&
+	                       host->add_memory_plan(host->context,
+	                                             &producer.action,
+	                                             plan_large) == SP_OK &&
+	                       host->add_allocation_classes(
+	                               host->context, &producer.action, classes,
+	                               1) == SP_OK &&
+	                       host->require_class_outputs(
+	                               host->context, &producer.action) == SP_OK
+	               ? host->require_class_allocations(host->context,
+	                                                 &producer.action)
+	               : SP_ERROR;
+}
+
+TEST(MemoryPlanner, RegisteredInlineValueCanExceedEightMiB)
+{
+	static const char project[] = R"({"format":"stream-pipeline/3",
+		"records":{},"pipelines":{},"event_queue_capacity":1,
+		"entry":{"name":"main","nodes":[
+		{"id":"source","action":"test.large-source"}]}})";
+	sp_registry registry = {};
+	sp_graph *graph = nullptr;
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry, register_large,
+		&diagnostic));
+	ASSERT_EQ(SP_OK, sp_compile(&registry, project, std::strlen(project),
+		&graph, &diagnostic)) << diagnostic.text;
+	EXPECT_GT(sp_graph_memory_bytes(graph), SP_VALUE_MAX_BYTES);
+	ASSERT_EQ(SP_OK, sp_graph_open(graph, &diagnostic));
+	sp_pump_event event = {};
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(graph, nullptr, nullptr, nullptr,
+		&event, &diagnostic));
+	EXPECT_FALSE(event.failed);
+	sp_graph_destroy(graph);
+	sp_registry_destroy(&registry);
+}
+
+static sp_status plan_inline(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *,
+	sp_value_bound *outputs, size_t, sp_action_memory *, sp_diagnostic *)
+{
+	outputs[0] = {true, sizeof(int)};
+	return SP_OK;
+}
+
+static sp_status emit_inline(void *, uint64_t, bool, const sp_value *const *,
+	size_t, sp_event_writer *writer, sp_diagnostic *)
+{
+	sp_event_permit permit;
+	if (!sp_event_try_reserve(writer, &permit))
+		return SP_IDLE;
+	int data = 42;
+	sp_value *value = sp_make_inline_object_class(&custom_type,
+	                                              &custom_memory, &data, 0);
+	if (!value)
+		return SP_ERROR;
+	const sp_value *outputs[] = {value};
+	sp_status status = sp_event_push(writer, permit, outputs, 1);
+	sp_value_release(value);
+	return status;
+}
+
+static sp_status emit_pointer(void *, uint64_t, bool, const sp_value *const *,
+	size_t, sp_event_writer *writer, sp_diagnostic *)
+{
+	sp_event_permit permit;
+	if (!sp_event_try_reserve(writer, &permit))
+		return SP_IDLE;
+	void *data = std::malloc(sizeof(int));
+	if (!data)
+		return SP_ERROR;
+	sp_value *value = sp_make_typed_object(&custom_type, data, std::free);
+	if (!value) {
+		std::free(data);
+		return SP_ERROR;
+	}
+	const sp_value *outputs[] = {value};
+	sp_status status = sp_event_push(writer, permit, outputs, 1);
+	sp_value_release(value);
+	return status;
+}
+
+static sp_status register_inline(const sp_host_v5 *host)
+{
+	static const sp_port output[] = {{"data", "test.inline", 0}};
+	static const sp_producer producers[] = {
+		{{"test.inline-source", "Inline", nullptr, 0, output, 1,
+			nullptr, 0, SP_SOURCE, nullptr, nullptr, nullptr,
+			nullptr}, emit_inline, nullptr},
+		{{"test.pointer-source", "Pointer", nullptr, 0, output, 1,
+			nullptr, 0, SP_SOURCE, nullptr, nullptr, nullptr,
+			nullptr}, emit_pointer, nullptr}};
+	static const sp_action_memory action_memory = {};
+	static const sp_allocation_class classes[] = {
+		{SP_ALLOCATION_CLASS_OUTPUT, 0, 1}};
+	if (host->add_type(host->context, &custom_type) != SP_OK ||
+		host->add_type_memory(host->context, &custom_type,
+			&custom_memory) != SP_OK)
+		return SP_ERROR;
+	for (const auto &producer : producers)
+		if (host->add_producer(host->context, &producer) != SP_OK ||
+		    host->add_action_memory(host->context, &producer.action,
+		                            &action_memory) != SP_OK ||
+		    host->add_memory_plan(host->context, &producer.action,
+		                          plan_inline) != SP_OK ||
+		    host->add_allocation_classes(host->context,
+		                                 &producer.action, classes,
+		                                 1) != SP_OK ||
+		    host->require_class_outputs(host->context,
+		                                &producer.action) != SP_OK ||
+		    host->require_class_allocations(host->context,
+		                                    &producer.action) != SP_OK)
+			return SP_ERROR;
+	return SP_OK;
+}
+
+TEST(MemoryPlanner, RequiresInlineStorageForBoundedCustomOutput)
+{
+	const char *projects[] = {
+		R"({"format":"stream-pipeline/3","records":{},"pipelines":{},
+			"entry":{"name":"main","nodes":[
+			{"id":"source","action":"test.inline-source"}]}})",
+		R"({"format":"stream-pipeline/3","records":{},"pipelines":{},
+			"entry":{"name":"main","nodes":[
+			{"id":"source","action":"test.pointer-source"}]}})"};
+	sp_registry registry = {};
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry, register_inline,
+	                                         &diagnostic));
+	for (size_t i = 0; i < 2; ++i) {
+		sp_graph *graph = nullptr;
+		ASSERT_EQ(SP_OK, sp_compile(&registry, projects[i],
+			std::strlen(projects[i]), &graph, &diagnostic))
+			<< diagnostic.text;
+		ASSERT_EQ(SP_OK, sp_graph_open(graph, &diagnostic));
+		sp_pump_event event = {};
+		ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(graph, nullptr,
+			nullptr, nullptr, &event, &diagnostic));
+		EXPECT_EQ(i == 1, event.failed);
+		sp_graph_destroy(graph);
+	}
+	sp_registry_destroy(&registry);
+}
+
+static size_t planned_limit;
+static size_t planned_resident;
+static size_t planned_scratch;
+static size_t planned_output;
+
+static sp_status plan_sized(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *,
+	sp_value_bound *outputs, size_t, sp_action_memory *memory,
+	sp_diagnostic *)
+{
+	outputs[0] = {true, planned_limit};
+	*memory = {planned_resident, planned_scratch, planned_output};
+	return SP_OK;
+}
+
+static sp_status register_sized(const sp_host_v5 *host)
+{
+	static const sp_port output[] = {{"data", "octets", 0}};
+	static const sp_action_memory memory = {0, 0, SP_VALUE_MAX_BYTES};
+	static const sp_allocation_class classes[] = {
+		{SP_ALLOCATION_CLASS_OUTPUT, 0, 1}};
+	static const sp_producer producer = {
+		{"test.sized", "Sized", nullptr, 0, output, 1, nullptr, 0,
+			SP_SOURCE, nullptr, nullptr, nullptr, nullptr},
+		invoke_unused, nullptr};
+	if (host->add_producer(host->context, &producer) != SP_OK)
+		return SP_ERROR;
+	if (host->add_action_memory(host->context, &producer.action, &memory) !=
+	            SP_OK ||
+	    host->add_memory_plan(host->context, &producer.action,
+	                          plan_sized) != SP_OK ||
+	    host->add_allocation_classes(host->context, &producer.action,
+	                                 classes, 1) != SP_OK ||
+	    host->require_class_outputs(host->context, &producer.action) !=
+	            SP_OK)
+		return SP_ERROR;
+	return host->require_class_allocations(host->context, &producer.action);
+}
+
+TEST(MemoryPlanner, IncludesPlannedBoundsInPoolAndQueueReservation)
+{
+	static const char project[] = R"({
+		"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"event_queue_capacity":3,"entry":{"name":"main","nodes":[
+			{"id":"source","action":"test.sized"}]}})";
+	sp_registry registry = {};
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry, register_sized,
+	                                         &diagnostic));
+	planned_limit = 1;
+	planned_resident = planned_scratch = planned_output = 0;
+	sp_graph *small = nullptr;
+	ASSERT_EQ(SP_OK, sp_compile(&registry, project, std::strlen(project),
+		&small, &diagnostic)) << diagnostic.text;
+	size_t baseline = sp_graph_memory_bytes(small);
+	sp_graph_destroy(small);
+
+	constexpr size_t extra = 16u * 1024u * 1024u;
+	planned_limit = extra;
+	planned_resident = planned_scratch = planned_output = extra;
+	sp_graph *large = nullptr;
+	ASSERT_EQ(SP_OK, sp_compile(&registry, project, std::strlen(project),
+		&large, &diagnostic)) << diagnostic.text;
+	EXPECT_GE(sp_graph_memory_bytes(large), baseline + 4u * extra);
+	sp_graph_destroy(large);
+
+	planned_limit = SIZE_MAX;
+	sp_graph *overflow = nullptr;
+	EXPECT_EQ(SP_ERROR, sp_compile(&registry, project,
+		std::strlen(project), &overflow, &diagnostic));
+	EXPECT_EQ(nullptr, overflow);
+	sp_graph_destroy(overflow);
+	sp_registry_destroy(&registry);
+}
+
+static bool denied_prepare;
+static bool denied_open;
+static bool denied_poll;
+static bool denied_reset;
+static bool denied_destroy;
+static bool class_full_open;
+
+static bool allocation_denied()
+{
+	void *first = sp_allocate_class(2, 1);
+	void *second = sp_allocate_class(2, 1);
+	void *value = sp_allocate(65536);
+	sp_deallocate(first);
+	sp_deallocate(second);
+	sp_deallocate(value);
+	return first && !second && !value;
+}
+
+static sp_status account_prepare(void **state, sp_settings,
+	const sp_value *const *, size_t, sp_diagnostic *)
+{
+	denied_prepare = allocation_denied();
+	*state = sp_allocate_class(0, 1);
+	return *state ? SP_OK : SP_ERROR;
+}
+
+static sp_status account_open(void *, sp_diagnostic *)
+{
+	denied_open = allocation_denied();
+	void *value = sp_allocate_class(0, 1);
+	class_full_open = value == nullptr;
+	sp_deallocate(value);
+	return SP_OK;
+}
+
+static sp_status account_poll(void *, uint64_t, bool first,
+	const sp_value *const *, size_t, sp_event_writer *writer,
+	sp_diagnostic *)
+{
+	denied_poll = allocation_denied();
+	if (!first)
+		return SP_END;
+	sp_event_permit permit;
+	if (!sp_event_try_reserve(writer, &permit))
+		return SP_IDLE;
+	sp_value *value = sp_make_u64_class(1, 1);
+	const sp_value *outputs[] = {value};
+	sp_status status = value ? sp_event_push(writer, permit, outputs, 1) :
+		SP_ERROR;
+	sp_value_release(value);
+	return status;
+}
+
+static void account_reset(void *)
+{
+	denied_reset = allocation_denied();
+}
+
+static void account_destroy(void *state)
+{
+	denied_destroy = allocation_denied();
+	sp_deallocate(state);
+}
+
+static sp_status account_plan(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *,
+	sp_value_bound *outputs, size_t, sp_action_memory *memory,
+	sp_diagnostic *)
+{
+	*memory = {};
+	outputs[0] = {true, 0};
+	return sp_memory_required(1, 1, &memory->scratch_bytes) ?
+		SP_OK : SP_ERROR;
+}
+
+static sp_status account_padding(void *, uint64_t,
+	const sp_value *const *, size_t, sp_emit, void *, sp_diagnostic *)
+{
+	return SP_OK;
+}
+
+static sp_status plan_empty(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *, sp_value_bound *,
+	size_t output_count, sp_action_memory *memory, sp_diagnostic *)
+{
+	*memory = {};
+	return output_count ? SP_ERROR : SP_OK;
+}
+
+static sp_status register_account(const sp_host_v5 *host)
+{
+	static const sp_port output[] = {{"value", "u64", 0}};
+	static const sp_producer producer = {
+		{"test.account-source", "Account source", nullptr, 0,
+			output, 1, nullptr, 0, SP_SOURCE, account_prepare,
+			account_open, nullptr, account_destroy},
+		account_poll, account_reset};
+	static const sp_action padding = {"test.account-padding", "Padding",
+		nullptr, 0, nullptr, 0, nullptr, 0, 0, nullptr, nullptr,
+		account_padding, nullptr};
+	static const sp_action_memory padding_memory = {1048576, 0, 0};
+	static const sp_allocation_class classes[] = {
+		{1, 1, 0}, {sp_value_allocation_size(0), 0, 1}, {1, 1, 0}};
+	if (host->add_producer(host->context, &producer) != SP_OK ||
+	    host->add_memory_plan(host->context, &producer.action,
+	                          account_plan) != SP_OK ||
+	    host->add_allocation_classes(host->context, &producer.action,
+	                                 classes, SP_COUNT(classes)) != SP_OK ||
+	    host->require_class_outputs(host->context, &producer.action) !=
+	            SP_OK ||
+	    host->require_class_allocations(host->context, &producer.action) !=
+	            SP_OK ||
+	    host->add_action(host->context, &padding) != SP_OK)
+		return SP_ERROR;
+	return host->add_action_memory(host->context, &padding,
+	                               &padding_memory) == SP_OK &&
+	                       host->add_memory_plan(host->context, &padding,
+	                                             plan_empty) == SP_OK
+	               ? host->require_class_allocations(host->context,
+	                                                 &padding)
+	               : SP_ERROR;
+}
+
+TEST(MemoryPlanner, EnforcesAccountAcrossTheCardLifecycle)
+{
+	static const char project[] = R"({
+		"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"event_queue_capacity":1,"entry":{"name":"main","nodes":[
+			{"id":"source","action":"test.account-source"},
+			{"id":"padding","action":"test.account-padding"}
+		]}})";
+	denied_prepare = denied_open = denied_poll = denied_reset = false;
+	denied_destroy = class_full_open = false;
+	sp_registry registry = {};
+	sp_graph *graph = nullptr;
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry, register_account,
+	                                         &diagnostic));
+	ASSERT_EQ(SP_OK, sp_compile(&registry, project, std::strlen(project),
+		&graph, &diagnostic)) << diagnostic.text;
+	EXPECT_TRUE(denied_prepare);
+	ASSERT_EQ(SP_OK, sp_graph_open(graph, &diagnostic)) << diagnostic.text;
+	EXPECT_TRUE(denied_open);
+	EXPECT_TRUE(class_full_open);
+	sp_pump_event event = {};
+	EXPECT_EQ(SP_PUMP_EVENT, sp_graph_pump(graph, nullptr, nullptr,
+		nullptr, &event, &diagnostic));
+	EXPECT_FALSE(event.failed);
+	EXPECT_TRUE(denied_poll);
+	EXPECT_EQ(SP_PUMP_END, sp_graph_pump(graph, nullptr, nullptr,
+		nullptr, &event, &diagnostic));
+	EXPECT_TRUE(denied_reset);
+	sp_graph_destroy(graph);
+	EXPECT_TRUE(denied_destroy);
+	sp_registry_destroy(&registry);
+}
+
+static sp_status class_plan(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *,
+	sp_value_bound *outputs, size_t, sp_action_memory *memory,
+	sp_diagnostic *)
+{
+	*memory = {};
+	outputs[0] = {true, 16};
+	return SP_OK;
+}
+
+static sp_status class_produce(void *, uint64_t, bool first,
+	const sp_value *const *, size_t, sp_event_writer *writer,
+	sp_diagnostic *)
+{
+	EXPECT_EQ(nullptr, sp_allocate(1));
+	if (!first)
+		return SP_END;
+	sp_event_permit permit;
+	if (!sp_event_try_reserve(writer, &permit))
+		return SP_IDLE;
+	sp_value *value = sp_make_octets_class("x", 1, 0);
+	const sp_value *outputs[] = {value};
+	sp_status status = value ? sp_event_push(writer, permit, outputs, 1) :
+		SP_ERROR;
+	sp_value_release(value);
+	return status;
+}
+
+static sp_status class_forward(void *, uint64_t,
+	const sp_value *const *inputs, size_t, sp_emit emit, void *context,
+	sp_diagnostic *)
+{
+	return emit(context, 0, inputs[0]);
+}
+
+static sp_status register_class_source(const sp_host_v5 *host)
+{
+	static const sp_port port[] = {{"value", "octets", 0}};
+	static const sp_producer source = {
+	        {"test.class-source", "Class source", nullptr, 0, port, 1,
+	         nullptr, 0, SP_SOURCE, nullptr, nullptr, nullptr, nullptr},
+	        class_produce,
+	        nullptr};
+	static const sp_action forward = {"test.class-forward", "Class forward",
+		port, 1, port, 1, nullptr, 0, 0, nullptr, nullptr,
+		class_forward, nullptr};
+	static const sp_allocation_class classes[] = {
+		{sp_value_allocation_size(17), 0, 1}};
+	if (host->add_producer(host->context, &source) != SP_OK ||
+		host->add_action(host->context, &forward) != SP_OK)
+		return SP_ERROR;
+	const sp_action *actions[] = {&source.action, &forward};
+	for (const auto *action : actions) {
+		if (host->add_memory_plan(host->context, action, class_plan) !=
+		            SP_OK ||
+		    host->add_allocation_classes(host->context, action, classes,
+		                                 1) != SP_OK ||
+		    host->require_class_outputs(host->context, action) !=
+		            SP_OK ||
+		    host->require_class_allocations(host->context, action) !=
+		            SP_OK)
+			return SP_ERROR;
+	}
+	return SP_OK;
+}
+
+static sp_status register_legacy_sized(const sp_host_v4 *host)
+{
+	static const sp_port output[] = {{"data", "octets", 0}};
+	static const sp_producer producer = {
+	        {"test.legacy-sized", "Legacy sized", nullptr, 0, output, 1,
+	         nullptr, 0, SP_SOURCE, nullptr, nullptr, nullptr, nullptr},
+	        invoke_unused,
+	        nullptr};
+	static const sp_action_memory memory = {};
+	return host->add_producer(host->context, &producer) == SP_OK
+	               ? host->add_action_memory(host->context,
+	                                         &producer.action, &memory)
+	               : SP_ERROR;
+}
+
+TEST(MemoryPlanner, OpeningAFlowDoesNotAllocateSchedulerStorage)
+{
+	static const char project[] = R"({"format":"stream-pipeline/3",
+		"records":{},"pipelines":{},"event_queue_capacity":4,
+		"entry":{"name":"main","nodes":[
+		{"id":"source","action":"test.class-source"}]}})";
+	sp_registry registry = {};
+	sp_graph *graph = nullptr;
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry,
+		register_class_source, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_compile(&registry, project, std::strlen(project),
+		&graph, &diagnostic)) << diagnostic.text;
+	size_t reserved = sp_graph_memory_bytes(graph);
+	size_t live = sp_graph_live_allocations(graph);
+	EXPECT_GE(live, 3u);
+	ASSERT_EQ(SP_OK, sp_graph_open(graph, &diagnostic));
+	EXPECT_EQ(reserved, sp_graph_memory_bytes(graph));
+	EXPECT_EQ(live, sp_graph_live_allocations(graph));
+	sp_graph_destroy(graph);
+	sp_registry_destroy(&registry);
+}
+
+TEST(MemoryPlanner, ClassOutputsAreBoundedAndRejectForeignSlots)
+{
+	const char *projects[] = {
+		R"({"format":"stream-pipeline/3","records":{},"pipelines":{},
+			"event_queue_capacity":1,
+			"entry":{"name":"main","nodes":[
+			{"id":"source","action":"test.legacy-sized"}]}})",
+		R"({"format":"stream-pipeline/3","records":{},"pipelines":{},
+			"event_queue_capacity":1,
+			"entry":{"name":"main","nodes":[
+			{"id":"source","action":"test.class-source"}]}})",
+		R"({"format":"stream-pipeline/3","records":{},"pipelines":{},
+			"event_queue_capacity":1,
+			"entry":{"name":"main","nodes":[
+			{"id":"source","action":"test.class-source"},
+			{"id":"forward","action":"test.class-forward","inputs":{
+			"value":{"node":"source","output":"value"}}}]}})"};
+	sp_registry registry = {};
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	ASSERT_EQ(SP_OK,
+	          sp_registry_register_v4(&registry, register_legacy_sized,
+	                                  &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry, register_sized,
+		&diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry,
+		register_class_source, &diagnostic));
+	planned_limit = 16;
+	planned_resident = planned_scratch = planned_output = 0;
+	for (size_t i = 0; i < 3; ++i) {
+		sp_graph *graph = nullptr;
+		if (!i) {
+			EXPECT_EQ(SP_ERROR, sp_compile(&registry, projects[i],
+				std::strlen(projects[i]), &graph, &diagnostic));
+			EXPECT_EQ(nullptr, graph);
+			EXPECT_NE(nullptr, std::strstr(diagnostic.text,
+				"requires a v5 finite memory plan"));
+		} else {
+			ASSERT_EQ(SP_OK, sp_compile(&registry, projects[i],
+				std::strlen(projects[i]), &graph, &diagnostic))
+				<< diagnostic.text;
+			EXPECT_LT(sp_graph_memory_bytes(graph),
+			          SP_VALUE_MAX_BYTES);
+			ASSERT_EQ(SP_OK, sp_graph_open(graph, &diagnostic));
+			sp_pump_event event = {};
+			ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(graph, nullptr,
+				nullptr, nullptr, &event, &diagnostic));
+			EXPECT_EQ(i == 2, event.failed);
+		}
+		sp_graph_destroy(graph);
+	}
+	sp_registry_destroy(&registry);
+}
+
+TEST(MemoryPlanner, ForwardingCardsDoNotReserveDuplicateValues)
+{
+	const char *projects[] = {
+		R"({"format":"stream-pipeline/3","records":{},"pipelines":{},
+			"event_queue_capacity":1,
+			"entry":{"name":"main","nodes":[
+			{"id":"source","action":"test.sized"}]}})",
+		R"({"format":"stream-pipeline/3","records":{},"pipelines":{},
+			"event_queue_capacity":1,
+			"entry":{"name":"main","nodes":[
+			{"id":"source","action":"test.sized"},
+			{"id":"constant","action":"core.constant",
+			 "settings":{"type":"text"},"inputs":{"value":{
+			 "type":"text","value":"abc"}}},
+			{"id":"condition","action":"core.condition",
+			 "settings":{"type":"text"},"inputs":{
+			 "test":{"type":"bool","value":true},
+			 "value":{"node":"constant","output":"value"}}},
+			{"id":"fallback","action":"core.fallback",
+			 "settings":{"type":"text"},"inputs":{
+			 "item.0":{"node":"condition","output":"true"},
+			 "item.1":{"node":"condition","output":"false"}}}
+			]}})"};
+	sp_registry registry = {};
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry, register_sized,
+		&diagnostic));
+	planned_limit = 16;
+	planned_resident = planned_scratch = planned_output = 0;
+	size_t literals = 0;
+	ASSERT_TRUE(sp_memory_reservation(sp_value_storage_size() + 4, 1,
+		&literals));
+	ASSERT_TRUE(
+	        sp_memory_reservation(sp_value_storage_size(), 1, &literals));
+	size_t baseline = 0;
+	for (size_t i = 0; i < 2; ++i) {
+		sp_graph *graph = nullptr;
+		ASSERT_EQ(SP_OK, sp_compile(&registry, projects[i],
+			std::strlen(projects[i]), &graph, &diagnostic))
+			<< diagnostic.text;
+		if (!i)
+			baseline = sp_graph_memory_bytes(graph);
+		else
+			EXPECT_EQ(baseline + literals,
+			          sp_graph_memory_bytes(graph));
+		sp_graph_destroy(graph);
+	}
+	sp_registry_destroy(&registry);
+}
+
+static sp_status check_cast_output(void *, uint64_t,
+	const sp_value *const *inputs, size_t, sp_emit, void *, sp_diagnostic *)
+{
+	sp_span bytes = sp_get_span(inputs[0]);
+	return bytes.data && bytes.size == 1 && bytes.data[0] == 'x' ?
+		SP_OK : SP_ERROR;
+}
+
+static sp_status register_cast_check(const sp_host_v5 *host)
+{
+	static const sp_port input[] = {{"value", "octets", 0}};
+	static const sp_action action = {"test.cast-check", "Cast check",
+		input, 1, nullptr, 0, nullptr, 0, 0, nullptr, nullptr,
+		check_cast_output, nullptr};
+	static const sp_action_memory memory = {};
+	return host->add_action(host->context, &action) == SP_OK &&
+	                       host->add_action_memory(host->context, &action,
+	                                               &memory) == SP_OK &&
+	                       host->add_memory_plan(host->context, &action,
+	                                             plan_empty) == SP_OK
+	               ? host->require_class_allocations(host->context, &action)
+	               : SP_ERROR;
+}
+
+TEST(MemoryPlanner, BoundedCastsUseClassesAndPreserveValues)
+{
+	static const char project[] = R"({
+		"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"event_queue_capacity":1,"entry":{"name":"main","nodes":[
+		{"id":"source","action":"test.class-source"},
+		{"id":"same-octets","action":"core.cast",
+		 "settings":{"type":"octets"},"inputs":{"value":{
+		 "node":"source","output":"value"}}},
+		{"id":"text","action":"core.cast",
+		 "settings":{"type":"text"},"inputs":{"value":{
+		 "node":"same-octets","output":"value"}}},
+		{"id":"same-text","action":"core.cast",
+		 "settings":{"type":"text"},"inputs":{"value":{
+		 "node":"text","output":"value"}}},
+		{"id":"bytes","action":"core.cast",
+		 "settings":{"type":"octets"},"inputs":{"value":{
+		 "node":"same-text","output":"value"}}},
+		{"id":"check","action":"test.cast-check","inputs":{"value":{
+		 "node":"bytes","output":"value"}}}
+		]}})";
+	sp_registry registry = {};
+	sp_graph *graph = nullptr;
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry,
+		register_class_source, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry,
+		register_cast_check, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_compile(&registry, project, std::strlen(project),
+		&graph, &diagnostic)) << diagnostic.text;
+	EXPECT_LT(sp_graph_memory_bytes(graph), SP_VALUE_MAX_BYTES);
+	ASSERT_EQ(SP_OK, sp_graph_open(graph, &diagnostic));
+	sp_pump_event event = {};
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(graph, nullptr, nullptr, nullptr,
+		&event, &diagnostic));
+	EXPECT_FALSE(event.failed);
+	sp_graph_destroy(graph);
+	sp_registry_destroy(&registry);
+}
+
+TEST(MemoryPlanner, LargeFlowLiteralsAreNotLimitedToEightMiB)
+{
+	std::string project = R"({"format":"stream-pipeline/3",
+		"records":{},"pipelines":{},"event_queue_capacity":1,
+		"entry":{"name":"main","nodes":[
+		{"id":"source","action":"test.class-source"},
+		{"id":"constant","action":"core.constant",
+		"settings":{"type":"text"},"inputs":{"value":{
+		"type":"text","value":")";
+	project.append(SP_VALUE_MAX_BYTES + 1u, 'x');
+	project += R"("}}}]}})";
+	sp_registry registry = {};
+	sp_graph *graph = nullptr;
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry,
+		register_class_source, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_compile(&registry, project.data(), project.size(),
+		&graph, &diagnostic)) << diagnostic.text;
+	EXPECT_GT(sp_graph_memory_bytes(graph), SP_VALUE_MAX_BYTES);
+	sp_graph_destroy(graph);
+	sp_registry_destroy(&registry);
+}
+
+static sp_status check_literal_pool(void *, uint64_t,
+	const sp_value *const *inputs, size_t, sp_emit, void *, sp_diagnostic *)
+{
+	return sp_memory_owns_current(inputs[0]) &&
+	                       sp_memory_owns_current(
+	                               sp_get_item(inputs[0], 0)) &&
+	                       sp_memory_owns_current(sp_get_item(inputs[0], 1))
+	               ? SP_OK
+	               : SP_ERROR;
+}
+
+static sp_status register_literal_check(const sp_host_v5 *host)
+{
+	static const sp_port input[] = {{"value", "text[2]", 0}};
+	static const sp_action action = {"test.literal-check", "Literal check",
+		input, 1, nullptr, 0, nullptr, 0, 0, nullptr, nullptr,
+		check_literal_pool, nullptr};
+	static const sp_action_memory memory = {};
+	return host->add_action(host->context, &action) == SP_OK &&
+	                       host->add_action_memory(host->context, &action,
+	                                               &memory) == SP_OK &&
+	                       host->add_memory_plan(host->context, &action,
+	                                             plan_empty) == SP_OK
+	               ? host->require_class_allocations(host->context, &action)
+	               : SP_ERROR;
+}
+
+TEST(MemoryPlanner, NestedLiteralsLiveInTheReservedPool)
+{
+	static const char project[] = R"({"format":"stream-pipeline/3",
+		"records":{},"pipelines":{},"event_queue_capacity":1,
+		"entry":{"name":"main","nodes":[
+		{"id":"source","action":"test.class-source"},
+		{"id":"check","action":"test.literal-check","inputs":{
+		"value":{"type":"text[2]","value":["a","b"]}}}]}})";
+	sp_registry registry = {};
+	sp_graph *graph = nullptr;
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry,
+		register_class_source, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry,
+		register_literal_check, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_compile(&registry, project, std::strlen(project),
+		&graph, &diagnostic)) << diagnostic.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(graph, &diagnostic));
+	sp_pump_event event = {};
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(graph, nullptr, nullptr, nullptr,
+		&event, &diagnostic));
+	EXPECT_FALSE(event.failed);
+	sp_graph_destroy(graph);
+	sp_registry_destroy(&registry);
+}
+
+TEST(MemoryPlanner, ListsAndRecordsReuseReferencedMemberStorage)
+{
+	const char *projects[] = {
+		R"({"format":"stream-pipeline/3",
+		"records":{"sample":{"items":{"type":"text[2]"}}},
+		"pipelines":{},"event_queue_capacity":1,"entry":{
+		"name":"main","nodes":[
+		{"id":"source","action":"test.class-source"}]}})",
+		R"({"format":"stream-pipeline/3",
+		"records":{"sample":{"items":{"type":"text[2]"}}},
+		"pipelines":{},"event_queue_capacity":1,"entry":{
+		"name":"main","nodes":[
+		{"id":"source","action":"test.class-source"},
+		{"id":"constant","action":"core.constant",
+		 "settings":{"type":"text"},"inputs":{"value":{
+		 "type":"text","value":"abc"}}},
+		{"id":"list","action":"array.make","settings":{"type":"text"},
+		 "inputs":{"item.0":{"node":"constant","output":"value"},
+		 "item.1":{"node":"constant","output":"value"}}},
+		{"id":"record","action":"record.make",
+		 "settings":{"type":"record<sample>"},"inputs":{"items":{
+		 "node":"list","output":"array"}}},
+		{"id":"get","action":"record.get",
+		 "settings":{"type":"record<sample>","field":"items"},
+		 "inputs":{"record":{"node":"record","output":"value"}}}
+		]}})"};
+	sp_registry registry = {};
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry,
+		register_class_source, &diagnostic));
+	size_t baseline = 0;
+	for (size_t i = 0; i < 2; ++i) {
+		sp_graph *graph = nullptr;
+		ASSERT_EQ(SP_OK, sp_compile(&registry, projects[i],
+			std::strlen(projects[i]), &graph, &diagnostic))
+			<< diagnostic.text;
+		if (!i)
+			baseline = sp_graph_memory_bytes(graph);
+		else
+			EXPECT_LT(sp_graph_memory_bytes(graph),
+			          baseline + 65536u);
+		ASSERT_EQ(SP_OK, sp_graph_open(graph, &diagnostic));
+		sp_pump_event event = {};
+		ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(graph, nullptr, nullptr,
+			nullptr, &event, &diagnostic));
+		EXPECT_FALSE(event.failed);
+		sp_graph_destroy(graph);
+	}
+	sp_registry_destroy(&registry);
+}
+
+static sp_status check_array_item(void *, uint64_t,
+	const sp_value *const *inputs, size_t, sp_emit, void *, sp_diagnostic *)
+{
+	return sp_get_u64(inputs[0]) == 17 ? SP_OK : SP_ERROR;
+}
+
+static sp_status register_array_check(const sp_host_v5 *host)
+{
+	static const sp_port input[] = {{"value", "u64", 0}};
+	static const sp_action action = {"test.array-check", "Array check",
+		input, 1, nullptr, 0, nullptr, 0, 0, nullptr, nullptr,
+		check_array_item, nullptr};
+	static const sp_action_memory memory = {};
+	return host->add_action(host->context, &action) == SP_OK &&
+	                       host->add_action_memory(host->context, &action,
+	                                               &memory) == SP_OK &&
+	                       host->add_memory_plan(host->context, &action,
+	                                             plan_empty) == SP_OK
+	               ? host->require_class_allocations(host->context, &action)
+	               : SP_ERROR;
+}
+
+TEST(MemoryPlanner, PrimitiveFixedArraysUseBoundedClasses)
+{
+	static const char project[] = R"({
+		"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"event_queue_capacity":1,"entry":{"name":"main","nodes":[
+		{"id":"source","action":"test.class-source"},
+		{"id":"array","action":"array.make","settings":{"type":"u64"},
+		 "inputs":{"item.0":{"type":"u64","value":5},
+		 "item.1":{"type":"u64","value":17}}},
+		{"id":"index","action":"array.index","settings":{"type":"u64"},
+		 "inputs":{"array":{"node":"array","output":"array"},
+		 "index":{"type":"u64","value":1}}},
+		{"id":"check","action":"test.array-check","inputs":{"value":{
+		 "node":"index","output":"value"}}}
+		]}})";
+	sp_registry registry = {};
+	sp_graph *graph = nullptr;
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry,
+		register_class_source, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry,
+		register_array_check, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_compile(&registry, project, std::strlen(project),
+		&graph, &diagnostic)) << diagnostic.text;
+	EXPECT_LT(sp_graph_memory_bytes(graph), SP_VALUE_MAX_BYTES);
+	ASSERT_EQ(SP_OK, sp_graph_open(graph, &diagnostic));
+	sp_pump_event event = {};
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(graph, nullptr, nullptr, nullptr,
+		&event, &diagnostic));
+	EXPECT_FALSE(event.failed);
+	sp_graph_destroy(graph);
+	sp_registry_destroy(&registry);
+}
+
+TEST(MemoryPlanner, LegacyDynamicArraysUseBoundedClasses)
+{
+	static const char project[] = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"test.class-source"},
+		{"id":"array","action":"array.make","settings":{"type":"text"},
+		"inputs":{"item.0":{"type":"text","value":"a"},
+		"item.1":{"type":"text","value":"b"}}}]})";
+	sp_registry registry = {};
+	sp_graph *graph = nullptr;
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry,
+		register_class_source, &diagnostic));
+	ASSERT_EQ(SP_OK, sp_compile(&registry, project, std::strlen(project),
+		&graph, &diagnostic)) << diagnostic.text;
+	EXPECT_LT(sp_graph_memory_bytes(graph), SP_VALUE_MAX_BYTES);
+	ASSERT_EQ(SP_OK, sp_graph_open(graph, &diagnostic));
+	sp_pump_event event = {};
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(graph, nullptr, nullptr, nullptr,
+		&event, &diagnostic));
+	EXPECT_FALSE(event.failed);
+	sp_graph_destroy(graph);
+	sp_registry_destroy(&registry);
+}
+
+} // namespace

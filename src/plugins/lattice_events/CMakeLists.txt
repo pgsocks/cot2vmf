@@ -5,7 +5,7 @@ target_include_directories(sp_lattice_frame PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
 target_link_libraries(sp_lattice_frame PRIVATE sp_plugin_support)
 
 function(add_lattice_module module directory)
-	add_library(${module} MODULE lattice_events.cpp entity_event.cpp)
+	add_library(${module} MODULE lattice_events.cpp field_event.cpp)
 	target_link_libraries(${module} PRIVATE sp_plugin_support
 		stream_json_values sp_lattice_proto Threads::Threads)
 	target_link_options(${module} PRIVATE "LINKER:--exclude-libs,ALL")

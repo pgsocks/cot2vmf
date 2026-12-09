@@ -15,8 +15,11 @@ extern "C" {
 #define SP_MODULE_ENTRY_V3 "sp_register_v3"
 #define SP_ABI_V4 4u
 #define SP_MODULE_ENTRY_V4 "sp_register_v4"
+#define SP_ABI_V5 5u
+#define SP_MODULE_ENTRY_V5 "sp_register_v5"
+#define SP_ALLOCATION_CLASS_LIMIT 32u
 
-/* Limits for byte payloads, type names, and nested sequences. */
+/* Default limits used by existing cards, type names, and nesting. */
 #define SP_VALUE_MAX_BYTES (8u * 1024u * 1024u)
 #define SP_TYPE_MAX_BYTES 31u
 #define SP_VALUE_MAX_DEPTH 512u
@@ -26,6 +29,30 @@ extern "C" {
  */
 typedef struct sp_value sp_value;
 
+/* Immutable producer-owned data shared by one or more event values. */
+typedef struct sp_backing sp_backing;
+
+/* Transfer data to a shared backing on success. On failure the caller
+ * retains ownership. The destructor runs once after the final reference is
+ * released, which may occur on a different thread. The destructor's loaded
+ * shared module is kept resident until it returns. Creation fails if the
+ * destructor cannot be associated with the executable or a loaded module.
+ * Backing storage itself uses the flow pool when called from a flow callback;
+ * data storage remains external to it.
+ */
+sp_backing *sp_backing_create(void *data, void (*destroy)(void *data));
+/* Class variant has the same ownership contract and uses a registered
+ * allocation class for its wrapper. */
+sp_backing *sp_backing_create_class(void *data, void (*destroy)(void *data),
+	size_t class_index);
+/* Raw allocation sizes for declaring fixed allocation classes. The backed
+ * object size returns zero if adding the payload would overflow. */
+size_t sp_backing_allocation_size(void);
+size_t sp_backed_object_allocation_size(size_t payload_size);
+sp_backing *sp_backing_retain(sp_backing *backing);
+void sp_backing_release(sp_backing *backing);
+bool sp_backing_memory_required(size_t count, size_t *required);
+
 /* Allocate framework-owned bytes. Inside a flow callback memory comes
  * from the preallocated flow pool. Exhaustion returns NULL. Outside a flow
  * callback these helpers use the host allocator. Memory aligns to max_align_t.
@@ -34,6 +61,11 @@ typedef struct sp_value sp_value;
  * one byte and must be released. A string copy includes its terminating NUL.
  */
 void *sp_allocate(size_t size);
+/* Allocate from one of this action's registered fixed allocation classes.
+ * Returns NULL if no slot is free, the size is too large, or no action
+ * callback is active. Release the allocation with sp_deallocate.
+ */
+void *sp_allocate_class(size_t class_index, size_t size);
 void *sp_allocate_zeroed(size_t count, size_t size);
 void *sp_resize(void *data, size_t size);
 void sp_deallocate(void *data);
@@ -90,16 +122,41 @@ sp_value *sp_make_text(const char *data, size_t size);
 sp_value *sp_make_octets(const void *data, size_t size);
 sp_value *sp_make_bits(const void *data, size_t count);
 
-/* Copy the type string and retain each item. "tuple" permits heterogeneous
+/* Raw allocation size for a value with extra payload bytes, or zero on
+ * overflow. Byte values require one extra byte for their trailing NUL.
+ */
+size_t sp_value_allocation_size(size_t payload_bytes);
+/* These constructors use the given registered fixed allocation class. */
+sp_value *sp_make_bool_class(bool value, size_t class_index);
+sp_value *sp_make_i64_class(int64_t value, size_t class_index);
+sp_value *sp_make_u64_class(uint64_t value, size_t class_index);
+sp_value *sp_make_f64_class(double value, size_t class_index);
+sp_value *sp_make_text_class(const char *data, size_t size,
+	size_t class_index);
+sp_value *sp_make_octets_class(const void *data, size_t size,
+	size_t class_index);
+sp_value *sp_make_bits_class(const void *data, size_t count,
+	size_t class_index);
+
+/* Copy the type string and each item. "tuple" permits heterogeneous
  * items and NULL slots. T[N] uses a decimal length N matching count and
  * requires a present value of type T at every position. The legacy T[]
  * form accepts any count. items may be NULL for count zero. The item pointer
- * list must fit within SP_VALUE_MAX_BYTES. Nesting counts this sequence and
- * is bounded by SP_VALUE_MAX_DEPTH.
+ * list must fit in addressable memory. Nesting counts this sequence and is
+ * bounded by SP_VALUE_MAX_DEPTH. Members are independently copied to
+ * host-allocated storage; unsupported backed members cause failure.
  */
 sp_value *sp_make_sequence(
 	const char *type, const sp_value *const *items, size_t count);
 
+/* Deep-copy a sequence and its members into fixed classes of the current
+ * action. Nested sequences use sequence_class; scalar, byte and inline
+ * members use value_class; each active sequence uses scratch_class for its
+ * temporary pointer table. Register enough slots and capacity for the full
+ * bounded tree. Backed and opaque members are unsupported and fail. */
+sp_value *sp_make_sequence_class_copy(const char *type,
+	const sp_value *const *items, size_t count, size_t sequence_class,
+	size_t value_class, size_t scratch_class);
 /* Publish a non-NULL immutable object under a type shared by producer and
  * consumer. Type names must have at least two dot-separated components,
  * each starting with a lowercase ASCII letter and containing lowercase
@@ -110,11 +167,8 @@ sp_value *sp_make_sequence(
 sp_value *sp_make_object(
 	const char *type, void *data, void (*destroy)(void *data));
 
-/* Retain yields the same pointer and one owned reference. NULL is harmless.
- * Independent owners may retain and release concurrently. The final owner
- * invokes any object destructor on its thread.
- */
-const sp_value *sp_value_retain(const sp_value *value);
+/* Release one owned value. The final release invokes any object destructor
+ * on the releasing thread. NULL is harmless. */
 void sp_value_release(const sp_value *value);
 
 /* Accessors borrow until the last owned reference is released. On absence,
@@ -131,6 +185,29 @@ size_t sp_get_bit_count(const sp_value *value);
 size_t sp_get_count(const sp_value *value);
 const sp_value *sp_get_item(const sp_value *value, size_t index);
 const void *sp_get_object(const sp_value *value, const char *type);
+
+/* Return an independent host-allocated copy of a scalar, byte value,
+ * sequence, or copyable object. Backed objects, unsupported objects, invalid
+ * values, and allocation failure return NULL. Release the result with
+ * sp_value_release. The input must remain valid for the duration of the call.
+ */
+sp_value *sp_value_copy(const sp_value *value);
+
+/* Copy the bytes of a text, octets, or bits value into caller-owned storage.
+ * On success, *size receives the number of bytes copied. If capacity is too
+ * small, return false and set *size to the required capacity without writing
+ * the buffer. Passing NULL with zero capacity queries the required capacity.
+ * The value must remain valid during the call. A wrong type or NULL size
+ * pointer returns false.
+ */
+bool sp_copy_span(const sp_value *value, void *buffer, size_t capacity,
+	size_t *size);
+
+/* Borrow the value's byte storage without copying. The pointer becomes
+ * invalid when the value or its underlying pipeline storage is reclaimed.
+ * The caller is responsible for keeping the value alive during access.
+ */
+sp_span sp_unsafe_get_span(const sp_value *value);
 
 typedef enum sp_status {
 	SP_OK = 0,
@@ -184,6 +261,50 @@ typedef struct sp_type_descriptor {
  */
 sp_value *sp_make_typed_object(const sp_type_descriptor *type, void *data,
 	void (*destroy)(void *data));
+
+/* Copy one self-contained, pointer-free object into framework-owned storage.
+ * memory describes this instance's complete payload and alignment. Its
+ * payload must include at least the registered type's fixed-size portion
+ * and fit the producing card's planned output bound. The bytes require no
+ * destructor. Returns an owned value or NULL. Object access borrows the
+ * copied bytes.
+ */
+sp_value *sp_make_inline_object(const sp_type_descriptor *type,
+	const sp_type_memory *memory, const void *data);
+/* Class variant allocates the inline object in a fixed allocation class. */
+sp_value *sp_make_inline_object_class(const sp_type_descriptor *type,
+	const sp_type_memory *memory, const void *data, size_t class_index);
+
+/* Copy bounded event data inline and retain shared immutable backing. On
+ * failure no reference is acquired. The caller releases its own backing
+ * reference after creating its events. The inline data must be pointer-free.
+ */
+sp_value *sp_make_backed_object(const sp_type_descriptor *type,
+	const sp_type_memory *memory, const void *data, sp_backing *backing);
+/* Class variant allocates the event value from a registered fixed class. */
+sp_value *sp_make_backed_object_class(const sp_type_descriptor *type,
+	const sp_type_memory *memory, const void *data, sp_backing *backing,
+	size_t class_index);
+
+/* Borrow external backing data while value remains valid. The producer must
+ * treat the returned object as immutable. Do not retain the pointer after
+ * the value is released or the framework reclaims its event storage.
+ */
+const void *sp_unsafe_get_backing(const sp_value *value, const char *type);
+/* Borrow the backing handle while value remains valid. Retaining it can pin
+ * pipeline storage and exhaust fixed slots. Do not release this borrowed
+ * reference; copy needed fields to independent storage instead. */
+sp_backing *sp_unsafe_get_backing_handle(
+	const sp_value *value, const char *type);
+
+/* Create a typed object with an independent-copy callback. The callback
+ * returns newly owned object data or NULL. Its result must be independent
+ * of the original and compatible with destroy. Copying runs outside the
+ * pipeline pool. Both callbacks must remain loaded while values exist.
+ * On constructor failure the caller retains ownership of data.
+ */
+sp_value *sp_make_copyable_object(const sp_type_descriptor *type, void *data,
+	void (*destroy)(void *data), void *(*copy)(const void *data));
 
 /* An optional input receives NULL on absence. An omitted output is absent.
  * An indexed port expands to name.0, name.1, ... in ascending order.
@@ -377,6 +498,86 @@ typedef sp_status (*sp_register_fn_v4)(const sp_host_v4 *host);
 
 /* Entry point provided by an ABI v4 shared module. */
 sp_status sp_register_v4(const sp_host_v4 *host);
+
+/* A finite bound counts value payload bytes, excluding the value header.
+ * An unbounded value has bounded set to false and bytes set to zero.
+ */
+typedef struct sp_value_bound {
+	bool bounded;
+	size_t bytes;
+	/* Optional bound on the logical content of a backed value. */
+	bool content_bounded;
+	size_t content_bytes;
+} sp_value_bound;
+
+/* Plan memory without external I/O or side effects. Types and bounds are
+ * borrowed for the call. Write one bound per resolved output and the
+ * complete action memory requirement. Return SP_ERROR on invalid settings
+ * or arithmetic overflow. */
+typedef sp_status (*sp_plan_memory)(sp_settings settings,
+	const char *const *input_types, const sp_value_bound *inputs,
+	size_t input_count, const char *const *output_types,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *diagnostic);
+
+/* Use the sole output's bound to size a value allocation, including its
+ * header and trailing byte. Requires one output with a finite bound.
+ */
+#define SP_ALLOCATION_CLASS_OUTPUT SIZE_MAX
+/* Use the action's planned persistent byte bound as the class capacity. */
+#define SP_ALLOCATION_CLASS_PERSISTENT (SIZE_MAX - 1)
+/* Use a specific output's bound; index must be less than 64. */
+#define SP_ALLOCATION_CLASS_OUTPUT_AT(index) (SIZE_MAX - 2 - (index))
+/* Use the action's planned output byte bound as the class capacity. */
+#define SP_ALLOCATION_CLASS_OUTPUT_MEMORY (SIZE_MAX - 66)
+/* Use the action's planned scratch byte bound as the class capacity. */
+#define SP_ALLOCATION_CLASS_SCRATCH (SIZE_MAX - 67)
+/* Derive per_event_count from a bounded pointer-array output. */
+#define SP_ALLOCATION_COUNT_OUTPUT_ITEMS SIZE_MAX
+
+/* Fixed-size allocations for one action. `persistent_count` reserves slots
+ * for state; `per_event_count` reserves slots for each potentially active
+ * event. Classes and their order must stay valid for the module lifetime.
+ */
+typedef struct sp_allocation_class {
+	size_t size;
+	size_t persistent_count;
+	size_t per_event_count;
+} sp_allocation_class;
+
+typedef struct sp_host_v5 {
+	uint32_t abi_version;
+	void *context;
+	sp_status (*add_action)(void *context, const sp_action *action);
+	sp_status (*add_type)(void *context, const sp_type_descriptor *type);
+	sp_status (*add_producer)(void *context, const sp_producer *producer);
+	sp_status (*add_action_memory)(void *context, const sp_action *action,
+		const sp_action_memory *memory);
+	sp_status (*add_type_memory)(void *context,
+		const sp_type_descriptor *type, const sp_type_memory *memory);
+	sp_status (*add_memory_plan)(void *context, const sp_action *action,
+		sp_plan_memory plan);
+	sp_status (*add_allocation_classes)(void *context,
+		const sp_action *action, const sp_allocation_class *classes,
+		size_t count);
+	/* Require every published output to use this action's fixed classes.
+	 * Foreign values are rejected; copy them with class constructors before
+	 * publication. */
+	sp_status (*require_class_outputs)(void *context,
+		const sp_action *action);
+	/* Pin a backing destructor's module during registration so producers
+	 * can create and release backing values without dynamic-loader work. */
+	sp_status (*add_backing_destructor)(void *context,
+		void (*destroy)(void *data));
+	/* Reject non-class pool allocations during every action callback.
+	 * Forwarding an existing in-pool input is permitted when class outputs
+	 * are not required. A foreign value that needs copying is rejected. */
+	sp_status (*require_class_allocations)(void *context,
+		const sp_action *action);
+} sp_host_v5;
+
+typedef sp_status (*sp_register_fn_v5)(const sp_host_v5 *host);
+sp_status sp_register_v5(const sp_host_v5 *host);
 
 #ifdef __cplusplus
 }

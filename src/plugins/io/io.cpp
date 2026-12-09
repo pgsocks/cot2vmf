@@ -21,11 +21,60 @@ struct endpoint {
 
 struct file_state {
 	char *path;
-	char *contents;
+	sp_value *contents;
 	size_t size;
 	sp_diagnostic error;
 	bool delivered;
+	size_t max_bytes;
 };
+
+static bool file_read_settings(sp_settings settings, const char **path,
+	size_t *max_bytes, yyjson_doc **document)
+{
+	*document = sp_parse(settings);
+	yyjson_val *root = yyjson_doc_get_root(*document);
+	*path = sp_string(yyjson_obj_get(root, "path"));
+	yyjson_val *limit = yyjson_obj_get(root, "max_bytes");
+	if (!*path || !**path || !yyjson_is_uint(limit) ||
+		yyjson_get_uint(limit) > SIZE_MAX - 1)
+		return false;
+	*max_bytes = static_cast<size_t>(yyjson_get_uint(limit));
+	return true;
+}
+
+static sp_status file_read_prepare(void **state, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
+{
+	yyjson_doc *doc = nullptr;
+	const char *path = nullptr;
+	size_t max_bytes = 0;
+	if (!file_read_settings(settings, &path, &max_bytes, &doc)) {
+		yyjson_doc_free(doc);
+		return sp_fail(
+		        diag, "file.read requires a path and finite max_bytes");
+	}
+	size_t length = strlen(path);
+	auto *file = static_cast<file_state *>(
+		sp_allocate_class(1, sizeof(file_state) + length + 1));
+	if (file) {
+		memset(file, 0, sizeof(*file));
+		file->path = reinterpret_cast<char *>(file + 1);
+		memcpy(file->path, path, length + 1);
+		file->max_bytes = max_bytes;
+	}
+	yyjson_doc_free(doc);
+	*state = file;
+	return file ? SP_OK : sp_fail(diag, "could not allocate file state");
+}
+
+static void file_read_destroy(void *state)
+{
+	auto *file = static_cast<file_state *>(state);
+	if (file) {
+		sp_value_release(file->contents);
+		sp_deallocate(file);
+	}
+}
 
 static sp_status file_prepare(void **state, sp_settings settings,
 	const sp_value *const *, size_t, sp_diagnostic *diag)
@@ -33,11 +82,16 @@ static sp_status file_prepare(void **state, sp_settings settings,
 	yyjson_doc *doc = sp_parse(settings);
 	const char *path =
 		sp_string(yyjson_obj_get(yyjson_doc_get_root(doc), "path"));
-	auto *file = static_cast<file_state *>(
-		sp_allocate_zeroed(1, sizeof(file_state)));
+	size_t length = path ? strlen(path) : 0;
+	auto *file = length && length < SIZE_MAX - sizeof(file_state) ?
+		static_cast<file_state *>(sp_allocate_class(0,
+			sizeof(file_state) + length + 1)) : nullptr;
+	if (file) {
+		*file = {};
+		file->path = reinterpret_cast<char *>(file + 1);
+		memcpy(file->path, path, length + 1);
+	}
 	*state = file;
-	if (file && path && *path)
-		file->path = sp_copy_string(path);
 	yyjson_doc_free(doc);
 	return file && file->path ? SP_OK : sp_fail(diag, "invalid file path");
 }
@@ -45,16 +99,24 @@ static sp_status file_prepare(void **state, sp_settings settings,
 static void file_destroy(void *state)
 {
 	auto *file = static_cast<file_state *>(state);
-	sp_deallocate(file->contents);
-	sp_deallocate(file->path);
+	sp_value_release(file->contents);
 	sp_deallocate(file);
 }
 
 static sp_status file_open(void *state, sp_diagnostic *)
 {
 	auto *file = static_cast<file_state *>(state);
+	void *data = nullptr;
 	file->contents =
-		sp_read_pooled_file(file->path, &file->size, &file->error);
+	        sp_internal_octets_buffer_class(file->max_bytes, 0, &data);
+	if (!file->contents) {
+		sp_fail(&file->error, "could not allocate file staging space");
+	} else if (!sp_read_file_into(file->path, static_cast<char *>(data),
+		file->max_bytes, &file->size, &file->error) ||
+		!sp_internal_octets_buffer_finish(file->contents, file->size)) {
+		sp_value_release(file->contents);
+		file->contents = nullptr;
+	}
 	/* A read failure belongs to the first event. */
 	return SP_OK;
 }
@@ -71,11 +133,8 @@ static sp_status file_read(void *state, uint64_t, const sp_value *const *,
 			*diag = file->error;
 		return SP_ERROR;
 	}
-	sp_value *value = sp_make_octets(file->contents, file->size);
-	sp_deallocate(file->contents);
+	sp_value *value = file->contents;
 	file->contents = nullptr;
-	if (!value)
-		return sp_fail(diag, "could not publish file contents");
 	return sp_emit_owned(emit, context, 0, value);
 }
 
@@ -86,7 +145,7 @@ static sp_status file_write(void *state, uint64_t, const sp_value *const *in,
 	sp_span bytes = sp_get_span(in[0]);
 	if (!bytes.data)
 		return sp_fail(diag, "invalid octet data");
-	return sp_write_file(file->path, bytes.data, bytes.size, diag);
+	return sp_write_file_class(file->path, bytes.data, bytes.size, 1, diag);
 }
 
 static bool parse_multicast_interface(endpoint *ep, yyjson_val *value)
@@ -111,9 +170,10 @@ static sp_status make_endpoint(
 	void **state, sp_settings settings, sp_diagnostic *diag, bool multicast)
 {
 	auto *ep = static_cast<endpoint *>(
-		sp_allocate_zeroed(1, sizeof(endpoint)));
+		sp_allocate_class(0, sizeof(endpoint)));
 	if (!ep)
 		return sp_fail(diag, "could not allocate endpoint");
+	*ep = {};
 	*state = ep;
 	ep->fd = -1;
 	ep->address.sin_family = AF_INET;
@@ -209,7 +269,7 @@ static sp_status udp_receive(void *state, uint64_t, const sp_value *const *,
 	if (status != SP_OK)
 		return status;
 	return sp_emit_owned(emit, context, 0,
-		sp_make_octets(datagram.data, datagram.size));
+		sp_make_octets_class(datagram.data, datagram.size, 1));
 }
 
 static sp_status udp_send(void *state, uint64_t, const sp_value *const *in,
@@ -234,6 +294,8 @@ static sp_status udp_send(void *state, uint64_t, const sp_value *const *in,
 
 static const sp_port data[] = {{"data", "octets", 0}};
 static const sp_setting path[] = {{"path", "text", 1}};
+static const sp_setting read_settings[] = {
+	{"path", "text", 1}, {"max_bytes", "u64", 1}};
 static const sp_setting udp[] = {{"address", "text", 1}, {"port", "u64", 1}};
 static const sp_setting multicast[] = {
 	{"group", "text", 1}, {"port", "u64", 1}, {"interface", "text", 0}};
@@ -253,8 +315,9 @@ static sp_status produce_datagram(void *state, uint64_t, bool,
 }
 
 static const sp_producer producers[] = {
-	{{"file.read", "Read message file", nullptr, 0, data, 1, path, 1,
-		 SP_SOURCE, file_prepare, file_open, nullptr, file_destroy},
+	{{"file.read", "Read message file", nullptr, 0, data, 1, read_settings,
+		 2, SP_SOURCE, file_read_prepare, file_open, nullptr,
+		 file_read_destroy},
 		produce_file, nullptr},
 	{{"udp.receive", "Receive UDP", nullptr, 0, data, 1, udp, 2, SP_SOURCE,
 		 udp_prepare, udp_receive_open, nullptr, endpoint_destroy},
@@ -270,7 +333,78 @@ static const sp_action actions[] = {
 	{"udp.send", "Send UDP", data, 1, nullptr, 0, udp, 2, 0, udp_prepare,
 		udp_send_open, udp_send, endpoint_destroy}};
 
-sp_status sp_io_register(const sp_host_v4 *host)
+static sp_status plan_datagram(sp_settings, const char *const *,
+	const sp_value_bound *, size_t input_count, const char *const *,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *diag)
+{
+	if (input_count || output_count != 1 || !outputs || !memory)
+		return sp_fail(diag, "invalid datagram memory plan");
+	*memory = {};
+	outputs[0] = {true, SP_UDP_PAYLOAD_LIMIT};
+	return SP_OK;
+}
+
+static sp_status plan_udp_send(sp_settings, const char *const *,
+	const sp_value_bound *, size_t input_count, const char *const *,
+	sp_value_bound *, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *diag)
+{
+	if (input_count != 1 || output_count || !memory)
+		return sp_fail(diag, "invalid UDP send memory plan");
+	*memory = {};
+	return SP_OK;
+}
+
+static sp_status plan_file_read(sp_settings settings, const char *const *,
+	const sp_value_bound *, size_t input_count, const char *const *,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *diag)
+{
+	if (input_count || output_count != 1 || !outputs || !memory)
+		return sp_fail(diag, "invalid file read memory plan");
+	yyjson_doc *doc = nullptr;
+	const char *path = nullptr;
+	size_t max_bytes = 0;
+	bool valid = file_read_settings(settings, &path, &max_bytes, &doc);
+	yyjson_doc_free(doc);
+	if (!valid || settings.size > SIZE_MAX - sizeof(file_state) - 1)
+		return sp_fail(
+		        diag, "file.read requires a path and finite max_bytes");
+	*memory = {};
+	if (!sp_memory_required(sizeof(file_state) + settings.size + 1, 1,
+		&memory->persistent_bytes))
+		return sp_fail(diag, "file read memory plan exceeds limits");
+	outputs[0] = {true, max_bytes};
+	return SP_OK;
+}
+
+static sp_status plan_file_write(sp_settings settings, const char *const *,
+	const sp_value_bound *, size_t input_count, const char *const *,
+	sp_value_bound *, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *diag)
+{
+	if (input_count != 1 || output_count || !memory)
+		return sp_fail(diag, "invalid file write memory plan");
+	yyjson_doc *doc = sp_parse(settings);
+	const char *path = sp_string(
+		yyjson_obj_get(yyjson_doc_get_root(doc), "path"));
+	size_t length = path ? strlen(path) : 0;
+	size_t temp = sp_write_file_temp_size(length);
+	bool valid = length && temp &&
+		length < SIZE_MAX - sizeof(file_state);
+	size_t state = valid ? sizeof(file_state) + length + 1 : 0;
+	yyjson_doc_free(doc);
+	if (!valid)
+		return sp_fail(diag, "file.write requires a valid path");
+	*memory = {};
+	if (!sp_memory_required(state > temp ? state : temp, 1,
+		&memory->persistent_bytes))
+		return sp_fail(diag, "file write memory plan exceeds limits");
+	return SP_OK;
+}
+
+sp_status sp_io_register(const sp_host_v5 *host)
 {
 	for (const auto &producer : producers)
 		if (host->add_producer(host->context, &producer) != SP_OK)
@@ -278,5 +412,51 @@ sp_status sp_io_register(const sp_host_v4 *host)
 	for (const auto &action : actions)
 		if (host->add_action(host->context, &action) != SP_OK)
 			return SP_ERROR;
+	static const sp_allocation_class file_classes[] = {
+		{SP_ALLOCATION_CLASS_OUTPUT, 0, 1},
+		{SP_ALLOCATION_CLASS_PERSISTENT, 1, 0}};
+	if (host->add_memory_plan(host->context, &producers[0].action,
+	                          plan_file_read) != SP_OK ||
+	    host->add_allocation_classes(host->context, &producers[0].action,
+	                                 file_classes,
+	                                 SP_COUNT(file_classes)) != SP_OK ||
+	    host->require_class_outputs(host->context, &producers[0].action) !=
+	            SP_OK ||
+	    host->require_class_allocations(host->context,
+	                                    &producers[0].action) != SP_OK)
+		return SP_ERROR;
+	static const sp_allocation_class datagram_classes[] = {
+		{sizeof(endpoint), 1, 0}, {SP_ALLOCATION_CLASS_OUTPUT, 0, 1}};
+	for (size_t i = 1; i < SP_COUNT(producers); ++i)
+		if (host->add_memory_plan(host->context, &producers[i].action,
+			plan_datagram) != SP_OK ||
+			host->add_allocation_classes(host->context,
+				&producers[i].action, datagram_classes,
+				SP_COUNT(datagram_classes)) != SP_OK ||
+			host->require_class_outputs(host->context,
+				&producers[i].action) != SP_OK ||
+			host->require_class_allocations(host->context,
+				&producers[i].action) != SP_OK)
+			return SP_ERROR;
+	static const sp_allocation_class send_classes[] = {
+		{sizeof(endpoint), 1, 0}};
+	static const sp_allocation_class write_classes[] = {
+		{SP_ALLOCATION_CLASS_PERSISTENT, 1, 0},
+		{SP_ALLOCATION_CLASS_PERSISTENT, 1, 0}};
+	if (host->add_memory_plan(host->context, &actions[1], plan_udp_send) !=
+	            SP_OK ||
+	    host->add_allocation_classes(host->context, &actions[1],
+	                                 send_classes,
+	                                 SP_COUNT(send_classes)) != SP_OK ||
+	    host->require_class_allocations(host->context, &actions[1]) !=
+	            SP_OK ||
+	    host->add_memory_plan(host->context, &actions[0],
+	                          plan_file_write) != SP_OK ||
+	    host->add_allocation_classes(host->context, &actions[0],
+	                                 write_classes,
+	                                 SP_COUNT(write_classes)) != SP_OK ||
+	    host->require_class_allocations(host->context, &actions[0]) !=
+	            SP_OK)
+		return SP_ERROR;
 	return SP_OK;
 }

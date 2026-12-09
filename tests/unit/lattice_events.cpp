@@ -41,12 +41,17 @@ struct scoped_env {
 	}
 };
 
-std::string flow(const char *settings)
+std::string flow(const char *settings, bool add_limit = true)
 {
+	std::string configured = settings;
+	if (add_limit)
+		configured.insert(1, configured.size() > 2 ?
+			"\"max_message_bytes\":65536," :
+			"\"max_message_bytes\":65536");
 	return std::string(R"({"format":"stream-pipeline/1","nodes":[)") +
 	       R"({"id":"lattice","action":"lattice.entity.stream",)"
 	       R"("settings":)" +
-	       settings + "}]}";
+	       configured + "}]}";
 }
 
 TEST(LatticeEvents, CatalogRegistersNativeSourceAndAccessorsOnExplicitLoad)
@@ -61,7 +66,7 @@ TEST(LatticeEvents, CatalogRegistersNativeSourceAndAccessorsOnExplicitLoad)
 		text.size(), &graph, &fixture.diag));
 	ASSERT_EQ(SP_OK, sp_registry_load(&fixture.registry,
 		LATTICE_EVENTS_MODULE, &fixture.diag)) << fixture.diag.text;
-	ASSERT_EQ(count + 7, fixture.registry.count);
+	ASSERT_EQ(count + 3, fixture.registry.count);
 	const sp_action *source = nullptr;
 	for (size_t i = count; i < fixture.registry.count; ++i) {
 		const sp_action *action = fixture.registry.actions[i];
@@ -71,7 +76,7 @@ TEST(LatticeEvents, CatalogRegistersNativeSourceAndAccessorsOnExplicitLoad)
 		} else {
 			ASSERT_EQ(1u, action->input_count);
 			EXPECT_STREQ("event", action->inputs[0].name);
-			EXPECT_STREQ("lattice.entity_event",
+			EXPECT_STREQ("lattice.field_event",
 				action->inputs[0].type);
 		}
 	}
@@ -82,12 +87,12 @@ TEST(LatticeEvents, CatalogRegistersNativeSourceAndAccessorsOnExplicitLoad)
 	EXPECT_EQ(0u, card.input_count);
 	ASSERT_EQ(1u, card.output_count);
 	EXPECT_STREQ("event", card.outputs[0].name);
-	EXPECT_STREQ("lattice.entity_event", card.outputs[0].type);
+	EXPECT_STREQ("lattice.field_event", card.outputs[0].type);
 	const sp_type_descriptor *type = sp_registry_find_type(
-		&fixture.registry, "lattice.entity_event");
+		&fixture.registry, "lattice.field_event");
 	ASSERT_NE(nullptr, type);
 	EXPECT_EQ(SP_LITERAL_NONE, type->literal_form);
-	ASSERT_EQ(3u, card.setting_count);
+	ASSERT_EQ(4u, card.setting_count);
 	EXPECT_STREQ("snapshot", card.settings[0].name);
 	EXPECT_STREQ("bool", card.settings[0].type);
 	EXPECT_FALSE(card.settings[0].required);
@@ -97,6 +102,9 @@ TEST(LatticeEvents, CatalogRegistersNativeSourceAndAccessorsOnExplicitLoad)
 	EXPECT_STREQ("include_all_components", card.settings[2].name);
 	EXPECT_STREQ("bool", card.settings[2].type);
 	EXPECT_FALSE(card.settings[2].required);
+	EXPECT_STREQ("max_message_bytes", card.settings[3].name);
+	EXPECT_STREQ("u64", card.settings[3].type);
+	EXPECT_TRUE(card.settings[3].required);
 	ASSERT_EQ(SP_OK, sp_compile(&fixture.registry, text.data(), text.size(),
 		&graph, &fixture.diag)) << fixture.diag.text;
 	sp_graph_destroy(graph);
@@ -154,6 +162,21 @@ TEST(LatticeEvents, ValidatesSettingsBeforeCheckingCredentialsAtOpen)
 	expect_invalid_settings(
 		R"({"components":["location"],"include_all_components":true})");
 	expect_invalid_settings(R"({"include_all_components":"true"})");
+	for (const char *setting : {"{}", R"({"max_message_bytes":0})",
+		R"({"max_message_bytes":2147483648})"}) {
+		std::string invalid = flow(setting, false);
+		sp_graph *invalid_graph = nullptr;
+		EXPECT_EQ(SP_ERROR, sp_compile(&fixture.registry,
+		                               invalid.data(), invalid.size(),
+		                               &invalid_graph, &fixture.diag));
+		sp_graph_destroy(invalid_graph);
+	}
+	std::string large = flow(R"({"max_message_bytes":8388609})", false);
+	sp_graph *large_graph = nullptr;
+	ASSERT_EQ(SP_OK, sp_compile(&fixture.registry, large.data(),
+	                            large.size(), &large_graph, &fixture.diag))
+	        << fixture.diag.text;
+	sp_graph_destroy(large_graph);
 
 	for (const char *valid_settings : {
 		R"({"components":[]})",
@@ -171,7 +194,8 @@ class LatticeFrame : public ::testing::Test {
 protected:
 	int sockets[2] = {-1, -1};
 	char body[LATTICE_FRAME_READ_MAX_BYTES + 1] = {};
-	lattice_frame_reader frame = {body, sizeof(body), {}, 0, 0, 0};
+	lattice_frame_reader frame = {
+		body, sizeof(body), {}, 0, 0, 0, false, sizeof(body)};
 	sp_diagnostic diag{};
 
 	void SetUp() override
@@ -229,13 +253,29 @@ TEST_F(LatticeFrame, KeepsPartialHeaderAndBodyAndReadsOneFrameAtATime)
 
 TEST_F(LatticeFrame, RejectsAnOversizedEventBeforeReadingItsBody)
 {
-	send_header(LATTICE_PROTO_EVENT_FRAME, SP_VALUE_MAX_BYTES + 1);
+	frame.max_event_bytes = 8;
+	send_header(LATTICE_PROTO_EVENT_FRAME, 9);
 	send_bytes("x", 1);
 	EXPECT_EQ(SP_ERROR, poll());
+	EXPECT_NE(nullptr, strstr(diag.text, "max_message_bytes"));
 	EXPECT_EQ(0u, frame.body_used);
 	char unread = {};
 	ASSERT_EQ(1, recv(sockets[0], &unread, 1, MSG_DONTWAIT));
 	EXPECT_EQ('x', unread);
+}
+
+TEST_F(LatticeFrame, AcceptsConfiguredEventAboveEightMiB)
+{
+	frame.body = nullptr;
+	frame.body_capacity = 0;
+	frame.grow_body = true;
+	frame.max_event_bytes = 8u * 1024u * 1024u + 1u;
+	send_header(LATTICE_PROTO_EVENT_FRAME, frame.max_event_bytes);
+	EXPECT_EQ(SP_IDLE, poll());
+	ASSERT_NE(nullptr, frame.body);
+	EXPECT_EQ(frame.max_event_bytes, frame.body_capacity);
+	free(frame.body);
+	frame.body = nullptr;
 }
 
 TEST_F(LatticeFrame, LimitsEachPollToOneBodyChunk)

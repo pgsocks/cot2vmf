@@ -27,7 +27,7 @@ sp_status source(void *, uint64_t id, const sp_value *const *, size_t,
 	if (id == 2)
 		return SP_OK;
 	const char *text = id == 1 ? "yes" : "bad";
-	return sp_emit_owned(emit, context, 0, sp_make_text(text, 3));
+	return sp_emit_owned(emit, context, 0, sp_make_text_class(text, 3, 0));
 }
 
 sp_status echo(void *, uint64_t id, const sp_value *const *in, size_t,
@@ -35,13 +35,16 @@ sp_status echo(void *, uint64_t id, const sp_value *const *in, size_t,
 {
 	if (id == 3)
 		return sp_fail(diag, "synthetic failure");
-	return emit(context, 0, in[0]);
+	sp_span text = sp_get_span(in[0]);
+	return sp_emit_owned(emit, context, 0,
+		sp_make_text_class(reinterpret_cast<const char *>(text.data),
+			text.size, 0));
 }
 
 sp_status probe(void *, uint64_t id, const sp_value *const *in, size_t, sp_emit,
 	void *, sp_diagnostic *)
 {
-	samples.push_back({id, sp_value_retain(in[0])});
+	samples.push_back({id, sp_internal_value_retain(in[0])});
 	return SP_OK;
 }
 
@@ -57,7 +60,7 @@ sp_status fixed_source(void *, uint64_t, bool, const sp_value *const *, size_t,
 	sp_event_permit permit = {};
 	if (!sp_event_try_reserve(writer, &permit))
 		return SP_IDLE;
-	const sp_value *value = sp_make_text("yes", 3);
+	const sp_value *value = sp_make_text_class("yes", 3, 0);
 	if (!value)
 		return SP_ERROR;
 	sp_status status = sp_event_push(writer, permit, &value, 1);
@@ -80,15 +83,43 @@ const sp_producer fixed_source_action = {
 		nullptr},
 	fixed_source, nullptr};
 
-sp_status register_fixed_project_actions(const sp_host_v4 *host)
+static sp_status plan_project(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *)
 {
-	const sp_action_memory memory = {};
-	if (host->add_producer(host->context, &fixed_source_action) != SP_OK ||
-		host->add_action_memory(host->context,
-			&fixed_source_action.action, &memory) != SP_OK ||
-		host->add_action(host->context, &probe_action) != SP_OK)
-		return SP_ERROR;
-	return host->add_action_memory(host->context, &probe_action, &memory);
+	*memory = {};
+	if (output_count)
+		outputs[0] = {true, 3, false, 0};
+	return SP_OK;
+}
+
+sp_status register_project_actions(const sp_host_v5 *host)
+{
+	static const sp_allocation_class source_classes[] = {
+		{SP_ALLOCATION_CLASS_OUTPUT, 0, 1}};
+	const sp_action *actions[] = {&source_action, &echo_action,
+	                              &probe_action,
+	                              &fixed_source_action.action};
+	for (size_t i = 0; i < SP_COUNT(actions); ++i) {
+		sp_status status =
+		        i == 3 ? host->add_producer(host->context,
+		                                    &fixed_source_action)
+		               : host->add_action(host->context, actions[i]);
+		if (status != SP_OK ||
+		    host->add_memory_plan(host->context, actions[i],
+		                          plan_project) != SP_OK ||
+		    host->require_class_allocations(host->context,
+		                                    actions[i]) != SP_OK)
+			return SP_ERROR;
+		if ((i == 0 || i == 1 || i == 3) &&
+		    (host->add_allocation_classes(host->context, actions[i],
+		                                  source_classes, 1) != SP_OK ||
+		     host->require_class_outputs(host->context, actions[i]) !=
+		             SP_OK))
+			return SP_ERROR;
+	}
+	return SP_OK;
 }
 
 struct ProjectRun {
@@ -99,10 +130,8 @@ struct ProjectRun {
 	ProjectRun()
 	{
 		EXPECT_EQ(SP_OK, sp_registry_init(&registry, true, &diag));
-		registry.actions[registry.count++] = &source_action;
-		registry.actions[registry.count++] = &echo_action;
-		EXPECT_EQ(SP_OK, sp_registry_register_v4(&registry,
-			register_fixed_project_actions, &diag));
+		EXPECT_EQ(SP_OK, sp_registry_register_v5(&registry,
+			register_project_actions, &diag));
 		opened = 0;
 	}
 
@@ -286,30 +315,54 @@ TEST(ProjectRunner, TraversesExactListsUsingBoundRecursiveLength)
 sp_status wrong_list(void *, uint64_t, const sp_value *const *, size_t,
 	sp_emit emit, void *context, sp_diagnostic *)
 {
-	const sp_value *item = sp_make_u64(7);
-	sp_value *list = sp_make_sequence("u64[1]", &item, 1);
+	const sp_value *item = sp_make_u64_class(7, 0);
+	sp_value *list = sp_internal_make_sequence_class("u64[1]", &item, 1, 1);
 	sp_value_release(item);
 	EXPECT_NE(nullptr, list);
 	return sp_emit_owned(emit, context, 0, list);
 }
 
-sp_status register_wrong_list(const sp_host_v4 *host)
+static sp_status plan_wrong_list(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *)
+{
+	if (output_count != 1)
+		return SP_ERROR;
+	*memory = {};
+	outputs[0] = {true, 2 * sizeof(sp_value *), false, 0};
+	return SP_OK;
+}
+
+sp_status register_wrong_list(const sp_host_v5 *host)
 {
 	static const sp_port outputs[] = {{"items", "u64[2]", 0}};
 	static const sp_action action = {"project.wrong-list", "Wrong list",
 		nullptr, 0, outputs, 1, nullptr, 0, 0, nullptr, nullptr,
 		wrong_list, nullptr};
-	const sp_action_memory memory = {};
-	if (host->add_action(host->context, &action) != SP_OK)
-		return SP_ERROR;
-	return host->add_action_memory(host->context, &action, &memory);
+	static const sp_allocation_class classes[] = {
+		{sp_value_allocation_size(0), 0, 1},
+		{SP_ALLOCATION_CLASS_OUTPUT, 0, 1}};
+	return host->add_action(host->context, &action) == SP_OK &&
+	                       host->add_memory_plan(host->context, &action,
+	                                             plan_wrong_list) ==
+	                               SP_OK &&
+	                       host->add_allocation_classes(host->context,
+	                                                    &action, classes,
+	                                                    2) == SP_OK &&
+	                       host->require_class_outputs(host->context,
+	                                                   &action) == SP_OK &&
+	                       host->require_class_allocations(host->context,
+	                                                       &action) == SP_OK
+	               ? SP_OK
+	               : SP_ERROR;
 }
 
 TEST(ProjectRunner, RejectsWrongExactLengthEmittedByNativeAction)
 {
 	ProjectRun run;
 	ASSERT_EQ(SP_OK,
-		sp_registry_register_v4(&run.registry, register_wrong_list,
+		sp_registry_register_v5(&run.registry, register_wrong_list,
 			&run.diag)) << run.diag.text;
 	const char *cards = R"(,{"id":"wrong","action":"project.wrong-list"},
 		{"id":"probe","action":"project.probe","inputs":{
@@ -735,6 +788,67 @@ TEST(ProjectRunner, RecordMemberAndArrayTailShareRetainedValues)
 	samples[0].value = samples[1].value = nullptr;
 	EXPECT_EQ(7u, sp_get_u64(sp_get_item(tail, 0)));
 	EXPECT_EQ(9u, sp_get_u64(sp_get_item(tail, 1)));
+}
+
+TEST(ProjectRunner, ManyCallResultsKeepDistinctTailViews)
+{
+	ProjectRun run;
+	const char *definitions = R"({"suffix":{
+		"inputs":{"items":{"type":"u64[]"}},"result":{"type":"u64[]"},
+		"clauses":[{"patterns":{"items":{"tag":"cons","tail":"rest"}},
+		"nodes":[],"return":{"var":"rest"}},
+		{"patterns":{"items":{"tag":"empty"}},"nodes":[],
+		"return":{"var":"items"}}]}})";
+	string cards = R"(,{"id":"data","action":"core.constant",
+		"settings":{"type":"u64[]"},"inputs":{"value":{
+		"type":"u64[]","value":[5,7,9]}}})";
+	for (size_t i = 0; i < 40; ++i) {
+		string suffix = std::to_string(i);
+		cards += R"(,{"id":"call)" + suffix +
+			R"(","call":"suffix","inputs":{"items":{"node":"data",)"
+			R"("output":"value"}}})";
+		cards += R"(,{"id":"probe)" + suffix +
+			R"(","action":"project.probe",
+			"inputs":{"in":{"node":"call)" +
+			suffix + R"(","output":"value"}}})";
+	}
+	ASSERT_EQ(SP_OK, run.compile(project(definitions, cards)))
+	        << run.diag.text;
+	ASSERT_EQ(SP_OK, run.run(1)) << run.diag.text;
+	ASSERT_EQ(40u, samples.size());
+	for (const auto &sample : samples) {
+		ASSERT_EQ(2u, sp_get_count(sample.value));
+		EXPECT_EQ(7u, sp_get_u64(sp_get_item(sample.value, 0)));
+	}
+}
+
+TEST(ProjectRunner, ManyCallsRetainIndependentClassOutputs)
+{
+	ProjectRun run;
+	const char *definitions = R"({"convert":{
+		"inputs":{"text":{"type":"text"}},"result":{"type":"u64"},
+		"clauses":[{"nodes":[{"id":"cast","action":"core.cast",
+		"settings":{"type":"u64"},"inputs":{"value":{"var":"text"}}}],
+		"return":{"node":"cast","output":"value"}}]}})";
+	string cards = R"(,{"id":"data","action":"core.constant",
+		"settings":{"type":"text"},"inputs":{"value":{
+		"type":"text","value":"17"}}})";
+	for (size_t i = 0; i < 40; ++i) {
+		string suffix = std::to_string(i);
+		cards += R"(,{"id":"call)" + suffix +
+			R"(","call":"convert","inputs":{"text":{"node":"data",)"
+			R"("output":"value"}}})";
+		cards += R"(,{"id":"probe)" + suffix +
+			R"(","action":"project.probe",
+			"inputs":{"in":{"node":"call)" +
+			suffix + R"(","output":"value"}}})";
+	}
+	ASSERT_EQ(SP_OK, run.compile(project(definitions, cards)))
+	        << run.diag.text;
+	ASSERT_EQ(SP_OK, run.run(1)) << run.diag.text;
+	ASSERT_EQ(40u, samples.size());
+	for (const auto &sample : samples)
+		EXPECT_EQ(17u, sp_get_u64(sample.value));
 }
 
 } // namespace

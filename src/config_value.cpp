@@ -114,7 +114,7 @@ static sp_value *sequence(const sp_registry *registry, const char *type,
 		!sp_registry_type(registry, element_type))
 		return nullptr;
 	size_t count = yyjson_arr_size(values);
-	if (count > SP_VALUE_LIMIT / sizeof(sp_value *))
+	if (count > SIZE_MAX / sizeof(sp_value *))
 		return nullptr;
 	auto **items = static_cast<const sp_value **>(
 		calloc(count ? count : 1, sizeof(sp_value *)));
@@ -141,7 +141,7 @@ static sp_value *sequence(const sp_registry *registry, const char *type,
 		}
 	}
 	sp_value *result =
-		valid ? sp_make_sequence(type, items, count) : nullptr;
+		valid ? sp_internal_make_sequence(type, items, count) : nullptr;
 	for (size_t j = 0; j < count; ++j)
 		sp_value_release(items[j]);
 	free(items);
@@ -173,10 +173,6 @@ static sp_value *decode_literal(
 	void *context, const char *type, sp_settings json, sp_diagnostic *diag)
 {
 	const auto *literal = static_cast<const literal_context *>(context);
-	if (json.size > SP_VALUE_LIMIT) {
-		sp_fail(diag, "typed literal exceeds size limit");
-		return nullptr;
-	}
 	yyjson_doc *doc = sp_parse(json);
 	sp_value *value = sp_from_json(literal->registry, type,
 		yyjson_doc_get_root(doc), diag, literal->depth + 1,

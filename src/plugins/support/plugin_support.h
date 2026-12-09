@@ -8,6 +8,23 @@
 #define SP_VALUE_LIMIT SP_VALUE_MAX_BYTES
 #define SP_PORT_LIMIT 64u
 
+/* Internal reference retention for framework-managed in-flow ownership. */
+const sp_value *sp_internal_value_retain(const sp_value *value);
+sp_value *sp_internal_make_sequence(const char *type,
+	const sp_value *const *items, size_t count);
+sp_value *sp_internal_make_sequence_class(const char *type,
+	const sp_value *const *items, size_t count, size_t class_index);
+sp_value *sp_internal_octets_buffer_class(size_t capacity, size_t class_index,
+	void **data);
+bool sp_internal_octets_buffer_finish(sp_value *value, size_t size);
+bool sp_literal_memory_required(const sp_value *value, size_t *total);
+sp_value *sp_literal_copy_to_current_pool(const sp_value *value);
+struct sp_literal_handlers {
+	bool (*memory)(const sp_value *, size_t *);
+	sp_value *(*copy)(const sp_value *);
+};
+sp_literal_handlers sp_literal_use_handlers(sp_literal_handlers handlers);
+
 /* Helpers shared by the in-tree plug-in targets. */
 sp_status sp_fail(sp_diagnostic *diag, const char *format, ...);
 yyjson_doc *sp_parse(sp_settings settings);

@@ -11,7 +11,8 @@
 static const char project[] =
 	"{\"format\":\"stream-pipeline/3\",\"records\":{},\"pipelines\":{},"
 	"\"entry\":{\"name\":\"main\",\"nodes\":[{\"id\":\"lattice\","
-	"\"action\":\"lattice.entity.stream\"}]}}";
+	"\"action\":\"lattice.entity.stream\",\"settings\":{"
+	"\"max_message_bytes\":65536}}]}}";
 
 static int entries(const char *directory)
 {

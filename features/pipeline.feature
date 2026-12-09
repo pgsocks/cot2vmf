@@ -56,8 +56,14 @@ Feature: Run a typed stream pipeline
   Scenario: Report Lattice authentication failure without exposing credentials
     Then the "lattice-auth" pipeline check succeeds
 
-  Scenario: Reject an oversized Lattice response before publishing an event
+  Scenario: Split a large Lattice field into correlated bounded events
     Then the "lattice-oversize" pipeline check succeeds
+
+  Scenario: Report an aborted Lattice traversal for unknown fields
+    Then the "lattice-abort" pipeline check succeeds
+
+  Scenario: Distinguish messages from separate Lattice source cards
+    Then the "lattice-dual" pipeline check succeeds
 
   Scenario: Repeatedly cancel and unload a Lattice source in one host process
     Then the "lattice-lifecycle" pipeline check succeeds

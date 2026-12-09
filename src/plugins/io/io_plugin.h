@@ -3,6 +3,6 @@
 
 #include <stream_pipeline/plugin.h>
 
-sp_status sp_io_register(const sp_host_v4 *host);
+sp_status sp_io_register(const sp_host_v5 *host);
 
 #endif

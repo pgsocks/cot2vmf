@@ -19,39 +19,68 @@ static const sp_type_descriptor json_type = {
 	"json", SP_LITERAL_JSON, parse_json_literal};
 
 struct json_view {
-	yyjson_val *root;
-	yyjson_doc *document;
-	const sp_value *parent;
+	size_t index;
+	size_t content_bytes;
 };
 
-static void destroy_json(void *data)
+static void destroy_document(void *data)
 {
-	auto *view = static_cast<json_view *>(data);
-	yyjson_doc_free(view->document);
-	sp_value_release(view->parent);
-	sp_deallocate(view);
+	yyjson_doc_free(static_cast<yyjson_doc *>(data));
 }
 
-static sp_value *make_json(
-	yyjson_val *root, yyjson_doc *doc, const sp_value *parent)
+sp_status sp_json_register_backing(const sp_host_v5 *host)
 {
-	auto *view = root ?
-		static_cast<json_view *>(sp_allocate(sizeof(json_view)))
-			  : nullptr;
-	if (!view) {
+	return host && host->add_backing_destructor ?
+		host->add_backing_destructor(host->context, destroy_document) :
+		SP_ERROR;
+}
+
+static sp_value *make_json(sp_backing *backing, size_t index,
+	size_t content_bytes, bool fixed_class, size_t class_index)
+{
+	const json_view view = {index, content_bytes};
+	const sp_type_memory memory = {sizeof(view), alignof(json_view)};
+	return fixed_class ?
+		sp_make_backed_object_class(&json_type, &memory, &view, backing,
+			class_index) :
+		sp_make_backed_object(&json_type, &memory, &view, backing);
+}
+
+static sp_value *json_from_doc(yyjson_doc *doc, bool fixed_class,
+	size_t backing_class, size_t value_class)
+{
+	if (!yyjson_doc_get_root(doc)) {
 		yyjson_doc_free(doc);
 		return nullptr;
 	}
-	*view = {root, doc, sp_value_retain(parent)};
-	sp_value *value = sp_make_typed_object(&json_type, view, destroy_json);
-	if (!value)
-		destroy_json(view);
+	size_t read_size = yyjson_doc_get_read_size(doc);
+	size_t count = yyjson_doc_get_val_count(doc);
+	if (read_size > SIZE_MAX - count) {
+		yyjson_doc_free(doc);
+		return nullptr;
+	}
+	sp_backing *backing = fixed_class ?
+		sp_backing_create_class(doc, destroy_document, backing_class) :
+		sp_backing_create(doc, destroy_document);
+	if (!backing) {
+		yyjson_doc_free(doc);
+		return nullptr;
+	}
+	sp_value *value = make_json(backing, 0, read_size + count,
+		fixed_class, value_class);
+	sp_backing_release(backing);
 	return value;
 }
 
 sp_value *sp_json_from_doc(yyjson_doc *doc)
 {
-	return make_json(yyjson_doc_get_root(doc), doc, nullptr);
+	return json_from_doc(doc, false, 0, 0);
+}
+
+sp_value *sp_json_from_doc_class(yyjson_doc *doc, size_t backing_class,
+	size_t value_class)
+{
+	return json_from_doc(doc, true, backing_class, value_class);
 }
 
 sp_value *sp_json_from_mut(yyjson_mut_doc *doc)
@@ -62,16 +91,77 @@ sp_value *sp_json_from_mut(yyjson_mut_doc *doc)
 	return sp_json_from_doc(copy);
 }
 
+sp_value *sp_json_from_mut_class(yyjson_mut_doc *doc, size_t backing_class,
+	size_t value_class)
+{
+	yyjson_doc *copy =
+	        doc ? yyjson_mut_doc_imut_copy(doc, nullptr) : nullptr;
+	yyjson_mut_doc_free(doc);
+	return sp_json_from_doc_class(copy, backing_class, value_class);
+}
+
 yyjson_val *sp_get_json(const sp_value *value)
 {
 	auto *view =
 		static_cast<const json_view *>(sp_get_object(value, "json"));
-	return view ? view->root : nullptr;
+	auto *doc = const_cast<yyjson_doc *>(static_cast<const yyjson_doc *>(
+		sp_unsafe_get_backing(value, "json")));
+	if (!view || !doc || view->index >= yyjson_doc_get_val_count(doc))
+		return nullptr;
+	return yyjson_doc_get_root(doc) + view->index;
+}
+
+static sp_value *json_child(const sp_value *parent, yyjson_val *child,
+	bool fixed_class, size_t class_index)
+{
+	sp_backing *backing = sp_unsafe_get_backing_handle(parent, "json");
+	const auto *view = static_cast<const json_view *>(
+		sp_get_object(parent, "json"));
+	const auto *doc = static_cast<const yyjson_doc *>(
+		sp_unsafe_get_backing(parent, "json"));
+	if (!backing || !view || !doc || !child)
+		return nullptr;
+	auto *mutable_doc = const_cast<yyjson_doc *>(doc);
+	uintptr_t start = reinterpret_cast<uintptr_t>(
+		yyjson_doc_get_root(mutable_doc));
+	uintptr_t address = reinterpret_cast<uintptr_t>(child);
+	if (address < start || (address - start) % sizeof(yyjson_val))
+		return nullptr;
+	size_t index = (address - start) / sizeof(yyjson_val);
+	return index < yyjson_doc_get_val_count(mutable_doc) ?
+		make_json(backing, index, view->content_bytes, fixed_class,
+			class_index) : nullptr;
 }
 
 sp_value *sp_json_child(const sp_value *parent, yyjson_val *child)
 {
-	return make_json(child, nullptr, parent);
+	return json_child(parent, child, false, 0);
+}
+
+sp_value *sp_json_child_class(const sp_value *parent, yyjson_val *child,
+	size_t value_class)
+{
+	return json_child(parent, child, true, value_class);
+}
+
+bool sp_json_content_bound(const sp_value *value, size_t *size)
+{
+	const auto *view = static_cast<const json_view *>(
+		sp_get_object(value, "json"));
+	if (!size || !view || !sp_get_json(value))
+		return false;
+	*size = view->content_bytes;
+	return true;
+}
+
+size_t sp_json_view_allocation_size()
+{
+	return sp_backed_object_allocation_size(sizeof(json_view));
+}
+
+size_t sp_json_view_size()
+{
+	return sizeof(json_view);
 }
 
 sp_status sp_json_register_type(const sp_host_v3 *host)
@@ -158,6 +248,29 @@ sp_value *sp_json_to_scalar(sp_json_scalar_kind kind, yyjson_val *value)
 		return sp_make_u64(yyjson_get_uint(value));
 	case SP_JSON_F64:
 		return sp_make_f64(yyjson_get_num(value));
+	case SP_JSON_NOT_SCALAR:
+		return nullptr;
+	}
+	return nullptr;
+}
+
+sp_value *sp_json_to_scalar_class(sp_json_scalar_kind kind, yyjson_val *value,
+	size_t class_index)
+{
+	if (!sp_json_scalar_matches(kind, value))
+		return nullptr;
+	switch (kind) {
+	case SP_JSON_BOOL:
+		return sp_make_bool_class(yyjson_get_bool(value), class_index);
+	case SP_JSON_TEXT:
+		return sp_make_text_class(yyjson_get_str(value),
+			yyjson_get_len(value), class_index);
+	case SP_JSON_I64:
+		return sp_make_i64_class(yyjson_get_sint(value), class_index);
+	case SP_JSON_U64:
+		return sp_make_u64_class(yyjson_get_uint(value), class_index);
+	case SP_JSON_F64:
+		return sp_make_f64_class(yyjson_get_num(value), class_index);
 	case SP_JSON_NOT_SCALAR:
 		return nullptr;
 	}

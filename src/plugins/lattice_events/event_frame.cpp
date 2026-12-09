@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 
@@ -38,8 +39,20 @@ static sp_status read_header(
 	auto kind = static_cast<lattice_frame>(frame->header[0]);
 	if (!lattice_frame_size_valid(kind, frame->size))
 		return sp_fail(diag, "invalid Lattice subscriber frame");
-	if (frame->size > frame->body_capacity)
-		return sp_fail(diag, "Lattice subscriber frame exceeds buffer");
+	if (kind == LATTICE_PROTO_EVENT_FRAME &&
+		frame->size > frame->max_event_bytes)
+		return sp_fail(diag, "Lattice event exceeds max_message_bytes");
+	if (frame->size > frame->body_capacity) {
+		if (!frame->grow_body)
+			return sp_fail(diag,
+				"Lattice subscriber frame exceeds buffer");
+		free(frame->body);
+		frame->body = static_cast<char *>(malloc(frame->size));
+		frame->body_capacity = frame->body ? frame->size : 0;
+		if (!frame->body)
+			return sp_fail(diag,
+				"could not allocate Lattice subscriber frame");
+	}
 	return SP_OK;
 }
 

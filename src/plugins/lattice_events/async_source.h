@@ -10,7 +10,7 @@ struct lattice_async_source;
  */
 size_t lattice_async_state_size();
 sp_status lattice_async_open(bool snapshot, bool all_components,
-	const char *components, lattice_async_source **out,
+	const char *components, int max_message_bytes, lattice_async_source **out,
 	sp_diagnostic *diag);
 sp_status lattice_async_poll(lattice_async_source *source,
 	sp_event_writer *writer, sp_diagnostic *diag);

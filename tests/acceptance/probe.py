@@ -9,7 +9,7 @@ import socket
 import ssl
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,9 +52,9 @@ def logged(out):
 
 
 @contextmanager
-def running(runner, *args, env=None):
+def running(runner, *args, env=None, stdout=subprocess.PIPE):
     with subprocess.Popen([runner, *args], cwd=ROOT, env=env,
-                          text=True, stdout=subprocess.PIPE,
+                          text=True, stdout=stdout,
                           stderr=subprocess.PIPE) as proc:
         try:
             yield proc
@@ -77,6 +77,15 @@ def complete(proc):
     if proc.returncode:
         raise AssertionError(f"runner exited {proc.returncode}: {err}\n{out}")
     return logged(out)
+
+
+def complete_file(proc, output):
+    _, err = proc.communicate(timeout=TIMEOUT)
+    output.seek(0)
+    text = output.read()
+    if proc.returncode:
+        raise AssertionError(f"runner exited {proc.returncode}: {err}\n{text}")
+    return logged(text)
 
 
 def bound_udp(host=HOST):
@@ -110,8 +119,8 @@ def decoded(runner, root, layout, profile, bytes_):
     report = root / f"decoded-{profile}.json"
     encoded.write_bytes(bytes_)
     path = flow_file(root, [
-        layout, card("read", "file.read", {"path": str(encoded)}),
-        card("decode", "vmf.decode", {"profile": profile},
+        layout, card("read", "file.read", {"path": str(encoded), "max_bytes": encoded.stat().st_size}),
+        card("decode", "vmf.decode", {"profile": profile, "max_json_bytes": 4096, "max_working_bytes": 2097152},
              layout=output(layout["id"], "layout"), data=output("read", "data")),
         card("serialize", "json.serialize", value=output("decode", "value")),
         card("octets", "core.cast", {"type": "octets"}, value=output("serialize", "text")),
@@ -253,10 +262,10 @@ def vmf_layouts(runner, root):
             target = root / f"{kind}-{profile}.bin"
             layout_ref = output("layout", port)
             flow = flow_file(root, [
-                card("read", "file.read", {"path": str(FIXTURE)}),
+                card("read", "file.read", {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}),
                 producer, *assignments, join,
-                card("assemble", "vmf.payload", layout=layout_ref, fields=output("join", "values")),
-                card("encode", f"vmf.encode-{profile.lower()}", layout=layout_ref,
+                card("assemble", "vmf.payload", {"max_working_bytes": 65536}, layout=layout_ref, fields=output("join", "values")),
+                card("encode", f"vmf.encode-{profile.lower()}", {"max_encoded_bytes": 1024, "max_json_bytes": 4096, "max_working_bytes": 2097152}, layout=layout_ref,
                      payload=output("assemble", "payload")),
                 card("write", "file.write", {"path": str(target)}, data=output("encode", "data")),
             ])
@@ -274,12 +283,12 @@ def vmf_layouts(runner, root):
     other = card("other", "vmf.layout",
                  {**layout["settings"], "message_number": "K01.2"})
     target = root / "rebound.bin"
-    encoder = card("encode", "vmf.encode-c", layout=output("other", "layout"),
+    encoder = card("encode", "vmf.encode-c", {"max_encoded_bytes": 1024, "max_json_bytes": 4096, "max_working_bytes": 2097152}, layout=output("other", "layout"),
                    payload=output("assemble", "payload"))
     nodes = [
-        card("read", "file.read", {"path": str(FIXTURE)}), layout, other,
+        card("read", "file.read", {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}), layout, other,
         *assignments, join,
-        card("assemble", "vmf.payload", layout=output("layout", "layout"),
+        card("assemble", "vmf.payload", {"max_working_bytes": 65536}, layout=output("layout", "layout"),
              fields=output("join", "values")),
         encoder,
         card("write", "file.write", {"path": str(target)}, data=output("encode", "data")),
@@ -288,7 +297,7 @@ def vmf_layouts(runner, root):
                             text=True, capture_output=True, timeout=TIMEOUT)
     assert "explicit layout rebinding" in result.stdout and not target.exists(), result
 
-    nodes.append(card("rebind", "vmf.rebind", layout=output("other", "layout"),
+    nodes.append(card("rebind", "vmf.rebind", {"max_working_bytes": 65536}, layout=output("other", "layout"),
                       payload=output("assemble", "payload")))
     encoder["inputs"]["payload"] = output("rebind", "payload")
     run(runner, "run", flow_file(root, nodes))
@@ -302,7 +311,7 @@ def vmf_controls(runner, root):
 
     def write_report(nodes, source, target):
         nodes.extend([
-            card("serialize", "json.serialize", value=source),
+            card("serialize", "json.serialize", {"max_bytes": 4096}, value=source),
             card("octets", "core.cast", {"type": "octets"},
                  value=output("serialize", "text")),
             card("write-report", "file.write", {"path": str(target)},
@@ -321,12 +330,12 @@ def vmf_controls(runner, root):
     ref = output("layout", "layout")
     packet = root / "packet.bin"
     report_path = root / "report.json"
-    encoder = card("encode", "vmf.encode-d", layout=ref,
+    encoder = card("encode", "vmf.encode-d", {"max_encoded_bytes": 1024, "max_json_bytes": 4096, "max_working_bytes": 2097152}, layout=ref,
                    payload=output("payload", "payload"),
                    header=output("header", "header"))
     nodes = [
-        card("read", "file.read", {"path": str(FIXTURE)}), layout,
-        card("batch", "vmf.fields.u64", {"key": "reading"},
+        card("read", "file.read", {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}), layout,
+        card("batch", "vmf.fields.u64", {"key": "reading", "max_items": 3},
              values=literal("u64[]", [7, 25, 33]),
              occurrences=literal("u64[][]", [[0], [1], [2]])),
         card("count", "vmf.repeat-count", {"key": "samples"},
@@ -337,7 +346,7 @@ def vmf_controls(runner, root):
             "item.0": output("count", "control"),
             "item.1": output("presence", "control"),
         }),
-        card("payload", "vmf.payload", layout=ref,
+        card("payload", "vmf.payload", {"max_working_bytes": 65536}, layout=ref,
              field_array=output("batch", "fields"),
              controls=output("controls", "array")),
         card("header", "vmf.header", {"precedence": "priority",
@@ -358,8 +367,35 @@ def vmf_controls(runner, root):
         for i, value in enumerate((7, 25))
     ], actual
 
+    batch = next(node for node in nodes if node["id"] == "batch")
+    batch["settings"]["max_items"] = 2
+    limited = subprocess.run([runner, "run", flow_file(root, nodes)],
+                             cwd=ROOT, text=True, capture_output=True,
+                             timeout=TIMEOUT)
+    assert limited.returncode and "max_items" in limited.stdout, limited
+    batch["settings"]["max_items"] = 3
+
+    empty = flow_file(root, [
+        card("read", "file.read", {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}),
+        card("empty", "vmf.fields.u64", {"key": "reading", "max_items": 0},
+             values=literal("u64[]", []), occurrences=literal("u64[][]", [])),
+    ])
+    assert any(row["node"] == "empty" and row["status"] == "ok"
+               for row in logged(run(runner, "run", empty)))
+
+    for setting, diagnostic in (("max_encoded_bytes", "limit"),
+                                ("max_json_bytes", "report exceeds limit"),
+                                ("max_working_bytes", "limit")):
+        saved = encoder["settings"][setting]
+        encoder["settings"][setting] = 1
+        limited = subprocess.run([runner, "run", flow_file(root, nodes)],
+                                 cwd=ROOT, text=True, capture_output=True,
+                                 timeout=TIMEOUT)
+        assert limited.returncode and diagnostic in (limited.stdout + limited.stderr), limited
+        encoder["settings"][setting] = saved
+
     packet.unlink()
-    encoder["settings"] = {"unused_fields": "error"}
+    encoder["settings"]["unused_fields"] = "error"
     path = flow_file(root, nodes)
     failure = subprocess.run([runner, "run", path], cwd=ROOT, text=True,
                              capture_output=True, timeout=TIMEOUT)
@@ -452,21 +488,21 @@ def vmf_precedence(runner, root):
             "elements": [],
         })
         flow = flow_file(root, [
-            card("read", "file.read", {"path": str(FIXTURE)}),
+            card("read", "file.read", {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}),
             layout,
             card("header", "vmf.header", {"originator": 472,
                  "recipients": [473], "response": {"code": 1,
                      "acknowledged": [26, 7, 16, 3, 4, 5]}}),
-            card("encode", f"vmf.encode-{profile.lower()}",
+            card("encode", f"vmf.encode-{profile.lower()}", {"max_encoded_bytes": 1024, "max_json_bytes": 4096, "max_working_bytes": 2097152},
                  layout=output("layout", "layout"), header=output("header", "header")),
             card("write", "file.write", {"path": str(response)}, data=output("encode", "data")),
         ])
         run(runner, "run", flow)
         flow = flow_file(root, [
-            card("read", "file.read", {"path": str(response)}),
-            card("inspect", "vmf.inspect-envelope", {"profile": profile},
+            card("read", "file.read", {"path": str(response), "max_bytes": response.stat().st_size}),
+            card("inspect", "vmf.inspect-envelope", {"profile": profile, "max_working_bytes": 2097152},
                  data=output("read", "data")),
-            card("report", "vmf.report", pdu=output("inspect", "pdu")),
+            card("report", "vmf.report", {"max_json_bytes": 4096}, pdu=output("inspect", "pdu")),
             card("json", "json.serialize", value=output("report", "value")),
             card("octets", "core.cast", {"type": "octets"}, value=output("json", "text")),
             card("write", "file.write", {"path": str(report)}, data=output("octets", "value")),
@@ -478,13 +514,44 @@ def vmf_precedence(runner, root):
         assert actual["messages"][0]["has_body"] is False, actual
         assert actual["messages"][0]["receipt_compliance"] == 1, actual
 
+    # Names and response text live inside the pointer-free startup header.
+    response = root / "named-response.bin"
+    report = root / "named-response.json"
+    layout = card("layout", "vmf.layout", {"message_number": "K01.1",
+                  "message_standard": "MIL-STD-6017B", "elements": []})
+    flow = flow_file(root, [
+        card("read", "file.read", {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}),
+        layout, card("header", "vmf.header", {"originator": "ALPHA",
+            "recipients": ["BRAVO"], "information_addressees": ["CHARLIE"],
+            "response": {"code": 1, "acknowledged": [26, 7, 16, 3, 4, 5],
+                         "amplification": "ACK"}}),
+        card("encode", "vmf.encode-c", {"max_encoded_bytes": 1024,
+             "max_json_bytes": 4096, "max_working_bytes": 2097152},
+             layout=output("layout", "layout"), header=output("header", "header")),
+        card("write", "file.write", {"path": str(response)}, data=output("encode", "data")),
+    ])
+    run(runner, "run", flow)
+    flow = flow_file(root, [
+        card("read", "file.read", {"path": str(response), "max_bytes": response.stat().st_size}),
+        card("inspect", "vmf.inspect-envelope", {"profile": "C", "max_working_bytes": 2097152},
+             data=output("read", "data")),
+        card("report", "vmf.report", {"max_json_bytes": 4096}, pdu=output("inspect", "pdu")),
+        card("json", "json.serialize", value=output("report", "value")),
+        card("octets", "core.cast", {"type": "octets"}, value=output("json", "text")),
+        card("save", "file.write", {"path": str(report)}, data=output("octets", "value")),
+    ])
+    run(runner, "run", flow)
+    actual = json.loads(report.read_text())
+    assert actual["originator"] == "ALPHA" and actual["recipients"] == ["BRAVO"], actual
+    assert actual["information_addressees"] == ["CHARLIE"], actual
+
 
 def vmf_typed_decode(runner, root):
     packet = root / "typed-packet.bin"
     value = root / "typed-value.txt"
     report = root / "typed-report.json"
     data = output("read", "data")
-    read = card("read", "file.read", {"path": str(packet)})
+    read = card("read", "file.read", {"path": str(packet), "max_bytes": 25})
     # Independent minimal C envelope, two one-octet K01 bodies.
     original = bytes.fromhex("022d004a1801f1ff01008003206108c4ff0700000e005a77")
     packet.write_bytes(original)
@@ -494,7 +561,7 @@ def vmf_typed_decode(runner, root):
              "elements": [{"key": "reading", "number_of_bits": 8}]}]}
         for number in (1, 2)
     ]
-    decode = card("decode", "vmf.decode-pdu", {"profile": "C"},
+    decode = card("decode", "vmf.decode-pdu", {"profile": "C", "max_working_bytes": 2097152},
                   data=data, layouts={"type": "layout[]", "value": layouts})
     nodes = [read, decode,
         card("select", "vmf.select-field",
@@ -510,7 +577,7 @@ def vmf_typed_decode(runner, root):
 
     def report_nodes(source):
         return [
-            card("report", "vmf.report", pdu=output(source, "pdu")),
+            card("report", "vmf.report", {"max_json_bytes": 4096}, pdu=output(source, "pdu")),
             card("serialize-report", "json.serialize", value=output("report", "value")),
             card("report-octets", "core.cast", {"type": "octets"},
                  value=output("serialize-report", "text")),
@@ -526,13 +593,33 @@ def vmf_typed_decode(runner, root):
     assert [item["identity"]["number"] for item in decoded["messages"]] == [1, 2]
     assert [item["fields"][0]["value"] for item in decoded["messages"]] == [90, 119]
 
+    # The same one-octet fields interpreted as text must respect the
+    # selector's explicitly configured output bound.
+    text_layouts = [
+        {"format": "vmf-schema/1", "standard_version": 0, "messages": [
+            {"message_number": f"K01.{number}",
+             "elements": [{"key": "reading", "type": "text",
+                           "text_encoding": "ascii_8", "number_of_bits": 8}]}]}
+        for number in (1, 2)
+    ]
+    bounded = [read,
+        card("decode", "vmf.decode-pdu", {"profile": "C", "max_working_bytes": 2097152},
+             data=data, layouts={"type": "layout[]", "value": text_layouts}),
+        card("select", "vmf.select-field", {"descriptor": 1, "key": "reading",
+             "type": "text", "max_output_bytes": 0}, pdu=output("decode", "pdu")),
+    ]
+    limited = subprocess.run([runner, "run", flow_file(root, bounded)], cwd=ROOT,
+                             text=True, capture_output=True, timeout=TIMEOUT)
+    assert limited.returncode and "max_output_bytes" in limited.stdout, limited
+
     packet.write_bytes(original + b"\x00")
+    path = flow_file(root, nodes + report_nodes("decode"))
     failure = subprocess.run([runner, "run", path], cwd=ROOT, text=True,
                              capture_output=True, timeout=TIMEOUT)
     assert f"VMF PDU has trailing input at byte {len(original)}" in failure.stdout, failure
 
     packet.write_bytes(bytes.fromhex("ef00000015000000"))
-    inspect = card("inspect", "vmf.inspect-envelope", {"profile": "D"}, data=data)
+    inspect = card("inspect", "vmf.inspect-envelope", {"profile": "D", "max_working_bytes": 2097152}, data=data)
     run(runner, "run", flow_file(root, [read, inspect] + report_nodes("inspect")))
     decoded = json.loads(report.read_text())
     assert decoded["profile"] == "D" and decoded["wire_version"] == 15
@@ -657,7 +744,7 @@ def plugins(runner, root, module):
         source.write_text('{"a/b":[0,18446744073709551615]}')
         target = root / (suffix + ".json")
         path = flow_file(root, [
-            card("read", "file.read", {"path": str(source)}),
+            card("read", "file.read", {"path": str(source), "max_bytes": source.stat().st_size}),
             card("text", "core.cast", {"type": "text"}, value=output("read", "data")),
             card("parse", "json.parse", text=output("text", "value")),
             card("select", "json.select", {"pointer": "/a~1b/1"},
@@ -681,7 +768,7 @@ def json_child_events(runner, root):
                         data=input_)
 
         cards = [
-            card("read", "file.read", {"path": str(source)}),
+            card("read", "file.read", {"path": str(source), "max_bytes": source.stat().st_size}),
             card("text", "core.cast", {"type": "text"}, value=output("read", "data")),
             card("parse", "json.parse", text=output("text", "value")),
             card("outer", "json.array-items", value=output("parse", "value")),
@@ -748,108 +835,120 @@ def lattice_server(server, root, mode):
         yield state, environment, proc
 
 
-def lattice_json_nodes(snapshot=False, components=None):
-    settings = {}
-    if snapshot:
-        settings["snapshot"] = True
-    if components is not None:
-        settings["components"] = components
-    return [
-        card("lattice", "lattice.entity.stream", settings or None),
-        card("event-json", "lattice.event.to-json", event=output("lattice", "event")),
-        card("serialize", "json.serialize", value=output("event-json", "value")),
-        card("octets", "core.cast", {"type": "octets"}, value=output("serialize", "text")),
+def lattice_field_nodes(path, target, prefix, *, port="part"):
+    nodes = [
+        card(f"{prefix}-path", "lattice.field.path", {"path": path},
+             event=output("lattice", "event")),
+        card(f"{prefix}-info", "lattice.field.info",
+             event=output(f"{prefix}-path", "event")),
     ]
-
-
-def lattice_event(kind, alias=None):
-    entity = {"entityId": "sim-demo-1"}
-    if alias:
-        entity["aliases"] = {"name": alias}
-    return {"eventType": f"EVENT_TYPE_{kind}", "time": "2025-01-01T00:00:00.250Z",
-            "entity": entity}
+    value = output(f"{prefix}-info", port)
+    if port != "part":
+        nodes += [
+            card(f"{prefix}-text", "core.cast", {"type": "text"}, value=value),
+            card(f"{prefix}-octets", "core.cast", {"type": "octets"},
+                 value=output(f"{prefix}-text", "value")),
+        ]
+        value = output(f"{prefix}-octets", "value")
+    nodes.append(card(f"{prefix}-save", "file.write", {"path": str(target)}, data=value))
+    return nodes
 
 
 def lattice_snapshot(runner, root, module, server):
     for mode in ("snapshot", "empty"):
-        dest = root / f"{mode}.json"
-        position_path = root / f"{mode}-position"
-        path = flow_file(root, lattice_json_nodes(snapshot=True) + [
-            card("save", "file.write", {"path": str(dest)}, data=output("octets", "value")),
-            card("position", "lattice.event.position", event=output("lattice", "event")),
-            card("latitude", "core.cast", {"type": "text"},
-                 value=output("position", "latitude_degrees")),
-            card("latitude-bytes", "core.cast", {"type": "octets"}, value=output("latitude", "value")),
-            card("save-latitude", "file.write", {"path": str(position_path)},
-                 data=output("latitude-bytes", "value")),
-        ], native=True)
+        name = root / f"{mode}-name"
+        nodes = [card("lattice", "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 65536})]
+        nodes += lattice_field_nodes("entity.aliases.name", name, "name")
+        path = flow_file(root, nodes, native=True)
         with lattice_server(server, root, mode) as (_state, environment, _fixture):
             with running(runner, "--module", module, "run", path, env=environment) as proc:
                 rows = complete(proc)
+        source_rows = [row for row in rows if row["node"] == "lattice"]
         if mode == "empty":
-            assert not rows and not dest.exists(), rows
+            assert not source_rows and not name.exists(), rows
         else:
-            assert [(row["event"], row["status"]) for row in rows
-                    if row["node"] == "lattice"] == [(1, "ok")], rows
-            assert json.loads(dest.read_text()) == lattice_event("PREEXISTING", "Training fixture")
-        assert not position_path.exists(), rows
+            assert source_rows and all(row["status"] == "ok" for row in source_rows), rows
+            assert name.read_text() == "Training fixture"
+
+    path = flow_file(root, [card("lattice", "lattice.entity.stream",
+        {"snapshot": True, "max_message_bytes": 16})], native=True)
+    bounded_root = root / "bounded-message"
+    bounded_root.mkdir()
+    with lattice_server(server, bounded_root, "snapshot") as (state, environment, fixture):
+        proc = subprocess.run([runner, "--module", module, "run", path], cwd=ROOT,
+                              env=environment, capture_output=True, text=True, timeout=TIMEOUT)
+        assert int(wait_fixture_file(state / "snapshot-size", fixture)) > 16
+    rows = logged(proc.stdout)
+    assert proc.returncode == 1 and len(rows) == 1, (proc, rows)
+    assert rows[0]["node"] == "lattice" and rows[0]["status"] == "error", rows
+    diagnostic = rows[0]["diagnostic"]
+    assert "RESOURCE_EXHAUSTED" in diagnostic or "gRPC status 1" in diagnostic, rows
+    if "RESOURCE_EXHAUSTED" in diagnostic:
+        assert "max_message_bytes" in diagnostic, rows
 
 
 def lattice_components(runner, root, module, server):
-    dest = root / "components.json"
-    nodes = lattice_json_nodes(snapshot=True, components=["aliases", "location", "geo_shape"]) + [
-        card("save", "file.write", {"path": str(dest)}, data=output("octets", "value")),
-    ]
-    event = output("lattice", "event")
-    accessors = {
-        "entity-id": {"value": "sim-demo-1"},
-        "kind": {"value": "EVENT_TYPE_PREEXISTING"},
-        "timestamp": {"seconds": 1735689600, "nanoseconds": 250000000},
-        "name": {"value": "Training fixture"},
-        "position": {"latitude_degrees": 0, "longitude_degrees": 0, "altitude_hae_meters": 0},
+    settings = {"snapshot": True, "max_message_bytes": 65536, "components": ["aliases", "location", "geo_shape"]}
+    nodes = [card("lattice", "lattice.entity.stream", settings)]
+    fields = {
+        "entity-id": ("entity.entity_id", "part", "sim-demo-1"),
+        "kind": ("event_type", "signed", "4"),
+        "seconds": ("time.seconds", "signed", "1735689600"),
+        "nanos": ("time.nanos", "signed", "250000000"),
+        "name": ("entity.aliases.name", "part", "Training fixture"),
+        "description": ("entity.description", "part", "Additional component"),
+        "latitude": ("entity.location.position.latitude_degrees", "real", 0.0),
+        "longitude": ("entity.location.position.longitude_degrees", "real", 0.0),
+        "altitude": ("entity.location.position.altitude_hae_meters.value", "real", 0.0),
     }
-    fields = {}
-    for accessor, ports in accessors.items():
-        nodes.append(card(accessor, f"lattice.event.{accessor}", event=event))
-        for port, expected in ports.items():
-            source = output(accessor, port)
-            field = f"{accessor}-{port}"
-            if not isinstance(expected, str):
-                nodes.append(card(f"{field}-text", "core.cast", {"type": "text"}, value=source))
-                source = output(f"{field}-text", "value")
-            nodes.append(card(f"{field}-octets", "core.cast", {"type": "octets"}, value=source))
-            output_path = root / field
-            nodes.append(card(f"{field}-save", "file.write", {"path": str(output_path)},
-                              data=output(f"{field}-octets", "value")))
-            fields[output_path] = expected
-    path = flow_file(root, nodes, native=True)
-    with lattice_server(server, root, "components") as (_state, environment, _fixture):
-        with running(runner, "--module", module, "run", path, env=environment) as proc:
-            rows = complete(proc)
-    assert [(row["node"], row["status"]) for row in rows
-            if row["node"] in ("lattice", "save")] == [
-                ("lattice", "ok"), ("save", "ok")], rows
-    expected = lattice_event("PREEXISTING", "Training fixture")
-    expected["entity"]["location"] = {"position": {"altitudeHaeMeters": 0}}
-    assert json.loads(dest.read_text()) == expected
-    for output_path, value in fields.items():
-        contents = output_path.read_text()
-        assert (contents if isinstance(value, str) else json.loads(contents)) == value
+    for name, (field_path, port, _expected) in fields.items():
+        nodes += lattice_field_nodes(field_path, root / name, name, port=port)
+    with bound_udp() as sink, TemporaryFile(mode="w+") as output_file:
+        nodes += [
+            card("geo-path", "lattice.field.path",
+                 {"path": "entity.geo_shape.line.positions.latitude_degrees"},
+                 event=output("lattice", "event")),
+            card("geo-info", "lattice.field.info", event=output("geo-path", "event")),
+            card("geo-text", "core.cast", {"type": "text"}, value=output("geo-info", "real")),
+            card("geo-bytes", "core.cast", {"type": "octets"}, value=output("geo-text", "value")),
+            card("geo-send", "udp.send", {"address": HOST, "port": sink.getsockname()[1]},
+                 data=output("geo-bytes", "value")),
+        ]
+        path = flow_file(root, nodes, native=True)
+        with lattice_server(server, root, "components") as (_state, environment, _fixture):
+            with running(runner, "--module", module, "run", path, env=environment,
+                         stdout=output_file) as proc:
+                points = [sink.recv(65507) for _ in range(2)]
+                rows = complete_file(proc, output_file)
+    assert points == [b"12.5", b"24.5"], points
+    assert not [row for row in rows if row["status"] == "error"], rows
+    for name, (_field_path, _port, expected) in fields.items():
+        contents = (root / name).read_text()
+        actual = float(contents) if isinstance(expected, float) else contents
+        assert actual == expected, name
 
 
 def lattice_live(runner, root, module, server, expected_helpers):
     dest = root / "unrelated-message"
-    with bound_udp() as sink, bound_udp() as sender:
+    with bound_udp() as sink, bound_udp() as sender, TemporaryFile(mode="w+") as output_file:
         with bound_udp() as reservation:
             port = reservation.getsockname()[1]
-        path = flow_file(root, lattice_json_nodes() + [
+        nodes = [
+            card("lattice", "lattice.entity.stream", {"max_message_bytes": 65536}),
+            card("event-type", "lattice.field.path", {"path": "event_type"},
+                 event=output("lattice", "event")),
+            card("event-info", "lattice.field.info", event=output("event-type", "event")),
+            card("event-text", "core.cast", {"type": "text"}, value=output("event-info", "signed")),
+            card("event-octets", "core.cast", {"type": "octets"}, value=output("event-text", "value")),
             card("send", "udp.send", {"address": HOST, "port": sink.getsockname()[1]},
-                 data=output("octets", "value")),
+                 data=output("event-octets", "value")),
             card("unrelated", "udp.receive", {"address": HOST, "port": port}),
             card("save", "file.write", {"path": str(dest)}, data=output("unrelated", "data")),
-        ], native=True)
+        ]
+        path = flow_file(root, nodes, native=True)
         with lattice_server(server, root, "live") as (state, environment, fixture):
-            with running(runner, "--module", module, "run", path, env=environment) as proc:
+            with running(runner, "--module", module, "run", path, env=environment,
+                         stdout=output_file) as proc:
                 wait_fixture_file(state / "quiet", fixture)
                 children = Path(f"/proc/{proc.pid}/task/{proc.pid}/children").read_text().split()
                 assert len(children) == expected_helpers, children
@@ -857,25 +956,19 @@ def lattice_live(runner, root, module, server, expected_helpers):
                 udp_send(sender, b"ready while Lattice is quiet", port)
                 assert wait_fixture_file(dest, proc) == "ready while Lattice is quiet"
                 (state / "resume").touch()
-                payloads = [json.loads(sink.recv(65507)) for _ in range(4)]
+                payloads = [sink.recv(65507) for _ in range(4)]
                 proc.terminate()
-                rows = complete(proc)
+                rows = complete_file(proc, output_file)
             wait_fixture_file(state / "cancelled", fixture)
             for child in children:
                 assert not Path(f"/proc/{child}").exists(), "subscriber was not reaped"
-
-    assert payloads == [lattice_event("PREEXISTING", "Training fixture"),
-                        lattice_event("PREEXISTING", "Training fixture"),
-                        lattice_event("UPDATE", "Updated fixture"), lattice_event("DELETED")], payloads
-    source_rows = [(row["node"], row["event"], row["status"]) for row in rows
-                   if row["node"] in ("lattice", "unrelated")]
-    assert source_rows == [("unrelated", 1, "ok")] + [
-        ("lattice", event, "ok") for event in range(2, 6)
-    ], rows
+    assert payloads == [b"4", b"4", b"2", b"3"], payloads
+    assert any(row["node"] == "unrelated" and row["status"] == "ok" for row in rows), rows
+    assert not [row for row in rows if row["status"] == "error"], rows
 
 
 def lattice_auth(runner, root, module, server):
-    path = flow_file(root, [card("lattice", "lattice.entity.stream")], native=True)
+    path = flow_file(root, [card("lattice", "lattice.entity.stream", {"max_message_bytes": 65536})], native=True)
     with lattice_server(server, root, "auth") as (_state, environment, _fixture):
         proc = subprocess.run([runner, "--module", module, "run", path], cwd=ROOT,
                               env=environment, capture_output=True, text=True, timeout=TIMEOUT)
@@ -889,24 +982,64 @@ def lattice_auth(runner, root, module, server):
 
 
 def lattice_oversize(runner, root, module, server):
-    path = flow_file(root, [
-        card("lattice", "lattice.entity.stream", {"snapshot": True}),
-        card("entity-id", "lattice.event.entity-id", event=output("lattice", "event")),
-    ], native=True)
+    final_part = root / "final-part"
+    final_offset = root / "final-offset"
+    total_bytes = root / "total-bytes"
+    nodes = [card("lattice", "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 16777216})]
+    nodes += lattice_field_nodes("entity.aliases.name", final_part, "part")
+    nodes += lattice_field_nodes("entity.aliases.name", final_offset, "offset", port="part_offset")
+    nodes += lattice_field_nodes("entity.aliases.name", total_bytes, "total", port="total_bytes")
+    path = flow_file(root, nodes, native=True)
     with lattice_server(server, root, "oversize") as (state, environment, fixture):
         proc = subprocess.run([runner, "--module", module, "run", path], cwd=ROOT,
-                              env=environment, capture_output=True, text=True, timeout=TIMEOUT)
+                              env=environment, capture_output=True, text=True, timeout=90)
         wait_fixture_file(state / "oversize", fixture)
     rows = logged(proc.stdout)
+    assert proc.returncode == 0, proc.stderr
+    assert not [row for row in rows if row["status"] == "error"], rows[-20:]
+    assert final_part.read_bytes() == b"A"
+    assert final_offset.read_text() == str(8 * 1024 * 1024)
+    assert total_bytes.read_text() == str(8 * 1024 * 1024 + 1)
+
+
+def lattice_abort(runner, root, module, server):
+    tag = root / "abort-kind"
+    nodes = [card("lattice", "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 65536})]
+    nodes += lattice_field_nodes("entity.aliases.name", tag, "abort", port="kind")
+    path = flow_file(root, nodes, native=True)
+    with lattice_server(server, root, "unknown") as (_state, environment, _fixture):
+        proc = subprocess.run([runner, "--module", module, "run", path], cwd=ROOT,
+                              env=environment, capture_output=True, text=True,
+                              timeout=TIMEOUT)
+    rows = logged(proc.stdout)
     assert proc.returncode == 1, proc
-    assert [(row["event"], row["node"], row["status"]) for row in rows] == [
-        (1, "lattice", "error"), (1, "entity-id", "blocked"),
-    ], rows
-    # The transport can surface a receive-limit failure as CANCELLED.
-    assert rows[0]["diagnostic"] in (
-        "Lattice stream failed: RESOURCE_EXHAUSTED",
-        "Lattice stream failed (gRPC status 1)",
-    ), rows
+    assert tag.read_text() == "4"
+    assert any(row["node"] == "lattice" and row["status"] == "error" and
+               "unknown fields" in row["diagnostic"] for row in rows), rows
+
+
+def lattice_dual(runner, root, module, server):
+    with bound_udp() as first, bound_udp() as second, TemporaryFile(mode="w+") as log:
+        nodes = []
+        for name, sink in (("first", first), ("second", second)):
+            nodes += [
+                card(name, "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 65536}),
+                card(f"{name}-info", "lattice.field.info", event=output(name, "event")),
+                card(f"{name}-text", "core.cast", {"type": "text"},
+                     value=output(f"{name}-info", "root_id")),
+                card(f"{name}-bytes", "core.cast", {"type": "octets"},
+                     value=output(f"{name}-text", "value")),
+                card(f"{name}-send", "udp.send", {"address": HOST, "port": sink.getsockname()[1]},
+                     data=output(f"{name}-bytes", "value")),
+            ]
+        path = flow_file(root, nodes, native=True)
+        with lattice_server(server, root, "snapshot") as (_state, environment, _fixture):
+            with running(runner, "--module", module, "run", path, env=environment,
+                         stdout=log) as proc:
+                roots = [int(first.recv(65507)), int(second.recv(65507))]
+                rows = complete_file(proc, log)
+    assert roots[0] != roots[1], roots
+    assert not [row for row in rows if row["status"] == "error"], rows
 
 
 def lattice_lifecycle(executable, root, module, server):
@@ -941,6 +1074,8 @@ def run_scenario(scenario, runner, module, encoder, consumer, lattice_events_mod
                                                  server, expected_helpers),
             "lattice-auth": lambda: lattice_auth(runner, root, lattice_events_module, server),
             "lattice-oversize": lambda: lattice_oversize(runner, root, lattice_events_module, server),
+            "lattice-abort": lambda: lattice_abort(runner, root, lattice_events_module, server),
+            "lattice-dual": lambda: lattice_dual(runner, root, lattice_events_module, server),
             "lattice-lifecycle": lambda: lattice_lifecycle(lifecycle, root, lattice_events_module, server),
         }
         cases[scenario]()

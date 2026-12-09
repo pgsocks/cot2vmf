@@ -9,6 +9,94 @@
 static const sp_type_descriptor pdu_type = {
 	"vmf.pdu", SP_LITERAL_NONE, nullptr};
 
+yyjson_mut_val *sp_vmf_hex(yyjson_mut_doc *doc, const void *data, size_t size)
+{
+	if (size > (SIZE_MAX - 1) / 2)
+		return nullptr;
+	char *hex = static_cast<char *>(sp_allocate_class(3, size * 2 + 1));
+	if (!hex)
+		return nullptr;
+	static const char digits[] = "0123456789abcdef";
+	const auto *bytes = static_cast<const uint8_t *>(data);
+	for (size_t i = 0; i < size; ++i) {
+		hex[i * 2] = digits[bytes[i] >> 4];
+		hex[i * 2 + 1] = digits[bytes[i] & 15];
+	}
+	hex[size * 2] = 0;
+	yyjson_mut_val *result = yyjson_mut_strncpy(doc, hex, size * 2);
+	sp_deallocate(hex);
+	return result;
+}
+
+bool sp_vmf_json_limit(sp_settings settings, size_t *limit)
+{
+	yyjson_doc *doc = sp_parse(settings);
+	yyjson_val *value = yyjson_obj_get(yyjson_doc_get_root(doc), "max_json_bytes");
+	bool valid = yyjson_is_uint(value) &&
+		yyjson_get_uint(value) <= (SIZE_MAX - 1) / 3;
+	if (valid)
+		*limit = static_cast<size_t>(yyjson_get_uint(value));
+	yyjson_doc_free(doc);
+	return valid;
+}
+
+bool sp_vmf_working_limit(sp_settings settings, size_t *limit)
+{
+	yyjson_doc *doc = sp_parse(settings);
+	yyjson_val *value = yyjson_obj_get(yyjson_doc_get_root(doc),
+		"max_working_bytes");
+	bool valid = yyjson_is_uint(value) && yyjson_get_uint(value) <= SIZE_MAX;
+	if (valid)
+		*limit = static_cast<size_t>(yyjson_get_uint(value));
+	yyjson_doc_free(doc);
+	return valid;
+}
+
+sp_status sp_vmf_json_plan(sp_settings settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *, sp_value_bound *outputs,
+	size_t output_count, sp_action_memory *memory, sp_diagnostic *diag)
+{
+	size_t limit = 0;
+	if (output_count != 1 || !outputs || !memory ||
+		!sp_vmf_json_limit(settings, &limit))
+		return sp_fail(diag, "VMF report requires finite max_json_bytes");
+	/* The immutable DOM copies each string and adds one terminator per
+	 * string. Each string and value occupies at least one JSON byte. */
+	outputs[0] = {true, sp_json_view_size(), true, limit * 3 + 1};
+	*memory = {};
+	if (!sp_memory_required(sizeof(size_t), 1, &memory->persistent_bytes) ||
+		!sp_memory_required(limit + 1, 1, &memory->scratch_bytes))
+		return sp_fail(diag, "VMF report state exceeds limits");
+	return SP_OK;
+}
+
+static sp_status emit_json(yyjson_mut_doc *doc, size_t limit, size_t port,
+	size_t backing_class, size_t value_class, sp_emit emit,
+	void *context, sp_diagnostic *diag)
+{
+	size_t size = 0;
+	char *serialized = yyjson_mut_write(doc, 0, &size);
+	if (!serialized || size > limit) {
+		bool oversized = serialized != nullptr;
+		free(serialized);
+		yyjson_mut_doc_free(doc);
+		return sp_fail(diag, oversized ? "VMF JSON exceeds max_json_bytes" :
+			"could not serialize VMF JSON");
+	}
+	free(serialized);
+	sp_value *value = sp_json_from_mut_class(doc, backing_class, value_class);
+	return value ? sp_emit_owned(emit, context, port, value) :
+		sp_fail(diag, "could not allocate VMF JSON");
+}
+
+sp_status sp_vmf_emit_json_class(yyjson_mut_doc *doc, size_t limit,
+	size_t port, size_t backing_class, size_t value_class, sp_emit emit,
+	void *context, sp_diagnostic *diag)
+{
+	return emit_json(doc, limit, port, backing_class, value_class,
+		emit, context, diag);
+}
+
 struct alignas(vmf_message_schema) decode_cache {
 	vmf_decoder *decoder;
 	const sp_value *layouts;
@@ -18,11 +106,18 @@ struct alignas(vmf_message_schema) decode_cache {
 struct decode_state {
 	vmf_envelope_version profile;
 	decode_cache *cache;
+	size_t max_working_bytes;
 };
 
 static void destroy_pdu(void *data)
 {
 	vmf_decoded_pdu_destroy(static_cast<vmf_decoded_pdu *>(data));
+}
+
+static const vmf_decoded_pdu *get_pdu(const sp_value *value)
+{
+	return static_cast<const vmf_decoded_pdu *>(
+		sp_unsafe_get_backing(value, pdu_type.name));
 }
 
 static void destroy_cache(decode_cache *cache)
@@ -57,15 +152,22 @@ static sp_status cache_decoder(decode_state *state, const sp_value *layouts,
 		if (match)
 			return SP_OK;
 	}
+	destroy_cache(previous);
+	state->cache = nullptr;
 	vmf_options options = {};
 	options.profile = state->profile;
 	options.limits = vmf_default_limits();
 	if (layouts && (!count || count > options.limits.max_schemas))
 		return sp_fail(diag, "invalid VMF layout registry size");
-	auto *cache = static_cast<decode_cache *>(sp_allocate_zeroed(1,
+	if (state->max_working_bytes < sizeof(decode_cache) ||
+		count > (state->max_working_bytes - sizeof(decode_cache)) /
+			sizeof(vmf_message_schema))
+		return sp_fail(diag, "VMF decoder registry exceeds max_working_bytes");
+	auto *cache = static_cast<decode_cache *>(sp_allocate_class(3,
 		sizeof(decode_cache) + count * sizeof(vmf_message_schema)));
 	if (!cache)
 		return sp_fail(diag, "could not allocate VMF decoder registry");
+	memset(cache, 0, sizeof(decode_cache) + count * sizeof(vmf_message_schema));
 	auto *messages = reinterpret_cast<vmf_message_schema *>(cache + 1);
 
 	for (size_t i = 0; i < count; ++i) {
@@ -95,8 +197,7 @@ static sp_status cache_decoder(decode_state *state, const sp_value *layouts,
 		return sp_fail(diag, "VMF decoder registry: %s",
 			vmf_status_string(result));
 	}
-	cache->layouts = sp_value_retain(layouts);
-	destroy_cache(previous);
+	cache->layouts = sp_internal_value_retain(layouts);
 	state->cache = cache;
 	return SP_OK;
 }
@@ -114,11 +215,16 @@ static sp_status prepare_decoder(void **out, sp_settings settings,
 	yyjson_doc_free(doc);
 	if (index == SP_COUNT(names))
 		return sp_fail(diag, "expected a VMF profile of B, C, D or D1");
+	size_t working = 0;
+	if (!sp_vmf_working_limit(settings, &working))
+		return sp_fail(diag, "VMF decode requires finite max_working_bytes");
 	auto *state = static_cast<decode_state *>(
-		sp_allocate_zeroed(1, sizeof(decode_state)));
+		sp_allocate_class(2, sizeof(decode_state)));
 	if (!state)
 		return sp_fail(diag, "could not allocate VMF decode state");
+	memset(state, 0, sizeof(*state));
 	state->profile = static_cast<vmf_envelope_version>(index + 1);
+	state->max_working_bytes = working;
 	*out = state;
 	if (count == 1 || in[0])
 		return cache_decoder(state, count == 1 ? nullptr : in[0], diag);
@@ -135,7 +241,7 @@ static sp_status read_pdu(void *data, uint64_t, const sp_value *const *in,
 	vmf_decoded_pdu *pdu = nullptr;
 	vmf_decode_error error = {};
 	auto limits = vmf_decode_default_limits();
-	limits.max_working_bytes = SP_VALUE_LIMIT;
+	limits.max_working_bytes = state->max_working_bytes;
 	auto read = count == 1 ? vmf_inspect_envelope : vmf_decode_pdu;
 	vmf_status code = read(state->cache->decoder, bytes.data, bytes.size,
 		&limits, &pdu, &error);
@@ -156,11 +262,18 @@ static sp_status read_pdu(void *data, uint64_t, const sp_value *const *in,
 			vmf_status_string(code),
 			static_cast<unsigned long long>(error.codec.offset));
 
-	sp_value *value = sp_make_typed_object(&pdu_type, pdu, destroy_pdu);
-	if (!value) {
+	sp_backing *backing = sp_backing_create_class(pdu, destroy_pdu, 0);
+	if (!backing) {
 		vmf_decoded_pdu_destroy(pdu);
-		return sp_fail(diag, "could not allocate VMF PDU value");
+		return sp_fail(diag, "could not retain VMF PDU backing");
 	}
+	const uint8_t marker = 1;
+	const sp_type_memory memory = {sizeof(marker), alignof(uint8_t)};
+	sp_value *value = sp_make_backed_object_class(&pdu_type, &memory,
+		&marker, backing, 1);
+	sp_backing_release(backing);
+	if (!value)
+		return sp_fail(diag, "could not allocate VMF PDU value");
 	return sp_emit_owned(emit, context, 0, value);
 }
 
@@ -170,19 +283,38 @@ struct field_selector {
 	const char *type;
 	yyjson_val *path;
 	uint64_t descriptor;
+	size_t max_output_bytes;
 };
 
 static const char *const vmf_types[] = {"bool", "u64", "i64", "u64", "u64",
 	"text", "octets", "bits"};
 
+static bool selector_limit(sp_settings settings, size_t *limit)
+{
+	yyjson_doc *doc = sp_parse(settings);
+	yyjson_val *root = yyjson_doc_get_root(doc);
+	const char *type = sp_string(yyjson_obj_get(root, "type"));
+	bool variable = type && (!strcmp(type, "text") || !strcmp(type, "octets") ||
+		!strcmp(type, "bits"));
+	yyjson_val *value = yyjson_obj_get(root, "max_output_bytes");
+	bool valid = !variable ||
+		(yyjson_is_uint(value) && yyjson_get_uint(value) < SIZE_MAX);
+	*limit = variable && valid ? static_cast<size_t>(yyjson_get_uint(value)) : 0;
+	yyjson_doc_free(doc);
+	return valid;
+}
+
 static sp_status prepare_selector(void **out, sp_settings settings,
 	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
 	auto *selector = static_cast<field_selector *>(
-		sp_allocate_zeroed(1, sizeof(field_selector)));
+		sp_allocate_class(1, sizeof(field_selector)));
 	if (!selector)
 		return sp_fail(diag, "could not allocate VMF selector");
+	memset(selector, 0, sizeof(*selector));
 	*out = selector;
+	if (!selector_limit(settings, &selector->max_output_bytes))
+		return sp_fail(diag, "VMF field selection requires max_output_bytes");
 	selector->settings = sp_parse(settings);
 	auto *root = yyjson_doc_get_root(selector->settings);
 	selector->key = sp_string(yyjson_obj_get(root, "key"));
@@ -220,26 +352,30 @@ static bool matches_field(const field_selector *selector,
 	return true;
 }
 
-static sp_value *native_field(const vmf_event *event)
+static sp_value *native_field(const vmf_event *event, size_t max_bytes)
 {
 	const vmf_field &value = event->as.field.value;
 	switch (event->field_kind) {
 	case VMF_FIELD_BOOL:
-		return sp_make_bool(value.boolean.value);
+		return sp_make_bool_class(value.boolean.value, 0);
 	case VMF_FIELD_UNSIGNED:
-		return sp_make_u64(value.unsigned_integer.value);
+		return sp_make_u64_class(value.unsigned_integer.value, 0);
 	case VMF_FIELD_SIGNED:
-		return sp_make_i64(value.signed_integer.value);
+		return sp_make_i64_class(value.signed_integer.value, 0);
 	case VMF_FIELD_ENUM:
-		return sp_make_u64(value.enumeration.code);
+		return sp_make_u64_class(value.enumeration.code, 0);
 	case VMF_FIELD_SCALED:
-		return sp_make_u64(value.scaled.code);
+		return sp_make_u64_class(value.scaled.code, 0);
 	case VMF_FIELD_TEXT:
-		return sp_make_text(value.text.data, value.text.size);
+		return value.text.size <= max_bytes ?
+			sp_make_text_class(value.text.data, value.text.size, 0) : nullptr;
 	case VMF_FIELD_OCTETS:
-		return sp_make_octets(value.octets.data, value.octets.size);
+		return value.octets.size <= max_bytes ?
+			sp_make_octets_class(value.octets.data, value.octets.size, 0) : nullptr;
 	case VMF_FIELD_BITS:
-		return sp_make_bits(value.bits.data, value.bits.bit_count);
+		return value.bits.bit_count / 8 +
+			(value.bits.bit_count % 8 != 0) <= max_bytes ?
+			sp_make_bits_class(value.bits.data, value.bits.bit_count, 0) : nullptr;
 	}
 	return nullptr;
 }
@@ -248,8 +384,9 @@ static sp_status select_field(void *data, uint64_t, const sp_value *const *in,
 	size_t, sp_emit emit, void *context, sp_diagnostic *diag)
 {
 	auto *selector = static_cast<const field_selector *>(data);
-	auto *pdu = static_cast<const vmf_decoded_pdu *>(
-		sp_get_object(in[0], pdu_type.name));
+	const auto *pdu = get_pdu(in[0]);
+	if (!pdu)
+		return sp_fail(diag, "invalid VMF PDU");
 	size_t count = 0;
 	const auto *items = vmf_decoded_pdu_events(pdu, &count);
 	size_t key_size = strlen(selector->key);
@@ -263,7 +400,17 @@ static sp_status select_field(void *data, uint64_t, const sp_value *const *in,
 		if (strcmp(selector->type, type))
 			return sp_fail(diag, "VMF field %s has type %s",
 				selector->key, type);
-		sp_value *value = native_field(&item->event);
+		const vmf_field &field = item->event.as.field.value;
+		size_t bytes = 0;
+		if (item->event.field_kind == VMF_FIELD_TEXT)
+			bytes = field.text.size;
+		else if (item->event.field_kind == VMF_FIELD_OCTETS)
+			bytes = field.octets.size;
+		else if (item->event.field_kind == VMF_FIELD_BITS)
+			bytes = field.bits.bit_count / 8 + (field.bits.bit_count % 8 != 0);
+		if (bytes > selector->max_output_bytes)
+			return sp_fail(diag, "VMF field exceeds max_output_bytes");
+		sp_value *value = native_field(&item->event, selector->max_output_bytes);
 		if (!value)
 			return sp_fail(diag, "could not allocate VMF value");
 		return sp_emit_owned(emit, context, 0, value);
@@ -303,7 +450,7 @@ static yyjson_mut_val *report_value(yyjson_mut_doc *doc, const vmf_event *event,
 	case VMF_FIELD_OCTETS:
 		if (!charge(budget, value.octets.size, 2))
 			return nullptr;
-		return sp_hex(doc, value.octets.data, value.octets.size);
+		return sp_vmf_hex(doc, value.octets.data, value.octets.size);
 	case VMF_FIELD_BITS: {
 		size_t count = value.bits.bit_count;
 		size_t bytes = count / 8 + (count % 8 != 0);
@@ -311,7 +458,7 @@ static yyjson_mut_val *report_value(yyjson_mut_doc *doc, const vmf_event *event,
 			return nullptr;
 		auto *bits = yyjson_mut_obj(doc);
 		if (!yyjson_mut_obj_add_val(doc, bits, "hex",
-				sp_hex(doc, value.bits.data, bytes)) ||
+				sp_vmf_hex(doc, value.bits.data, bytes)) ||
 			!yyjson_mut_obj_add_uint(doc, bits, "count", count))
 			return nullptr;
 		return bits;
@@ -371,11 +518,11 @@ static bool report_descriptor(yyjson_mut_doc *doc, yyjson_mut_val *item,
 }
 
 static bool report_fields(yyjson_mut_doc *doc, const vmf_decoded_pdu *pdu,
-	yyjson_mut_val *const *fields, size_t descriptors)
+	yyjson_mut_val *const *fields, size_t descriptors, size_t limit)
 {
 	size_t count = 0;
 	const auto *events = vmf_decoded_pdu_events(pdu, &count);
-	size_t budget = SP_VALUE_LIMIT - 65536;
+	size_t budget = limit;
 
 	for (size_t i = 0; i < count; ++i) {
 		const auto &item = events[i];
@@ -422,11 +569,26 @@ static bool report_fields(yyjson_mut_doc *doc, const vmf_decoded_pdu *pdu,
 	return true;
 }
 
-static sp_status report(void *, uint64_t, const sp_value *const *in, size_t,
-	sp_emit emit, void *context, sp_diagnostic *diag)
+static sp_status prepare_report(void **out, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
-	auto *pdu = static_cast<const vmf_decoded_pdu *>(
-		sp_get_object(in[0], pdu_type.name));
+	size_t limit = 0;
+	if (!sp_vmf_json_limit(settings, &limit))
+		return sp_fail(diag, "VMF report requires finite max_json_bytes");
+	auto *state = static_cast<size_t *>(sp_allocate_class(2, sizeof(size_t)));
+	if (!state)
+		return sp_fail(diag, "could not allocate VMF report state");
+	*state = limit;
+	*out = state;
+	return SP_OK;
+}
+
+static sp_status report(void *state, uint64_t, const sp_value *const *in,
+	size_t, sp_emit emit, void *context, sp_diagnostic *diag)
+{
+	const auto *pdu = get_pdu(in[0]);
+	if (!pdu)
+		return sp_fail(diag, "invalid VMF PDU");
 	const vmf_envelope_event *envelope = vmf_decoded_pdu_envelope(pdu);
 	const vmf_header_fields *header = vmf_decoded_pdu_header(pdu);
 	if (!envelope || !header)
@@ -460,13 +622,13 @@ static sp_status report(void *, uint64_t, const sp_value *const *in, size_t,
 			report_descriptor(doc, item, header->messages + i) &&
 			yyjson_mut_arr_append(messages, item);
 	}
-	if (!ok || !report_fields(doc, pdu, fields, header->message_count)) {
+	if (!ok || !report_fields(doc, pdu, fields, header->message_count,
+		*static_cast<size_t *>(state))) {
 		yyjson_mut_doc_free(doc);
 		return sp_fail(diag, "VMF report exceeds working limits");
 	}
-	sp_value *value = sp_json_from_mut(doc);
-	return value ? sp_emit_owned(emit, context, 0, value)
-		     : sp_fail(diag, "could not allocate VMF report");
+	return sp_vmf_emit_json_class(doc, *static_cast<size_t *>(state), 0,
+		0, 1, emit, context, diag);
 }
 
 static const sp_port data_input[] = {{"data", "octets", 0}};
@@ -475,21 +637,24 @@ static const sp_port decode_inputs[] = {
 static const sp_port pdu[] = {{"pdu", "vmf.pdu", 0}};
 static const sp_port report_result[] = {{"value", "json", 0}};
 static const sp_port selected[] = {{"value", "$type", 0}};
-static const sp_setting profile[] = {{"profile", "text", 1}};
+static const sp_setting profile[] = {{"profile", "text", 1},
+	{"max_working_bytes", "u64", 1}};
+static const sp_setting report_settings[] = {{"max_json_bytes", "u64", 1}};
 static const sp_setting selector_settings[] = {{"descriptor", "u64", 0},
-	{"key", "text", 1}, {"occurrence", "u64[]", 0}, {"type", "text", 1}};
+	{"key", "text", 1}, {"occurrence", "u64[]", 0}, {"type", "text", 1},
+	{"max_output_bytes", "u64", 0}};
 static const sp_action actions[] = {
 	{"vmf.inspect-envelope", "Inspect VMF Envelope", data_input, 1, pdu, 1,
-		profile, 1, 0, prepare_decoder, nullptr, read_pdu,
+		profile, SP_COUNT(profile), 0, prepare_decoder, nullptr, read_pdu,
 		destroy_decoder},
 	{"vmf.decode-pdu", "Decode VMF PDU", decode_inputs, 2, pdu, 1,
-		profile, 1, 0, prepare_decoder, nullptr, read_pdu,
+		profile, SP_COUNT(profile), 0, prepare_decoder, nullptr, read_pdu,
 		destroy_decoder},
 	{"vmf.select-field", "Select VMF Field", pdu, 1, selected, 1,
 		selector_settings, SP_COUNT(selector_settings), 0,
 		prepare_selector, nullptr, select_field, destroy_selector},
 	{"vmf.report", "VMF JSON Report", pdu, 1, report_result, 1,
-		nullptr, 0, 0, nullptr, nullptr, report, nullptr}};
+		report_settings, 1, 0, prepare_report, nullptr, report, sp_deallocate}};
 
 sp_status sp_vmf_decode_register(const sp_host_v3 *host)
 {
@@ -497,4 +662,80 @@ sp_status sp_vmf_decode_register(const sp_host_v3 *host)
 		host->add_type(host->context, &pdu_type) != SP_OK)
 		return SP_ERROR;
 	return sp_register(host, actions, SP_COUNT(actions));
+}
+
+static sp_status plan_pdu(sp_settings settings, const char *const *,
+	const sp_value_bound *, size_t input_count, const char *const *,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *diag)
+{
+	size_t working = 0;
+	if ((input_count != 1 && input_count != 2) || output_count != 1 ||
+		!outputs || !memory || !sp_vmf_working_limit(settings, &working))
+		return sp_fail(diag, "VMF decode requires finite max_working_bytes");
+	*memory = {};
+	size_t state = 0, cache = 0;
+	if (!sp_memory_required(sizeof(decode_state), 1, &state) ||
+		!sp_memory_required(working, 1, &cache) || state > SIZE_MAX - cache)
+		return sp_fail(diag, "VMF decoder memory plan exceeds limits");
+	memory->persistent_bytes = state + cache;
+	outputs[0] = {true, sizeof(uint8_t), false, 0};
+	return SP_OK;
+}
+
+static sp_status plan_selector(sp_settings settings, const char *const *,
+	const sp_value_bound *, size_t input_count, const char *const *,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *diag)
+{
+	size_t limit = 0;
+	if (input_count != 1 || output_count != 1 || !outputs || !memory ||
+		!selector_limit(settings, &limit))
+		return sp_fail(diag, "VMF field selection requires "
+			"max_output_bytes for variable fields");
+	*memory = {};
+	if (!sp_memory_required(sizeof(field_selector), 1, &memory->persistent_bytes))
+		return sp_fail(diag, "VMF field selector state exceeds limits");
+	outputs[0] = {true, limit, false, 0};
+	return SP_OK;
+}
+
+sp_status sp_vmf_decode_plans(const sp_host_v5 *host)
+{
+	static const sp_type_memory memory = {sizeof(uint8_t), alignof(uint8_t)};
+	static const sp_allocation_class classes[] = {
+		{sp_backing_allocation_size(), 0, 1},
+		{sp_backed_object_allocation_size(sizeof(uint8_t)), 0, 1},
+		{sizeof(decode_state), 1, 0},
+		{SP_ALLOCATION_CLASS_PERSISTENT, 1, 0}};
+	static const sp_allocation_class selector_classes[] = {
+		{SP_ALLOCATION_CLASS_OUTPUT, 0, 1},
+		{SP_ALLOCATION_CLASS_PERSISTENT, 1, 0}};
+	static const sp_allocation_class report_classes[] = {
+		{sp_backing_allocation_size(), 0, 1},
+		{sp_json_view_allocation_size(), 0, 1},
+		{sizeof(size_t), 1, 0},
+		{SP_ALLOCATION_CLASS_SCRATCH, 0, 1}};
+	if (host->add_type_memory(host->context, &pdu_type, &memory) != SP_OK ||
+		host->add_backing_destructor(host->context, destroy_pdu) != SP_OK ||
+		host->add_memory_plan(host->context, &actions[3],
+			sp_vmf_json_plan) != SP_OK ||
+		host->add_allocation_classes(host->context, &actions[3], report_classes,
+			SP_COUNT(report_classes)) != SP_OK ||
+		host->require_class_outputs(host->context, &actions[3]) != SP_OK ||
+		host->require_class_allocations(host->context, &actions[3]) != SP_OK ||
+		host->add_memory_plan(host->context, &actions[2], plan_selector) != SP_OK ||
+		host->add_allocation_classes(host->context, &actions[2], selector_classes,
+			SP_COUNT(selector_classes)) != SP_OK ||
+		host->require_class_outputs(host->context, &actions[2]) != SP_OK ||
+		host->require_class_allocations(host->context, &actions[2]) != SP_OK)
+		return SP_ERROR;
+	for (size_t i = 0; i < 2; ++i)
+		if (host->add_memory_plan(host->context, &actions[i], plan_pdu) != SP_OK ||
+			host->add_allocation_classes(host->context, &actions[i], classes,
+				SP_COUNT(classes)) != SP_OK ||
+			host->require_class_outputs(host->context, &actions[i]) != SP_OK ||
+			host->require_class_allocations(host->context, &actions[i]) != SP_OK)
+			return SP_ERROR;
+	return SP_OK;
 }

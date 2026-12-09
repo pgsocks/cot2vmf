@@ -10,7 +10,7 @@ target_include_directories(sp_values PUBLIC
 	"$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
 	"$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 find_package(Threads REQUIRED)
-target_link_libraries(sp_values PRIVATE yyjson Threads::Threads)
+target_link_libraries(sp_values PRIVATE yyjson Threads::Threads "${CMAKE_DL_LIBS}")
 set_target_properties(sp_values PROPERTIES SOVERSION 2 EXPORT_NAME values)
 
 add_subdirectory(plugins/support)

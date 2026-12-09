@@ -6,7 +6,7 @@
       {
         "id": "source",
         "action": "file.read",
-        "settings": {"path": "examples/synthetic.xml"},
+        "settings": {"path": "examples/synthetic.xml", "max_bytes": 328},
         "label": "Read synthetic CoT"
       },
       {
@@ -60,6 +60,7 @@
       {
         "id": "encode-c",
         "action": "vmf.encode-c",
+        "settings": {"max_encoded_bytes": 1024, "max_json_bytes": 4096, "max_working_bytes": 2097152},
         "inputs": {
           "layout": {"node": "layout", "output": "layout"},
           "payload": {"node": "payload", "output": "value"}
@@ -76,6 +77,7 @@
       {
         "id": "encode-d",
         "action": "vmf.encode-d",
+        "settings": {"max_encoded_bytes": 1024, "max_json_bytes": 4096, "max_working_bytes": 2097152},
         "inputs": {
           "layout": {"node": "layout", "output": "layout"},
           "payload": {"node": "payload", "output": "value"}
@@ -314,6 +316,7 @@
             {
               "id": "payload",
               "action": "vmf.payload",
+              "settings": {"max_working_bytes": 65536},
               "inputs": {"layout": {"var": "layout"}, "fields": {"node": "join", "output": "values"}},
               "label": "Assemble VMF payload"
             }

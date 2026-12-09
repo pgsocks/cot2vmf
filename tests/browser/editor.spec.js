@@ -100,8 +100,8 @@ async function decode(dir, layout, revision, bytes) {
 	await fs.writeFile(input, bytes);
 	await fs.writeFile(flowPath, JSON.stringify({format: "stream-pipeline/1", nodes: [
 		layout,
-		{id: "file", action: "file.read", settings: {path: input}},
-		{id: "decode", action: "vmf.decode", settings: {profile: revision},
+		{id: "file", action: "file.read", settings: {path: input, max_bytes: bytes.length}},
+		{id: "decode", action: "vmf.decode", settings: {profile: revision, max_json_bytes: 4096, max_working_bytes: 2097152},
 			inputs: {data: ref("file", "data"), layout: ref(layout.id, "layout")}},
 		{id: "json", action: "json.serialize", inputs: {value: ref("decode", "value")}},
 		{id: "bytes", action: "core.cast", settings: {type: "octets"},
@@ -268,16 +268,19 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await config.getByRole("button", {name: "Add item input"}).click();
 		await connect("item.0", count, "control");
 		const payload = await add("Assemble VMF payload");
+		await setting("max_working_bytes", 65536);
 		await connect("layout", layout, "layout");
 		await connect("fields", join, "values");
 		await connect("controls", controls, "array");
 		const header = await add("VMF Header");
 		await choose("precedence", "priority");
 		const c = await add("Encode VMF C");
+		for (const [key, value] of Object.entries({max_encoded_bytes: 1024, max_json_bytes: 4096, max_working_bytes: 2097152})) await setting(key, value);
 		await connect("layout", layout, "layout");
 		await connect("payload", payload, "payload");
 		await connect("header", header, "header");
 		const d = await add("Encode VMF D");
+		for (const [key, value] of Object.entries({max_encoded_bytes: 1024, max_json_bytes: 4096, max_working_bytes: 2097152})) await setting(key, value);
 		await connect("layout", layout, "layout");
 		await connect("payload", payload, "payload");
 		await connect("header", header, "header");
@@ -416,7 +419,7 @@ test("save and reload optional and literal boolean toggles", async ({page}) => {
 	const target = path.join(dir, "saved.json");
 	await fs.writeFile(target, JSON.stringify({format: "stream-pipeline/1", nodes: [
 		{id: "header", action: "vmf.header"},
-		{id: "source", action: "file.read", settings: {path: path.join(root, "examples/synthetic.xml")}},
+		{id: "source", action: "file.read", settings: {path: path.join(root, "examples/synthetic.xml"), max_bytes: 328}},
 		{id: "flag", action: "core.constant", settings: {type: "bool"},
 			inputs: {value: {type: "bool", value: true}}},
 	]}));
@@ -593,7 +596,7 @@ test("stream JSON array items through the saved event queue", async ({page}) => 
 	await fs.writeFile(source, '[3,null,{"sample":8}]');
 	await fs.writeFile(flowFile, JSON.stringify({format: "stream-pipeline/3",
 		event_queue_capacity: 2, records: {}, pipelines: {}, entry: {name: "main", nodes: [
-			{id: "file", action: "file.read", settings: {path: source}},
+			{id: "file", action: "file.read", settings: {path: source, max_bytes: 21}},
 			{id: "text", action: "core.cast", settings: {type: "text"}, inputs: {value: ref("file", "data")}},
 			{id: "parse", action: "json.parse", inputs: {text: ref("text", "value")}},
 		]}}));
@@ -800,11 +803,13 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		await shot("03-vmf-layout");
 
 		const payload = await add("Assemble VMF payload");
+		await fill("max_working_bytes", 65536);
 		await connect("layout", layout, "layout");
 		await connect("fields", join, "values");
 		const encoders = {};
 		for (const [revision, socket] of [["C", sinkC], ["D", sinkD]]) {
 			const encoded = encoders[revision] = await add("Encode VMF " + revision);
+			for (const [key, value] of Object.entries({max_encoded_bytes: 1024, max_json_bytes: 4096, max_working_bytes: 2097152})) await fill(key, value);
 			await connect("layout", layout, "layout");
 			await connect("payload", payload, "payload");
 			await add("Send UDP");

@@ -13,6 +13,8 @@ struct lattice_frame_reader {
 	size_t header_used;
 	uint32_t size;
 	size_t body_used;
+	bool grow_body;
+	size_t max_event_bytes;
 };
 
 /* Read a header and at most one body chunk into the caller's buffer. Keep

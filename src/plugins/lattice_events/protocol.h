@@ -22,7 +22,7 @@ static inline bool lattice_frame_size_valid(lattice_frame kind, size_t size)
 {
 	switch (kind) {
 	case LATTICE_PROTO_EVENT_FRAME:
-		return size && size <= SP_VALUE_MAX_BYTES;
+		return size && size <= UINT32_MAX;
 	case LATTICE_END_FRAME:
 		return size == 0;
 	case LATTICE_ERROR_FRAME:

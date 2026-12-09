@@ -5,6 +5,29 @@
 #include <stdlib.h>
 #include <string.h>
 
+bool sp_copy_span(const sp_value *value, void *buffer, size_t capacity,
+	size_t *size)
+{
+	if (!size)
+		return false;
+	sp_span span = sp_get_span(value);
+	if (!span.data) {
+		*size = 0;
+		return false;
+	}
+	*size = span.size;
+	if (span.size > capacity || (!buffer && span.size))
+		return false;
+	if (span.size)
+		memcpy(buffer, span.data, span.size);
+	return true;
+}
+
+sp_span sp_unsafe_get_span(const sp_value *value)
+{
+	return sp_get_span(value);
+}
+
 sp_status sp_fail(sp_diagnostic *diag, const char *format, ...)
 {
 	if (diag) {
@@ -39,7 +62,7 @@ sp_status sp_emit_owned(
 
 yyjson_mut_val *sp_hex(yyjson_mut_doc *doc, const void *data, size_t size)
 {
-	if (size > SP_VALUE_LIMIT / 2)
+	if (size > (SIZE_MAX - 1) / 2)
 		return nullptr;
 	static const char digits[] = "0123456789abcdef";
 	char *hex = static_cast<char *>(sp_allocate(size * 2 + 1));

@@ -2,6 +2,7 @@
 #include "lattice_benchmark.h"
 
 #include <grpcpp/grpcpp.h>
+#include <google/protobuf/unknown_field_set.h>
 
 #include <atomic>
 #include <chrono>
@@ -44,10 +45,14 @@ static em::StreamEntityComponentsResponse make_event(
 	if (alias)
 		entity->mutable_aliases()->set_name(alias);
 	if (position) {
+		entity->set_description("Additional component");
 		auto *point = entity->mutable_location()->mutable_position();
 		point->set_latitude_degrees(0);
 		point->set_longitude_degrees(0);
 		point->mutable_altitude_hae_meters()->set_value(0);
+		auto *line = entity->mutable_geo_shape()->mutable_line();
+		line->add_positions()->set_latitude_degrees(12.5);
+		line->add_positions()->set_latitude_degrees(24.5);
 	}
 	return response;
 }
@@ -75,8 +80,9 @@ public:
 			lattice_benchmark_find(mode_.c_str());
 		const bool oversize = mode_ == "oversize";
 		const bool snapshot = mode_ == "snapshot" || mode_ == "empty" ||
-			mode_ == "components" || oversize ||
-			(benchmark && benchmark->snapshot);
+		                      mode_ == "components" ||
+		                      mode_ == "unknown" || oversize ||
+		                      (benchmark && benchmark->snapshot);
 		const auto remaining = context->deadline() -
 			std::chrono::system_clock::now();
 		const bool custom_components = mode_ == "components";
@@ -118,6 +124,17 @@ public:
 			return run_benchmark(*benchmark, context, *writer);
 		if (mode_ == "empty")
 			return grpc::Status::OK;
+		if (mode_ == "unknown") {
+			auto response = make_event(em::EVENT_TYPE_PREEXISTING,
+				"Training fixture");
+			auto *entity = response.mutable_entity_event()
+			                       ->mutable_entity();
+			entity->GetReflection()
+			        ->MutableUnknownFields(entity)
+			        ->AddVarint(999, 1);
+			return writer->Write(response) ? grpc::Status::OK :
+				grpc::Status::CANCELLED;
+		}
 		if (oversize) {
 			const std::string alias(SP_VALUE_MAX_BYTES + 1u, 'A');
 			std::ofstream(directory_ / "oversize").put('\n');
@@ -125,11 +142,14 @@ public:
 				alias.c_str()), grpc::WriteOptions());
 			return grpc::Status::OK;
 		}
-		if (snapshot)
-			return send_event(*writer, em::EVENT_TYPE_PREEXISTING,
-				"Training fixture", custom_components)
-				? grpc::Status::OK :
-				grpc::Status::CANCELLED;
+		if (snapshot) {
+			auto response = make_event(em::EVENT_TYPE_PREEXISTING,
+				"Training fixture", custom_components);
+			writer->WriteLast(response, grpc::WriteOptions());
+			std::ofstream(directory_ / "snapshot-size")
+				<< response.ByteSizeLong();
+			return grpc::Status::OK;
+		}
 
 		return live(context, writer);
 	}

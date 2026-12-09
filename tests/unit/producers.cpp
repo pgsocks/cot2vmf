@@ -1,8 +1,12 @@
 #include "internal.h"
+#include "plugins/json/json_value.h"
+#include <stream_pipeline/json_plugin.h>
 
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -37,7 +41,7 @@ struct producer_fixture {
 static sp_status publish_u64(
 	sp_event_writer *writer, sp_event_permit permit, uint64_t number)
 {
-	const sp_value *value = sp_make_u64(number);
+	const sp_value *value = sp_make_u64_class(number, 0);
 	if (!value)
 		return SP_ERROR;
 	sp_status result = sp_event_push(writer, permit, &value, 1);
@@ -57,7 +61,7 @@ static const sp_type_descriptor owned_type = {
 static void destroy_owned(void *data)
 {
 	++destroyed_values;
-	sp_deallocate(data);
+	std::free(data);
 }
 
 static void reset_owned(void *)
@@ -140,13 +144,22 @@ static sp_status produce_owned(void *, uint64_t, bool,
 		sp_event_permit permit;
 		if (!sp_event_try_reserve(writer, &permit))
 			return SP_ERROR;
-		void *data = sp_allocate(1);
-		const sp_value *value =
-			sp_make_typed_object(&owned_type, data, destroy_owned);
-		if (!value) {
-			sp_deallocate(data);
+		void *data = std::malloc(1);
+		if (!data)
+			return SP_ERROR;
+		sp_backing *backing =
+		        sp_backing_create_class(data, destroy_owned, 0);
+		if (!backing) {
+			std::free(data);
 			return SP_ERROR;
 		}
+		const sp_type_memory memory = {1, 1};
+		const char payload = 0;
+		const sp_value *value = sp_make_backed_object_class(
+			&owned_type, &memory, &payload, backing, 1);
+		sp_backing_release(backing);
+		if (!value)
+			return SP_ERROR;
 		sp_status status = sp_event_push(writer, permit, &value, 1);
 		sp_value_release(value);
 		if (status != SP_OK)
@@ -157,6 +170,30 @@ static sp_status produce_owned(void *, uint64_t, bool,
 
 static const sp_port output[] = {{"value", "u64", 0}};
 static const sp_port owned_output[] = {{"value", "fixture.owned", 0}};
+static sp_status consume_owned(void *, uint64_t, const sp_value *const *inputs,
+	size_t, sp_emit emit, void *context, sp_diagnostic *)
+{
+	EXPECT_NE(nullptr, inputs[0]);
+	const sp_value *value = sp_make_u64_class(1, 0);
+	sp_status status = emit(context, 0, value);
+	sp_value_release(value);
+	return status;
+}
+
+static sp_status check_owned_release(void *, uint64_t,
+	const sp_value *const *, size_t, sp_emit, void *, sp_diagnostic *)
+{
+	EXPECT_EQ(1u, destroyed_values);
+	return SP_OK;
+}
+
+static const sp_action owned_consumers[] = {
+	{"fixture.consume-owned", "Consume owned", owned_output, 1,
+		output, 1, nullptr, 0, 0, nullptr, nullptr, consume_owned,
+		nullptr},
+	{"fixture.check-release", "Check release", output, 1, nullptr, 0,
+		nullptr, 0, 0, nullptr, nullptr, check_owned_release, nullptr}};
+
 static const sp_producer producers[] = {
 	{{"fixture.batch", "Batch", nullptr, 0, output, 1, nullptr, 0,
 		 SP_SOURCE, nullptr, nullptr, nullptr, nullptr},
@@ -174,7 +211,7 @@ static const sp_producer producers[] = {
 		 nullptr, 0, SP_SOURCE, nullptr, nullptr, nullptr, nullptr},
 		produce_owned, reset_owned}};
 
-static sp_status register_producers(const sp_host_v4 *host)
+static sp_status register_producers_v4(const sp_host_v4 *host)
 {
 	if (!host || host->abi_version != SP_ABI_V4)
 		return SP_ERROR;
@@ -191,14 +228,94 @@ static sp_status register_producers(const sp_host_v4 *host)
 				&memory) != SP_OK)
 			return SP_ERROR;
 	}
+	for (const auto &action : owned_consumers) {
+		if (host->add_action(host->context, &action) != SP_OK ||
+		    host->add_action_memory(host->context, &action, &memory) !=
+		            SP_OK)
+			return SP_ERROR;
+	}
 	return SP_OK;
+}
+
+static sp_status plan_fixture(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *output_types,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *)
+{
+	*memory = {};
+	for (size_t i = 0; i < output_count; ++i)
+		outputs[i] = {true, !strcmp(output_types[i], "fixture.owned")
+		                            ? 1u
+		                            : 0u};
+	return SP_OK;
+}
+
+static sp_status register_producers(const sp_host_v5 *host)
+{
+	const sp_type_memory owned_memory = {1, 1};
+	const sp_action_memory memory = {};
+	static const sp_allocation_class number_class[] = {
+		{sp_value_allocation_size(0), 0, 1}};
+	static const sp_allocation_class owned_classes[] = {
+		{sp_backing_allocation_size(), 0, 1},
+		{sp_backed_object_allocation_size(1), 0, 1}};
+	if (host->add_type(host->context, &owned_type) != SP_OK ||
+	    host->add_type_memory(host->context, &owned_type, &owned_memory) !=
+	            SP_OK ||
+	    host->add_backing_destructor(host->context, destroy_owned) != SP_OK)
+		return SP_ERROR;
+	for (size_t i = 0; i < sizeof(producers) / sizeof(producers[0]); ++i) {
+		const auto *producer = &producers[i];
+		const auto *classes = i == 4 ? owned_classes : number_class;
+		size_t count =
+		        i == 4 ? sizeof(owned_classes) /
+		                         sizeof(owned_classes[0])
+		               : sizeof(number_class) / sizeof(number_class[0]);
+		if (host->add_producer(host->context, producer) != SP_OK ||
+		    host->add_action_memory(host->context, &producer->action,
+		                            &memory) != SP_OK ||
+		    host->add_memory_plan(host->context, &producer->action,
+		                          plan_fixture) != SP_OK ||
+		    host->add_allocation_classes(host->context,
+		                                 &producer->action, classes,
+		                                 count) != SP_OK ||
+		    host->require_class_outputs(host->context,
+		                                &producer->action) != SP_OK ||
+		    host->require_class_allocations(host->context,
+		                                    &producer->action) != SP_OK)
+			return SP_ERROR;
+	}
+	for (const auto &action : owned_consumers) {
+		if (host->add_action(host->context, &action) != SP_OK ||
+		    host->add_action_memory(host->context, &action, &memory) !=
+		            SP_OK ||
+		    host->add_memory_plan(host->context, &action,
+		                          plan_fixture) != SP_OK ||
+		    host->require_class_allocations(host->context, &action) !=
+		            SP_OK)
+			return SP_ERROR;
+		if (action.output_count &&
+		    (host->add_allocation_classes(host->context, &action,
+		                                  number_class, 1) != SP_OK ||
+		     host->require_class_outputs(host->context, &action) !=
+		             SP_OK))
+			return SP_ERROR;
+	}
+	return SP_OK;
+}
+
+TEST(ProducerAbi, RegistersLegacyProducerDescriptors)
+{
+	producer_fixture run;
+	EXPECT_EQ(SP_OK, sp_registry_register_v4(&run.registry,
+		register_producers_v4, &run.diagnostic));
 }
 
 TEST(ProducerAbi, DispatchesAWholeBatchBeforePollingTheNextRoot)
 {
 	producer_fixture run;
 	batch_polls = 0;
-	ASSERT_EQ(SP_OK, sp_registry_register_v4(&run.registry,
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
 		register_producers, &run.diagnostic));
 	ASSERT_EQ(SP_OK, run.compile(R"({
 		"format":"stream-pipeline/1","event_queue_capacity":2,"nodes":[
@@ -228,7 +345,7 @@ TEST(ProducerAbi, ReturnsUnusedPermitsBeforeTheNextBatch)
 {
 	producer_fixture run;
 	released_permits = 0;
-	ASSERT_EQ(SP_OK, sp_registry_register_v4(&run.registry,
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
 		register_producers, &run.diagnostic));
 	ASSERT_EQ(SP_OK, run.compile(R"({
 		"format":"stream-pipeline/1","event_queue_capacity":2,"nodes":[
@@ -244,7 +361,7 @@ TEST(ProducerAbi, RejectsReusingAPermitAndDiscardsTheInvalidBatch)
 {
 	producer_fixture run;
 	saved_permit_rejected = false;
-	ASSERT_EQ(SP_OK, sp_registry_register_v4(&run.registry,
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
 		register_producers, &run.diagnostic));
 	ASSERT_EQ(SP_OK, run.compile(R"({"format":"stream-pipeline/1","nodes":[
 		{"id":"source","action":"fixture.reuse"}]})"))
@@ -269,7 +386,7 @@ TEST(ProducerAbi, RejectsPermitsFromAnotherFlow)
 	producer_fixture first;
 	producer_fixture second;
 	for (auto *run : {&first, &second}) {
-		ASSERT_EQ(SP_OK, sp_registry_register_v4(&run->registry,
+		ASSERT_EQ(SP_OK, sp_registry_register_v5(&run->registry,
 			register_producers, &run->diagnostic));
 		ASSERT_EQ(SP_OK, run->compile(flow)) << run->diagnostic.text;
 		ASSERT_EQ(SP_OK, sp_graph_open(run->graph, &run->diagnostic));
@@ -296,7 +413,7 @@ TEST(ProducerAbi, ReleasesThePendingBatchAtTheRunLimit)
 	producer_fixture run;
 	destroyed_values = 0;
 	reset_calls = 0;
-	ASSERT_EQ(SP_OK, sp_registry_register_v4(&run.registry,
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
 		register_producers, &run.diagnostic));
 	ASSERT_EQ(SP_OK, run.compile(R"({
 		"format":"stream-pipeline/1","event_queue_capacity":2,"nodes":[
@@ -309,9 +426,313 @@ TEST(ProducerAbi, ReleasesThePendingBatchAtTheRunLimit)
 	EXPECT_EQ(1u, reset_calls);
 }
 
+TEST(ProducerAbi, ReleasesValuesAfterTheLastConsumer)
+{
+	producer_fixture run;
+	destroyed_values = 0;
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+		register_producers, &run.diagnostic));
+	ASSERT_EQ(SP_OK, run.compile(R"({
+		"format":"stream-pipeline/1","event_queue_capacity":2,"nodes":[
+		{"id":"source","action":"fixture.owned"},
+		{"id":"consume","action":"fixture.consume-owned",
+		 "inputs":{"value":{"node":"source","output":"value"}}},
+		{"id":"check","action":"fixture.check-release",
+		 "inputs":{"value":{"node":"consume","output":"value"}}}
+		]})")) << run.diagnostic.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diagnostic));
+	sp_pump_event event = {};
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph, nullptr, nullptr,
+		nullptr, &event, &run.diagnostic));
+	EXPECT_FALSE(event.failed);
+}
+
+static unsigned planned_cards;
+
+static sp_status plan_text(sp_settings, const char *const *input_types,
+	const sp_value_bound *inputs, size_t input_count,
+	const char *const *output_types, sp_value_bound *outputs,
+	size_t output_count, sp_action_memory *, sp_diagnostic *)
+{
+	EXPECT_EQ(1u, input_count);
+	EXPECT_EQ(1u, output_count);
+	EXPECT_STREQ("text", input_types[0]);
+	EXPECT_STREQ("text", output_types[0]);
+	EXPECT_TRUE(inputs[0].bounded);
+	EXPECT_EQ(5u, inputs[0].bytes);
+	outputs[0] = inputs[0];
+	++planned_cards;
+	return SP_OK;
+}
+
+static sp_status echo_text(void *, uint64_t, const sp_value *const *inputs,
+	size_t, sp_emit emit, void *context, sp_diagnostic *)
+{
+	sp_span text = sp_get_span(inputs[0]);
+	return sp_emit_owned(emit, context, 0, sp_make_text_class(
+		reinterpret_cast<const char *>(text.data), text.size, 0));
+}
+
+static sp_status register_planned_text(const sp_host_v5 *host)
+{
+	static const sp_port port[] = {{"value", "text", 0}};
+	static const sp_action action = {"fixture.planned-text", "Planned text",
+		port, 1, port, 1, nullptr, 0, 0, nullptr, nullptr,
+		echo_text, nullptr};
+	static const sp_action_memory memory = {};
+	static const sp_allocation_class classes[] = {
+		{SP_ALLOCATION_CLASS_OUTPUT, 0, 1}};
+	if (host->add_action(host->context, &action) != SP_OK ||
+		host->add_action_memory(host->context, &action, &memory) !=
+			SP_OK)
+		return SP_ERROR;
+	return host->add_memory_plan(host->context, &action, plan_text) ==
+	                               SP_OK &&
+	                       host->add_allocation_classes(host->context,
+	                                                    &action, classes,
+	                                                    1) == SP_OK &&
+	                       host->require_class_outputs(host->context,
+	                                                   &action) == SP_OK &&
+	                       host->require_class_allocations(host->context,
+	                                                       &action) == SP_OK
+	               ? SP_OK
+	               : SP_ERROR;
+}
+
+TEST(ProducerAbi, PlansOutputBoundsInDependencyOrder)
+{
+	producer_fixture run;
+	planned_cards = 0;
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+		register_producers, &run.diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+		register_planned_text, &run.diagnostic));
+	ASSERT_EQ(SP_OK, run.compile(R"({
+		"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"entry":{"name":"main","nodes":[
+		{"id":"source","action":"fixture.batch"},
+		{"id":"second","action":"fixture.planned-text",
+		 "inputs":{"value":{"node":"first","output":"value"}}},
+		{"id":"first","action":"fixture.planned-text",
+		 "inputs":{"value":{"type":"text","value":"hello"}}}
+		]}})")) << run.diagnostic.text;
+	EXPECT_EQ(2u, planned_cards);
+}
+
+TEST(ProducerAbi, PropagatesBoundsThroughForwardingCards)
+{
+	producer_fixture run;
+	planned_cards = 0;
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+		register_producers, &run.diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+		register_planned_text, &run.diagnostic));
+	ASSERT_EQ(SP_OK, run.compile(R"({
+		"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"entry":{"name":"main","nodes":[
+		{"id":"source","action":"fixture.batch"},
+		{"id":"constant","action":"core.constant",
+		 "settings":{"type":"text"},"inputs":{"value":{
+		 "type":"text","value":"hello"}}},
+		{"id":"condition","action":"core.condition",
+		 "settings":{"type":"text"},"inputs":{
+		 "test":{"type":"bool","value":true},
+		 "value":{"node":"constant","output":"value"}}},
+		{"id":"fallback","action":"core.fallback",
+		 "settings":{"type":"text"},"inputs":{
+		 "item.0":{"node":"condition","output":"true"},
+		 "item.1":{"node":"condition","output":"false"}}},
+		{"id":"result","action":"fixture.planned-text",
+		 "inputs":{"value":{"node":"fallback","output":"value"}}}
+		]}})")) << run.diagnostic.text;
+	EXPECT_EQ(1u, planned_cards);
+}
+
+static sp_status plan_three_bytes(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *,
+	sp_value_bound *outputs, size_t, sp_action_memory *, sp_diagnostic *)
+{
+	outputs[0] = {true, 3};
+	return SP_OK;
+}
+
+static sp_status produce_long_text(void *, uint64_t, bool,
+	const sp_value *const *, size_t, sp_event_writer *writer,
+	sp_diagnostic *)
+{
+	sp_event_permit permit;
+	if (!sp_event_try_reserve(writer, &permit))
+		return SP_IDLE;
+	const sp_value *value = sp_make_text_class("four", 4, 0);
+	sp_status status = sp_event_push(writer, permit, &value, 1);
+	sp_value_release(value);
+	return status;
+}
+
+static sp_status register_short_text(const sp_host_v5 *host)
+{
+	static const sp_port port[] = {{"value", "text", 0}};
+	static const sp_action action = {"fixture.short-text", "Short text",
+		port, 1, port, 1, nullptr, 0, 0, nullptr, nullptr,
+		echo_text, nullptr};
+	static const sp_producer producer = {
+		{"fixture.short-source", "Short source", nullptr, 0, port, 1,
+			nullptr, 0, SP_SOURCE, nullptr, nullptr, nullptr,
+			nullptr},
+		produce_long_text, nullptr};
+	static const sp_action_memory memory = {};
+	static const sp_allocation_class classes[] = {
+		{sp_value_allocation_size(5), 0, 1}};
+	if (host->add_action(host->context, &action) != SP_OK ||
+		host->add_action_memory(host->context, &action, &memory) !=
+			SP_OK ||
+		host->add_memory_plan(host->context, &action,
+			plan_three_bytes) != SP_OK ||
+		host->add_producer(host->context, &producer) != SP_OK ||
+		host->add_action_memory(host->context, &producer.action,
+			&memory) != SP_OK)
+		return SP_ERROR;
+	if (host->add_memory_plan(host->context, &producer.action,
+	                          plan_three_bytes) != SP_OK ||
+	    host->add_allocation_classes(host->context, &action, classes, 1) !=
+	            SP_OK ||
+	    host->require_class_outputs(host->context, &action) != SP_OK ||
+	    host->require_class_allocations(host->context, &action) != SP_OK ||
+	    host->add_allocation_classes(host->context, &producer.action,
+	                                 classes, 1) != SP_OK)
+		return SP_ERROR;
+	return host->require_class_outputs(host->context, &producer.action) ==
+	                               SP_OK &&
+	                       host->require_class_allocations(
+	                               host->context, &producer.action) == SP_OK
+	               ? SP_OK
+	               : SP_ERROR;
+}
+
+TEST(ProducerAbi, RejectsProducerEventsBeyondTheirPlannedByteBound)
+{
+	producer_fixture run;
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+		register_short_text, &run.diagnostic));
+	ASSERT_EQ(SP_OK, run.compile(R"({
+		"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"entry":{"name":"main","nodes":[
+		{"id":"source","action":"fixture.short-source"}]}})"))
+		<< run.diagnostic.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diagnostic));
+	sp_pump_event event = {};
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph, nullptr, nullptr,
+		nullptr, &event, &run.diagnostic));
+	EXPECT_TRUE(event.failed);
+}
+
+TEST(ProducerAbi, RejectsActionOutputsBeyondTheirPlannedByteBound)
+{
+	producer_fixture run;
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+		register_producers, &run.diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+		register_short_text, &run.diagnostic));
+	ASSERT_EQ(SP_OK, run.compile(R"({
+		"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"entry":{"name":"main","nodes":[
+		{"id":"source","action":"fixture.batch"},
+		{"id":"output","action":"fixture.short-text",
+		 "inputs":{"value":{"type":"text","value":"four"}}}]}})"))
+		<< run.diagnostic.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diagnostic));
+	sp_pump_event event = {};
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph, nullptr, nullptr,
+		nullptr, &event, &run.diagnostic));
+	EXPECT_TRUE(event.failed);
+}
+
+TEST(JsonProducer, NestedViewsKeepTheirSharedDocumentAlive)
+{
+	const char input[] = R"({"a":[{"b":5},null]})";
+	unsigned frees = 0;
+	yyjson_alc allocator = {
+		[](void *, size_t size) { return malloc(size); },
+		[](void *, void *data, size_t, size_t size) {
+			return realloc(data, size);
+		},
+		[](void *context, void *data) {
+			if (data)
+				++*static_cast<unsigned *>(context);
+			free(data);
+		},
+		&frees};
+	yyjson_doc *doc = yyjson_read_opts(const_cast<char *>(input),
+		sizeof(input) - 1, 0, &allocator, nullptr);
+	ASSERT_NE(nullptr, doc);
+	sp_value *root = sp_json_from_doc(doc);
+	ASSERT_NE(nullptr, root);
+	yyjson_doc *other = yyjson_read("0", 1, 0);
+	ASSERT_NE(nullptr, other);
+	EXPECT_EQ(nullptr, sp_json_child(root, yyjson_doc_get_root(other)));
+	yyjson_doc_free(other);
+	yyjson_val *object = yyjson_ptr_get(sp_get_json(root), "/a/0");
+	ASSERT_NE(nullptr, object);
+	sp_value *child = sp_json_child(root, object);
+	ASSERT_NE(nullptr, child);
+	sp_value *leaf = sp_json_child(child, yyjson_obj_get(sp_get_json(child),
+		"b"));
+	ASSERT_NE(nullptr, leaf);
+	EXPECT_EQ(sp_unsafe_get_backing(root, "json"),
+		sp_unsafe_get_backing(leaf, "json"));
+	const unsigned initial_frees = frees;
+	sp_value_release(root);
+	sp_value_release(child);
+	EXPECT_EQ(initial_frees, frees);
+	EXPECT_EQ(5u, yyjson_get_uint(sp_get_json(leaf)));
+	sp_value_release(leaf);
+	EXPECT_GT(frees, initial_frees);
+}
+
+TEST(JsonProducer, ContentBoundCoversMutableDocumentsAndEscaping)
+{
+	yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
+	ASSERT_NE(nullptr, doc);
+	yyjson_mut_val *root = yyjson_mut_obj(doc);
+	ASSERT_NE(nullptr, root);
+	yyjson_mut_doc_set_root(doc, root);
+	const char escaped[] = {'\1', '\2', '\n', '"', '\\'};
+	ASSERT_TRUE(yyjson_mut_obj_add_strn(doc, root, "escaped", escaped,
+		sizeof(escaped)));
+	ASSERT_TRUE(yyjson_mut_obj_add_real(doc, root, "number",
+		std::numeric_limits<double>::max()));
+	sp_value *value = sp_json_from_mut(doc);
+	ASSERT_NE(nullptr, value);
+	size_t content = 0;
+	ASSERT_TRUE(sp_json_content_bound(value, &content));
+	size_t serialized_size = 0;
+	char *serialized = yyjson_val_write(sp_get_json(value), 0,
+		&serialized_size);
+	ASSERT_NE(nullptr, serialized);
+	EXPECT_LE(serialized_size, content * 32u + 32u);
+	free(serialized);
+	sp_value *child = sp_json_child(value,
+		yyjson_obj_get(sp_get_json(value), "escaped"));
+	ASSERT_NE(nullptr, child);
+	size_t child_content = 0;
+	ASSERT_TRUE(sp_json_content_bound(child, &child_content));
+	EXPECT_EQ(content, child_content);
+	EXPECT_LE(yyjson_get_len(sp_get_json(child)), child_content);
+	sp_value_release(value);
+	sp_value_release(child);
+}
+
 TEST(JsonProducer, YieldsAfterABoundedBatchEvenWhenTheQueueHasRoom)
 {
 	producer_fixture run;
+	/* This directly calls the producer without a graph allocation scope.
+	 * Exercise the shared batching logic through the legacy registration.
+	 */
+	sp_registry_destroy(&run.registry);
+	ASSERT_EQ(SP_OK,
+	          sp_registry_init(&run.registry, false, &run.diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v4(&run.registry,
+		sp_json_register_v4, &run.diagnostic));
 	const sp_producer *producer = nullptr;
 	for (size_t i = 0; i < run.registry.count; ++i) {
 		const sp_action *action = run.registry.actions[i];
@@ -373,7 +794,7 @@ TEST(JsonProducer, YieldsAfterABoundedBatchEvenWhenTheQueueHasRoom)
 TEST(ProducerCompiler, RejectsConnectionsAcrossEventDomains)
 {
 	producer_fixture run;
-	ASSERT_EQ(SP_OK, sp_registry_register_v4(&run.registry,
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
 		register_producers, &run.diagnostic));
 	EXPECT_EQ(SP_ERROR, run.compile(R"({
 		"format":"stream-pipeline/1","nodes":[

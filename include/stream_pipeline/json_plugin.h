@@ -7,6 +7,9 @@
 extern "C" {
 #endif
 
+/* Register the JSON value type, actions and producer with an ABI v5 host. */
+sp_status sp_json_register_v5(const sp_host_v5 *host);
+
 /* Register the JSON value type, actions and producer with an ABI v4 host. */
 sp_status sp_json_register_v4(const sp_host_v4 *host);
 

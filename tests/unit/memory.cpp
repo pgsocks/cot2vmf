@@ -1,12 +1,39 @@
 #include "internal.h"
+#include "file.h"
 #include "memory.h"
 
 #include <gtest/gtest.h>
 
+#include <dlfcn.h>
 #include <cstring>
+#include <cstdlib>
+#include <limits>
+#include <thread>
+#include <vector>
+#include <unistd.h>
 
 namespace
 {
+
+TEST(FlowMemory, ReadFileAcceptsMoreThanEightMiB)
+{
+	char path[] = "/tmp/stream-large-file-XXXXXX";
+	int fd = mkstemp(path);
+	ASSERT_GE(fd, 0);
+	constexpr size_t file_size = 8u * 1024u * 1024u + 1u;
+	ASSERT_EQ(0, ftruncate(fd, file_size));
+	ASSERT_EQ(1, pwrite(fd, "x", 1, file_size - 1));
+	ASSERT_EQ(0, close(fd));
+	size_t actual = 0;
+	sp_diagnostic diagnostic = {};
+	char *data = sp_read_file(path, &actual, &diagnostic);
+	unlink(path);
+	ASSERT_NE(nullptr, data) << diagnostic.text;
+	EXPECT_EQ(file_size, actual);
+	EXPECT_EQ('x', data[file_size - 1]);
+	EXPECT_EQ('\0', data[file_size]);
+	free(data);
+}
 
 struct pool_scope {
 	sp_memory_pool *pool;
@@ -47,6 +74,147 @@ TEST(FlowMemory, ExhaustionDoesNotFallBackToTheHostAllocator)
 	const sp_value *standalone = sp_make_u64(78);
 	EXPECT_NE(nullptr, standalone);
 	sp_value_release(standalone);
+}
+
+TEST(FlowMemory, CopiesBytesIntoCallerOwnedStorage)
+{
+	const char input[] = {'a', '\0', 'b'};
+	sp_value *value = sp_make_text(input, sizeof(input));
+	ASSERT_NE(nullptr, value);
+	size_t required = 0;
+	EXPECT_FALSE(sp_copy_span(value, nullptr, 0, &required));
+	EXPECT_EQ(sizeof(input), required);
+	char output[sizeof(input)] = {'x', 'x', 'x'};
+	EXPECT_FALSE(sp_copy_span(value, output, 2, &required));
+	EXPECT_EQ('x', output[0]);
+	EXPECT_TRUE(sp_copy_span(value, output, sizeof(output), &required));
+	sp_span borrowed = sp_unsafe_get_span(value);
+	EXPECT_EQ(sizeof(input), borrowed.size);
+	sp_value_release(value);
+	EXPECT_EQ(0, memcmp(input, output, sizeof(input)));
+	EXPECT_FALSE(sp_copy_span(nullptr, output, sizeof(output), &required));
+	EXPECT_EQ(0u, required);
+	EXPECT_FALSE(sp_copy_span(nullptr, output, sizeof(output), nullptr));
+	sp_value *empty = sp_make_octets(nullptr, 0);
+	ASSERT_NE(nullptr, empty);
+	EXPECT_TRUE(sp_copy_span(empty, nullptr, 0, &required));
+	EXPECT_EQ(0u, required);
+	sp_value_release(empty);
+	sp_value *number = sp_make_u64(7);
+	ASSERT_NE(nullptr, number);
+	EXPECT_FALSE(sp_copy_span(number, output, sizeof(output), &required));
+	sp_value_release(number);
+}
+
+TEST(FlowMemory, CopiesSequenceOutOfThePool)
+{
+	size_t capacity = 0;
+	ASSERT_TRUE(sp_memory_required(1024, 8, &capacity));
+	sp_value *copy = nullptr;
+	{
+		pool_scope scope(capacity);
+		ASSERT_NE(nullptr, scope.pool);
+		sp_value *item = sp_make_text("abc", 3);
+		ASSERT_NE(nullptr, item);
+		const sp_value *items[] = {item, nullptr};
+		sp_value *tuple = sp_internal_make_sequence("tuple", items, 2);
+		ASSERT_NE(nullptr, tuple);
+		copy = sp_value_copy(tuple);
+		ASSERT_NE(nullptr, copy);
+		sp_value_release(tuple);
+		sp_value_release(item);
+	}
+	EXPECT_EQ(2u, sp_get_count(copy));
+	sp_span bytes = sp_get_span(sp_get_item(copy, 0));
+	ASSERT_EQ(3u, bytes.size);
+	EXPECT_EQ(0, memcmp(bytes.data, "abc", 3));
+	EXPECT_EQ(nullptr, sp_get_item(copy, 1));
+	sp_value_release(copy);
+	EXPECT_EQ(nullptr, sp_value_copy(nullptr));
+}
+
+TEST(FlowMemory, PublicSequencesCopyMembersOutOfThePool)
+{
+	sp_value *sequence = nullptr;
+	{
+		pool_scope scope(4096);
+		ASSERT_NE(nullptr, scope.pool);
+		sp_value *item = sp_make_text("abc", 3);
+		ASSERT_NE(nullptr, item);
+		const sp_value *items[] = {item};
+		sequence = sp_make_sequence("text[1]", items, 1);
+		ASSERT_NE(nullptr, sequence);
+		EXPECT_NE(item, sp_get_item(sequence, 0));
+		sp_value_release(item);
+	}
+	sp_span bytes = sp_get_span(sp_get_item(sequence, 0));
+	ASSERT_EQ(3u, bytes.size);
+	EXPECT_EQ(0, memcmp(bytes.data, "abc", 3));
+	sp_value_release(sequence);
+}
+
+static int copied_object_destroys;
+static bool fail_object_copy;
+
+static void destroy_copied_object(void *data)
+{
+	++copied_object_destroys;
+	sp_deallocate(data);
+}
+
+static void *copy_object_data(const void *data)
+{
+	if (fail_object_copy)
+		return nullptr;
+	int *copy = static_cast<int *>(sp_allocate(sizeof(int)));
+	if (copy)
+		*copy = *static_cast<const int *>(data);
+	return copy;
+}
+
+TEST(FlowMemory, CopiesObjectsOnlyWithAnExplicitCopyCallback)
+{
+	const sp_type_descriptor type = {"test.copyable", SP_LITERAL_NONE,
+		nullptr};
+	copied_object_destroys = 0;
+	fail_object_copy = false;
+	sp_value *copy = nullptr;
+	{
+		size_t capacity = 0;
+		ASSERT_TRUE(sp_memory_required(1024, 8, &capacity));
+		pool_scope scope(capacity);
+		ASSERT_NE(nullptr, scope.pool);
+		auto *data = static_cast<int *>(sp_allocate(sizeof(int)));
+		ASSERT_NE(nullptr, data);
+		*data = 42;
+		EXPECT_EQ(nullptr, sp_make_copyable_object(&type, data,
+			destroy_copied_object, nullptr));
+		sp_value *value = sp_make_copyable_object(&type, data,
+			destroy_copied_object, copy_object_data);
+		ASSERT_NE(nullptr, value);
+		fail_object_copy = true;
+		EXPECT_EQ(nullptr, sp_value_copy(value));
+		EXPECT_EQ(0, copied_object_destroys);
+		fail_object_copy = false;
+		copy = sp_value_copy(value);
+		ASSERT_NE(nullptr, copy);
+		sp_value_release(value);
+		EXPECT_EQ(1, copied_object_destroys);
+	}
+	const int *data = static_cast<const int *>(
+		sp_get_object(copy, "test.copyable"));
+	ASSERT_NE(nullptr, data);
+	EXPECT_EQ(42, *data);
+	sp_value_release(copy);
+	EXPECT_EQ(2, copied_object_destroys);
+	auto *uncopyable = static_cast<int *>(sp_allocate(sizeof(int)));
+	ASSERT_NE(nullptr, uncopyable);
+	sp_value *value = sp_make_typed_object(&type, uncopyable,
+		destroy_copied_object);
+	ASSERT_NE(nullptr, value);
+	EXPECT_EQ(nullptr, sp_value_copy(value));
+	sp_value_release(value);
+	EXPECT_EQ(3, copied_object_destroys);
 }
 
 TEST(FlowMemory, ReleasedBlocksCoalesceAndResizePreservesDataOnFailure)
@@ -143,6 +311,861 @@ static sp_status nothing(void *, uint64_t,
 	return SP_OK;
 }
 
+static const sp_action planned_action = {"test.planned", "Planned",
+	nullptr, 0, nullptr, 0, nullptr, 0, 0, nullptr, nullptr, nothing,
+	nullptr};
+
+static sp_status plan_memory(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *, sp_value_bound *,
+	size_t, sp_action_memory *memory, sp_diagnostic *)
+{
+	*memory = {};
+	return SP_OK;
+}
+
+static sp_status register_planned(const sp_host_v5 *host)
+{
+	if (host->abi_version != SP_ABI_V5 ||
+		host->add_action(host->context, &planned_action) != SP_OK)
+		return SP_ERROR;
+	return host->add_memory_plan(host->context, &planned_action,
+		plan_memory);
+}
+
+static sp_status register_duplicate_plan(const sp_host_v5 *host)
+{
+	if (register_planned(host) != SP_OK)
+		return SP_ERROR;
+	return host->add_memory_plan(host->context, &planned_action,
+		plan_memory);
+}
+
+static sp_status register_action_without_memory(const sp_host_v5 *host)
+{
+	return host->add_action(host->context, &planned_action);
+}
+
+TEST(FlowMemory, RegistersAndRollsBackMemoryPlanners)
+{
+	sp_registry registry = {};
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	EXPECT_EQ(SP_ERROR, sp_registry_register_v5(
+		&registry, register_action_without_memory, &diagnostic));
+	EXPECT_EQ(SP_ERROR, sp_registry_register_v5(
+		&registry, register_duplicate_plan, &diagnostic));
+	EXPECT_EQ(nullptr, sp_registry_memory_plan(&registry, &planned_action));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(
+		&registry, register_planned, &diagnostic));
+	EXPECT_EQ(plan_memory,
+		sp_registry_memory_plan(&registry, &planned_action));
+	EXPECT_EQ(SP_ABI_V5,
+		sp_registry_action_abi(&registry, &planned_action));
+	sp_registry_destroy(&registry);
+}
+
+static const sp_type_descriptor inline_type = {
+	"test.inline-value", SP_LITERAL_NONE, nullptr};
+
+static sp_status register_type_without_memory(const sp_host_v5 *host)
+{
+	return host->add_type(host->context, &inline_type);
+}
+
+static sp_status register_inline_type(const sp_host_v5 *host)
+{
+	const sp_type_memory memory = {sizeof(uint64_t), alignof(uint64_t)};
+	if (host->add_type(host->context, &inline_type) != SP_OK)
+		return SP_ERROR;
+	return host->add_type_memory(host->context, &inline_type, &memory);
+}
+
+TEST(FlowMemory, V5TypesRequireRegisteredMemory)
+{
+	sp_registry registry = {};
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	EXPECT_EQ(SP_ERROR, sp_registry_register_v5(
+		&registry, register_type_without_memory, &diagnostic));
+	EXPECT_EQ(nullptr,
+		sp_registry_find_type(&registry, inline_type.name));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(
+		&registry, register_inline_type, &diagnostic));
+	EXPECT_NE(nullptr,
+		sp_registry_type_memory(&registry, inline_type.name));
+	sp_registry_destroy(&registry);
+}
+
+TEST(FlowMemory, InlineObjectsAreAlignedAndCopiedIndependently)
+{
+	const sp_type_memory memory = {sizeof(uint64_t), alignof(max_align_t)};
+	uint64_t original = 42;
+	sp_value *value =
+	        sp_make_inline_object(&inline_type, &memory, &original);
+	ASSERT_NE(nullptr, value);
+	original = 99;
+	const void *data = sp_get_object(value, inline_type.name);
+	ASSERT_NE(nullptr, data);
+	EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(data) % alignof(max_align_t));
+	EXPECT_EQ(42u, *static_cast<const uint64_t *>(data));
+	size_t size = 0;
+	EXPECT_TRUE(sp_value_inline_size(value, &size));
+	EXPECT_EQ(sizeof(original), size);
+	sp_value *copy = sp_value_copy(value);
+	ASSERT_NE(nullptr, copy);
+	sp_value_release(value);
+	data = sp_get_object(copy, inline_type.name);
+	ASSERT_NE(nullptr, data);
+	EXPECT_EQ(42u, *static_cast<const uint64_t *>(data));
+	sp_value_release(copy);
+	EXPECT_EQ(nullptr,
+	          sp_make_inline_object(&inline_type, &memory, nullptr));
+}
+
+TEST(FlowMemory, InlineObjectsUseFixedAllocationClasses)
+{
+	const sp_memory_class_layout classes[] = {
+		{0, 0, sp_value_allocation_size(sizeof(uint64_t)), 1}};
+	sp_memory_pool *pool = sp_memory_pool_create_classes(4096, 1,
+		classes, 1);
+	ASSERT_NE(nullptr, pool);
+	sp_memory_account *account = sp_memory_account_at(pool, 0, 4096);
+	ASSERT_NE(nullptr, account);
+	sp_memory_pool *previous = sp_memory_use(pool);
+	sp_memory_account *old = sp_memory_use_account(account);
+	uint64_t original = 42;
+	const sp_type_memory memory = {sizeof(original), alignof(max_align_t)};
+	const sp_type_memory bad_alignment = {sizeof(original), 3};
+	EXPECT_EQ(nullptr, sp_make_inline_object_class(
+		&inline_type, &bad_alignment, &original, 0));
+	EXPECT_EQ(nullptr, sp_make_inline_object_class(
+		&inline_type, &memory, nullptr, 0));
+	sp_value *first = sp_make_inline_object_class(
+		&inline_type, &memory, &original, 0);
+	ASSERT_NE(nullptr, first);
+	original = 99;
+	const void *data = sp_get_object(first, inline_type.name);
+	ASSERT_NE(nullptr, data);
+	EXPECT_EQ(0u, reinterpret_cast<uintptr_t>(data) % alignof(max_align_t));
+	EXPECT_EQ(42u, *static_cast<const uint64_t *>(data));
+	EXPECT_EQ(nullptr, sp_make_inline_object_class(
+		&inline_type, &memory, &original, 0));
+	sp_value *copy = sp_value_copy(first);
+	ASSERT_NE(nullptr, copy);
+	sp_value_release(first);
+	sp_value *second = sp_make_inline_object_class(
+		&inline_type, &memory, &original, 0);
+	EXPECT_EQ(first, second);
+	sp_value_release(second);
+	sp_memory_use_account(old);
+	sp_memory_use(previous);
+	sp_memory_pool_release(pool);
+	EXPECT_EQ(42u, *static_cast<const uint64_t *>(
+		sp_get_object(copy, inline_type.name)));
+	sp_value_release(copy);
+}
+
+static unsigned backing_destroy_count;
+
+static void destroy_backing(void *data)
+{
+	++backing_destroy_count;
+	free(data);
+}
+
+static void unregistered_backing_destructor(void *)
+{
+}
+
+TEST(FlowMemory, SharedBackingOutlivesEventsUntilLastReference)
+{
+	backing_destroy_count = 0;
+	size_t bytes = 0;
+	ASSERT_TRUE(sp_memory_required(1024, 8, &bytes));
+	const sp_value *survivor = nullptr;
+	{
+		pool_scope scope(bytes);
+		ASSERT_NE(nullptr, scope.pool);
+		auto *object =
+		        static_cast<uint64_t *>(malloc(sizeof(uint64_t)));
+		ASSERT_NE(nullptr, object);
+		*object = 123;
+		sp_backing *backing =
+		        sp_backing_create(object, destroy_backing);
+		ASSERT_NE(nullptr, backing);
+		uint64_t ordinal = 9;
+		const sp_type_memory memory = {sizeof(ordinal),
+		                               alignof(uint64_t)};
+		EXPECT_EQ(nullptr, sp_make_backed_object(
+			&inline_type, &memory, nullptr, backing));
+		EXPECT_EQ(nullptr, sp_make_backed_object(
+			&inline_type, &memory, &ordinal, nullptr));
+		sp_value *first = sp_make_backed_object(
+			&inline_type, &memory, &ordinal, backing);
+		sp_value *second = sp_make_backed_object(
+			&inline_type, &memory, &ordinal, backing);
+		ASSERT_NE(nullptr, first);
+		ASSERT_NE(nullptr, second);
+		EXPECT_EQ(backing,
+			sp_unsafe_get_backing_handle(first, inline_type.name));
+		EXPECT_EQ(nullptr,
+			sp_unsafe_get_backing_handle(first, "wrong.type"));
+		sp_backing_release(backing);
+		EXPECT_EQ(object,
+		          sp_unsafe_get_backing(first, inline_type.name));
+		EXPECT_EQ(nullptr, sp_unsafe_get_backing(first, "wrong.type"));
+		size_t size = 0;
+		EXPECT_TRUE(sp_value_inline_size(first, &size));
+		EXPECT_EQ(sizeof(ordinal), size);
+		EXPECT_EQ(nullptr, sp_value_copy(second));
+		survivor = sp_internal_value_retain(second);
+		ASSERT_NE(nullptr, survivor);
+		sp_value_release(first);
+		sp_value_release(second);
+		EXPECT_EQ(0u, backing_destroy_count);
+	}
+	EXPECT_EQ(123u, *static_cast<const uint64_t *>(
+		sp_unsafe_get_backing(survivor, inline_type.name)));
+	EXPECT_EQ(9u, *static_cast<const uint64_t *>(
+		sp_get_object(survivor, inline_type.name)));
+	sp_value_release(survivor);
+	EXPECT_EQ(1u, backing_destroy_count);
+}
+
+TEST(FlowMemory, BackingAndEventUseFixedAllocationClasses)
+{
+	backing_destroy_count = 0;
+	const sp_memory_class_layout classes[] = {
+		{0, 0, sp_backing_allocation_size(), 1},
+		{0, 1, sp_backed_object_allocation_size(sizeof(uint64_t)), 1}};
+	EXPECT_GT(classes[0].size, 0u);
+	EXPECT_EQ(0u, sp_backed_object_allocation_size(SIZE_MAX));
+	sp_memory_pool *pool = sp_memory_pool_create_classes(4096, 1,
+		classes, 2);
+	ASSERT_NE(nullptr, pool);
+	sp_memory_account *account = sp_memory_account_at(pool, 0, 4096);
+	ASSERT_NE(nullptr, account);
+	sp_backing_lease *lease = sp_backing_lease_create(destroy_backing);
+	ASSERT_NE(nullptr, lease);
+	sp_memory_account_bind_backing_leases(account, &lease, 1);
+	sp_memory_pool *previous = sp_memory_use(pool);
+	sp_memory_account *old = sp_memory_use_account(account);
+	auto *data = static_cast<uint64_t *>(malloc(sizeof(uint64_t)));
+	ASSERT_NE(nullptr, data);
+	*data = 123;
+	EXPECT_EQ(nullptr, sp_backing_create_class(data, destroy_backing, 2));
+	EXPECT_EQ(nullptr, sp_backing_create_class(
+		data, unregistered_backing_destructor, 0));
+	sp_backing *backing = sp_backing_create_class(data, destroy_backing, 0);
+	ASSERT_NE(nullptr, backing);
+	uint64_t ordinal = 9;
+	const sp_type_memory memory = {sizeof(ordinal), alignof(uint64_t)};
+	EXPECT_EQ(nullptr, sp_make_backed_object_class(
+		&inline_type, &memory, &ordinal, backing, 0));
+	sp_value *first = sp_make_backed_object_class(
+		&inline_type, &memory, &ordinal, backing, 1);
+	ASSERT_NE(nullptr, first);
+	EXPECT_EQ(nullptr, sp_make_backed_object_class(
+		&inline_type, &memory, &ordinal, backing, 1));
+	sp_value_release(first);
+	sp_value *second = sp_make_backed_object_class(
+		&inline_type, &memory, &ordinal, backing, 1);
+	EXPECT_EQ(first, second);
+	sp_backing_release(backing);
+	EXPECT_EQ(0u, backing_destroy_count);
+	sp_value_release(second);
+	EXPECT_EQ(1u, backing_destroy_count);
+	sp_memory_use_account(old);
+	sp_memory_use(previous);
+	sp_memory_pool_release(pool);
+	sp_backing_lease_release(lease);
+}
+
+TEST(FlowMemory, ScalarAndOctetValuesUseFixedAllocationClasses)
+{
+	const sp_memory_class_layout classes[] = {
+		{0, 0, sp_value_allocation_size(0), 1},
+		{0, 1, sp_value_allocation_size(5), 1}};
+	EXPECT_GT(classes[0].size, 0u);
+	EXPECT_EQ(0u, sp_value_allocation_size(SIZE_MAX));
+	sp_memory_pool *pool = sp_memory_pool_create_classes(4096, 1,
+		classes, 2);
+	ASSERT_NE(nullptr, pool);
+	sp_memory_account *account = sp_memory_account_at(pool, 0, 4096);
+	ASSERT_NE(nullptr, account);
+	sp_memory_pool *previous = sp_memory_use(pool);
+	sp_memory_account *old = sp_memory_use_account(account);
+	sp_value *value = sp_make_bool_class(true, 0);
+	ASSERT_NE(nullptr, value);
+	EXPECT_TRUE(sp_get_bool(value));
+	EXPECT_EQ(nullptr, sp_make_u64_class(1, 0));
+	sp_value_release(value);
+	value = sp_make_i64_class(-42, 0);
+	ASSERT_NE(nullptr, value);
+	EXPECT_EQ(-42, sp_get_i64(value));
+	sp_value_release(value);
+	value = sp_make_u64_class(UINT64_MAX, 0);
+	ASSERT_NE(nullptr, value);
+	EXPECT_EQ(UINT64_MAX, sp_get_u64(value));
+	sp_value_release(value);
+	EXPECT_EQ(nullptr, sp_make_f64_class(
+		std::numeric_limits<double>::infinity(), 0));
+	value = sp_make_f64_class(1.25, 0);
+	ASSERT_NE(nullptr, value);
+	EXPECT_DOUBLE_EQ(1.25, sp_get_f64(value));
+	sp_value_release(value);
+	const unsigned char input[] = {0, 1, 2, 0};
+	EXPECT_EQ(nullptr, sp_make_octets_class(nullptr, 1, 1));
+	value = sp_make_octets_class(input, sizeof(input), 1);
+	ASSERT_NE(nullptr, value);
+	sp_span span = sp_get_span(value);
+	EXPECT_EQ(sizeof(input), span.size);
+	EXPECT_EQ(0, memcmp(input, span.data, sizeof(input)));
+	sp_value_release(value);
+	EXPECT_EQ(nullptr, sp_make_octets_class(input, 5, 1));
+	const char text[] = {'a', '\0', 'b'};
+	value = sp_make_text_class(text, sizeof(text), 1);
+	ASSERT_NE(nullptr, value);
+	span = sp_get_span(value);
+	EXPECT_EQ(sizeof(text), span.size);
+	EXPECT_EQ(0, memcmp(text, span.data, sizeof(text)));
+	sp_value_release(value);
+	const char invalid[] = {static_cast<char>(0xc0)};
+	EXPECT_EQ(nullptr, sp_make_text_class(invalid, sizeof(invalid), 1));
+	const unsigned char valid_bits = 0x1f;
+	value = sp_make_bits_class(&valid_bits, 5, 1);
+	ASSERT_NE(nullptr, value);
+	EXPECT_EQ(5u, sp_get_bit_count(value));
+	EXPECT_EQ(valid_bits, sp_get_span(value).data[0]);
+	sp_value_release(value);
+	const unsigned char invalid_bits = 0xff;
+	EXPECT_EQ(nullptr, sp_make_bits_class(&invalid_bits, 5, 1));
+	sp_memory_use_account(old);
+	sp_memory_use(previous);
+	sp_memory_pool_release(pool);
+}
+
+TEST(FlowMemory, FixedClassSequencesValidateAndRetainItems)
+{
+	sp_value *first = sp_make_u64(7);
+	sp_value *second = sp_make_u64(9);
+	sp_value *wrong = sp_make_i64(-1);
+	ASSERT_NE(nullptr, first);
+	ASSERT_NE(nullptr, second);
+	ASSERT_NE(nullptr, wrong);
+	const sp_value *items[] = {first, second};
+	const sp_value *wrong_items[] = {first, wrong};
+	const sp_value *missing_items[] = {first, nullptr};
+	const sp_memory_class_layout classes[] = {
+		{0, 0, sp_value_allocation_size(sizeof(items)), 1}};
+	sp_memory_pool *pool = sp_memory_pool_create_classes(4096, 1,
+		classes, 1);
+	ASSERT_NE(nullptr, pool);
+	sp_memory_account *account = sp_memory_account_at(pool, 0, 4096);
+	ASSERT_NE(nullptr, account);
+	sp_memory_pool *previous = sp_memory_use(pool);
+	sp_memory_account *old = sp_memory_use_account(account);
+	EXPECT_EQ(nullptr,
+	          sp_internal_make_sequence_class("u64[1]", items, 2, 0));
+	EXPECT_EQ(nullptr,
+	          sp_internal_make_sequence_class("u64[2]", wrong_items, 2, 0));
+	EXPECT_EQ(nullptr,
+		sp_internal_make_sequence_class("u64[2]", missing_items, 2, 0));
+	EXPECT_EQ(nullptr,
+	          sp_internal_make_sequence_class("u64[2]", nullptr, 2, 0));
+	sp_value *empty =
+	        sp_internal_make_sequence_class("u64[0]", nullptr, 0, 0);
+	ASSERT_NE(nullptr, empty);
+	EXPECT_EQ(0u, sp_get_count(empty));
+	EXPECT_EQ(nullptr,
+	          sp_internal_make_sequence_class("u64[2]", items, 2, 0));
+	sp_value_release(empty);
+	sp_value *array =
+	        sp_internal_make_sequence_class("u64[2]", items, 2, 0);
+	ASSERT_NE(nullptr, array);
+	sp_value_release(first);
+	sp_value_release(second);
+	EXPECT_EQ(2u, sp_get_count(array));
+	EXPECT_EQ(7u, sp_get_u64(sp_get_item(array, 0)));
+	EXPECT_EQ(9u, sp_get_u64(sp_get_item(array, 1)));
+	sp_value_release(array);
+	sp_value_release(wrong);
+	sp_memory_use_account(old);
+	sp_memory_use(previous);
+	sp_memory_pool_release(pool);
+}
+
+TEST(FlowMemory, ClassSequenceCopiesMembersAndRejectsBacking)
+{
+	sp_value *text = sp_make_text("abc", 3);
+	ASSERT_NE(nullptr, text);
+	const sp_value *inner_items[] = {text};
+	sp_value *inner = sp_make_sequence("text[1]", inner_items, 1);
+	ASSERT_NE(nullptr, inner);
+	const sp_value *items[] = {inner};
+	void *data = std::malloc(1);
+	ASSERT_NE(nullptr, data);
+	sp_backing *backing = sp_backing_create(data, destroy_backing);
+	ASSERT_NE(nullptr, backing);
+	const sp_type_memory memory = {sizeof(uint64_t), alignof(uint64_t)};
+	const uint64_t payload = 42;
+	sp_value *backed =
+	        sp_make_backed_object(&inline_type, &memory, &payload, backing);
+	ASSERT_NE(nullptr, backed);
+	sp_backing_release(backing);
+	const sp_memory_class_layout classes[] = {
+		{0, 0, sp_value_allocation_size(sizeof(sp_value *)), 2},
+		{0, 1, sp_value_allocation_size(4), 1},
+		{0, 2, sizeof(sp_value *), 2}};
+	sp_memory_pool *pool =
+	        sp_memory_pool_create_classes(4096, 1, classes, 3);
+	ASSERT_NE(nullptr, pool);
+	sp_memory_account *account = sp_memory_account_at(pool, 0, 4096);
+	ASSERT_NE(nullptr, account);
+	sp_memory_account_require_classes(account);
+	sp_memory_pool *previous = sp_memory_use(pool);
+	sp_memory_account *old = sp_memory_use_account(account);
+	const sp_value *unsupported[] = {backed};
+	EXPECT_EQ(nullptr, sp_make_sequence_class_copy("tuple", unsupported, 1,
+		0, 1, 2));
+	sp_value *copy = sp_make_sequence_class_copy("text[1][1]", items, 1,
+		0, 1, 2);
+	ASSERT_NE(nullptr, copy);
+	EXPECT_NE(inner, sp_get_item(copy, 0));
+	EXPECT_NE(sp_get_item(inner, 0), sp_get_item(sp_get_item(copy, 0), 0));
+	EXPECT_EQ(nullptr, sp_make_sequence_class_copy("text[1][1]", items, 1,
+		0, 1, 2));
+	sp_value_release(inner);
+	sp_value_release(text);
+	sp_span span = sp_get_span(sp_get_item(sp_get_item(copy, 0), 0));
+	ASSERT_EQ(3u, span.size);
+	EXPECT_EQ(0, memcmp(span.data, "abc", 3));
+	sp_value_release(copy);
+	sp_value_release(backed);
+	sp_memory_use_account(old);
+	sp_memory_use(previous);
+	sp_memory_pool_release(pool);
+}
+
+TEST(FlowMemory, FailedBackingCreationRetainsCallerOwnership)
+{
+	backing_destroy_count = 0;
+	int data = 1;
+	EXPECT_EQ(nullptr, sp_backing_create(nullptr, destroy_backing));
+	EXPECT_EQ(nullptr, sp_backing_create(&data, nullptr));
+	sp_backing_release(nullptr);
+	EXPECT_EQ(nullptr, sp_backing_retain(nullptr));
+	size_t bytes = 0;
+	EXPECT_FALSE(sp_backing_memory_required(SIZE_MAX, &bytes));
+	EXPECT_TRUE(sp_backing_memory_required(1, &bytes));
+	EXPECT_GT(bytes, 0u);
+	{
+		pool_scope scope(bytes);
+		void *block = sp_allocate(1);
+		ASSERT_NE(nullptr, block);
+		EXPECT_EQ(nullptr, sp_backing_create(&data, destroy_backing));
+		sp_deallocate(block);
+	}
+	EXPECT_EQ(0u, backing_destroy_count);
+}
+
+TEST(FlowMemory, ForeignValuesAreCopiedIntoTheCurrentPool)
+{
+	const sp_type_memory memory = {sizeof(uint64_t), alignof(uint64_t)};
+	uint64_t payload = 42;
+	sp_value *foreign = sp_make_inline_object(&inline_type, &memory,
+		&payload);
+	ASSERT_NE(nullptr, foreign);
+	EXPECT_EQ(nullptr, sp_value_copy_to_current_pool(foreign));
+	size_t bytes = 0;
+	ASSERT_TRUE(sp_memory_required(1024, 8, &bytes));
+	{
+		pool_scope scope(bytes);
+		const sp_value *copy = sp_value_copy_to_current_pool(foreign);
+		ASSERT_NE(nullptr, copy);
+		EXPECT_NE(foreign, copy);
+		EXPECT_TRUE(sp_memory_owns_current(copy));
+		EXPECT_EQ(42u, *static_cast<const uint64_t *>(
+			sp_get_object(copy, inline_type.name)));
+		const sp_value *retained = sp_value_copy_to_current_pool(copy);
+		EXPECT_EQ(copy, retained);
+		sp_value_release(copy);
+		sp_value_release(retained);
+	}
+	sp_value_release(foreign);
+}
+
+TEST(FlowMemory, ForeignBackingIsDelegatedIntoCurrentPool)
+{
+	backing_destroy_count = 0;
+	auto *external = static_cast<uint64_t *>(malloc(sizeof(uint64_t)));
+	ASSERT_NE(nullptr, external);
+	*external = 123;
+	sp_backing *backing = sp_backing_create(external, destroy_backing);
+	ASSERT_NE(nullptr, backing);
+	size_t bytes = 0;
+	ASSERT_TRUE(sp_memory_required(1024, 8, &bytes));
+	{
+		pool_scope scope(bytes);
+		uint64_t payload = 9;
+		const sp_type_memory memory = {sizeof(payload),
+		                               alignof(uint64_t)};
+		sp_value *event = sp_make_backed_object(&inline_type, &memory,
+			&payload, backing);
+		ASSERT_NE(nullptr, event);
+		const sp_value *copy = sp_value_copy_to_current_pool(event);
+		ASSERT_NE(nullptr, copy);
+		EXPECT_NE(event, copy);
+		sp_backing *delegate = sp_unsafe_get_backing_handle(
+			copy, inline_type.name);
+		ASSERT_NE(nullptr, delegate);
+		EXPECT_NE(backing, delegate);
+		EXPECT_TRUE(sp_memory_owns_current(delegate));
+		EXPECT_EQ(external,
+		          sp_unsafe_get_backing(copy, inline_type.name));
+		sp_value_release(event);
+		sp_backing_release(backing);
+		EXPECT_EQ(0u, backing_destroy_count);
+		sp_value_release(copy);
+		EXPECT_EQ(1u, backing_destroy_count);
+	}
+	EXPECT_EQ(1u, backing_destroy_count);
+}
+
+TEST(FlowMemory, DelegatedBackingKeepsOriginalPoolAlive)
+{
+	backing_destroy_count = 0;
+	size_t bytes = 0;
+	ASSERT_TRUE(sp_memory_required(1024, 8, &bytes));
+	sp_memory_pool *first_pool = sp_memory_pool_create(bytes);
+	sp_memory_pool *second_pool = sp_memory_pool_create(bytes);
+	ASSERT_NE(nullptr, first_pool);
+	ASSERT_NE(nullptr, second_pool);
+	sp_memory_pool *previous = sp_memory_use(first_pool);
+	auto *data = static_cast<uint64_t *>(malloc(sizeof(uint64_t)));
+	ASSERT_NE(nullptr, data);
+	*data = 77;
+	sp_backing *backing = sp_backing_create(data, destroy_backing);
+	ASSERT_NE(nullptr, backing);
+	uint64_t payload = 3;
+	const sp_type_memory memory = {sizeof(payload), alignof(uint64_t)};
+	sp_value *event = sp_make_backed_object(&inline_type, &memory,
+		&payload, backing);
+	ASSERT_NE(nullptr, event);
+	sp_memory_use(second_pool);
+	const sp_value *copy = sp_value_copy_to_current_pool(event);
+	ASSERT_NE(nullptr, copy);
+	EXPECT_TRUE(sp_memory_owns_current(copy));
+	EXPECT_TRUE(sp_memory_owns_current(sp_unsafe_get_backing_handle(
+		copy, inline_type.name)));
+	sp_value_release(event);
+	sp_backing_release(backing);
+	sp_memory_pool_release(first_pool);
+	EXPECT_EQ(0u, backing_destroy_count);
+	EXPECT_EQ(77u, *static_cast<const uint64_t *>(
+		sp_unsafe_get_backing(copy, inline_type.name)));
+	sp_value_release(copy);
+	EXPECT_EQ(1u, backing_destroy_count);
+	sp_memory_use(previous);
+	sp_memory_pool_release(second_pool);
+}
+
+TEST(FlowMemory, DelegatedBackingKeepsDestructorModuleLoaded)
+{
+	void *module = dlopen(TYPE_MODULE, RTLD_NOW | RTLD_LOCAL);
+	ASSERT_NE(nullptr, module);
+	auto destroy = reinterpret_cast<void (*)(void *)>(
+		dlsym(module, "fixture_destroy_backing"));
+	ASSERT_NE(nullptr, destroy);
+	int destroyed = 0;
+	sp_backing *backing = sp_backing_create(&destroyed, destroy);
+	ASSERT_NE(nullptr, backing);
+	uint64_t payload = 7;
+	const sp_type_memory memory = {sizeof(payload), alignof(uint64_t)};
+	sp_value *event = sp_make_backed_object(&inline_type, &memory,
+		&payload, backing);
+	ASSERT_NE(nullptr, event);
+	size_t bytes = 0;
+	ASSERT_TRUE(sp_memory_required(1024, 8, &bytes));
+	{
+		pool_scope scope(bytes);
+		ASSERT_NE(nullptr, scope.pool);
+		const sp_value *copy = sp_value_copy_to_current_pool(event);
+		ASSERT_NE(nullptr, copy);
+		sp_value_release(event);
+		sp_backing_release(backing);
+		ASSERT_EQ(0, dlclose(module));
+		void *loaded = dlopen(TYPE_MODULE, RTLD_NOW | RTLD_NOLOAD);
+		ASSERT_NE(nullptr, loaded);
+		dlclose(loaded);
+		EXPECT_EQ(0, destroyed);
+		sp_value_release(copy);
+		EXPECT_EQ(1, destroyed);
+		loaded = dlopen(TYPE_MODULE, RTLD_NOW | RTLD_NOLOAD);
+		ASSERT_NE(nullptr, loaded);
+		dlclose(loaded);
+	}
+	void *loaded = dlopen(TYPE_MODULE, RTLD_NOW | RTLD_NOLOAD);
+	EXPECT_EQ(nullptr, loaded);
+	if (loaded)
+		dlclose(loaded);
+}
+
+TEST(FlowMemory, ConcurrentFinalBackingReleasesDeferModuleUnloading)
+{
+	void *module = dlopen(TYPE_MODULE, RTLD_NOW | RTLD_LOCAL);
+	ASSERT_NE(nullptr, module);
+	auto destroy = reinterpret_cast<void (*)(void *)>(
+		dlsym(module, "fixture_destroy_backing"));
+	ASSERT_NE(nullptr, destroy);
+	sp_memory_pool *pool = sp_memory_pool_create_accounts(8192, 1);
+	ASSERT_NE(nullptr, pool);
+	sp_memory_account *account = sp_memory_account_at(pool, 0, 8192);
+	ASSERT_NE(nullptr, account);
+	sp_memory_pool *previous = sp_memory_use(pool);
+	sp_memory_account *old = sp_memory_use_account(account);
+	constexpr size_t count = 8;
+	int destroyed[count] = {};
+	sp_backing *backings[count] = {};
+	for (size_t i = 0; i < count; ++i) {
+		sp_backing_lease *lease = sp_backing_lease_create(destroy);
+		ASSERT_NE(nullptr, lease);
+		sp_memory_account_bind_backing_leases(account, &lease, 1);
+		backings[i] = sp_backing_create(&destroyed[i], destroy);
+		ASSERT_NE(nullptr, backings[i]);
+		sp_backing_lease_release(lease);
+	}
+	sp_memory_account_bind_backing_leases(account, nullptr, 0);
+	sp_memory_use_account(old);
+	sp_memory_use(previous);
+	ASSERT_EQ(0, dlclose(module));
+	std::vector<std::thread> threads;
+	for (sp_backing *backing : backings) {
+		threads.emplace_back([pool, backing] {
+			sp_memory_pool *old_pool = sp_memory_use(pool);
+			sp_backing_release(backing);
+			sp_memory_use(old_pool);
+		});
+	}
+	for (auto &thread : threads)
+		thread.join();
+	for (int result : destroyed)
+		EXPECT_EQ(1, result);
+	void *loaded = dlopen(TYPE_MODULE, RTLD_NOW | RTLD_NOLOAD);
+	ASSERT_NE(nullptr, loaded);
+	dlclose(loaded);
+	sp_memory_pool_release(pool);
+	loaded = dlopen(TYPE_MODULE, RTLD_NOW | RTLD_NOLOAD);
+	EXPECT_EQ(nullptr, loaded);
+	if (loaded)
+		dlclose(loaded);
+}
+
+TEST(FlowMemory, RegisteredDestructorLeasePinsModuleUntilLastBacking)
+{
+	void *module = dlopen(TYPE_MODULE, RTLD_NOW | RTLD_LOCAL);
+	ASSERT_NE(nullptr, module);
+	auto destroy = reinterpret_cast<void (*)(void *)>(
+		dlsym(module, "fixture_destroy_backing"));
+	ASSERT_NE(nullptr, destroy);
+	sp_backing_lease *lease = sp_backing_lease_create(destroy);
+	ASSERT_NE(nullptr, lease);
+	sp_memory_pool *pool = sp_memory_pool_create_accounts(4096, 1);
+	ASSERT_NE(nullptr, pool);
+	sp_memory_account *account = sp_memory_account_at(pool, 0, 4096);
+	ASSERT_NE(nullptr, account);
+	sp_memory_account_bind_backing_leases(account, &lease, 1);
+	sp_memory_pool *previous = sp_memory_use(pool);
+	sp_memory_account *old = sp_memory_use_account(account);
+	int first_destroyed = 0;
+	int second_destroyed = 0;
+	sp_backing *first = sp_backing_create(&first_destroyed, destroy);
+	sp_backing *second = sp_backing_create(&second_destroyed, destroy);
+	ASSERT_NE(nullptr, first);
+	ASSERT_NE(nullptr, second);
+	ASSERT_EQ(0, dlclose(module));
+	sp_backing_release(first);
+	EXPECT_EQ(1, first_destroyed);
+	void *loaded = dlopen(TYPE_MODULE, RTLD_NOW | RTLD_NOLOAD);
+	ASSERT_NE(nullptr, loaded);
+	dlclose(loaded);
+	sp_memory_account_bind_backing_leases(account, nullptr, 0);
+	sp_memory_use_account(old);
+	sp_memory_use(previous);
+	sp_memory_pool_release(pool);
+	sp_backing_lease_release(lease);
+	loaded = dlopen(TYPE_MODULE, RTLD_NOW | RTLD_NOLOAD);
+	ASSERT_NE(nullptr, loaded);
+	dlclose(loaded);
+	sp_backing_release(second);
+	EXPECT_EQ(1, second_destroyed);
+	loaded = dlopen(TYPE_MODULE, RTLD_NOW | RTLD_NOLOAD);
+	EXPECT_EQ(nullptr, loaded);
+	if (loaded)
+		dlclose(loaded);
+}
+
+TEST(FlowMemory, FailedBackingRehomeReleasesItsDelegate)
+{
+	backing_destroy_count = 0;
+	auto *data = static_cast<uint64_t *>(malloc(sizeof(uint64_t)));
+	ASSERT_NE(nullptr, data);
+	sp_backing *backing = sp_backing_create(data, destroy_backing);
+	ASSERT_NE(nullptr, backing);
+	uint64_t payload = 7;
+	const sp_type_memory memory = {sizeof(payload), alignof(uint64_t)};
+	sp_value *event = sp_make_backed_object(&inline_type, &memory,
+		&payload, backing);
+	ASSERT_NE(nullptr, event);
+	size_t capacity = 0;
+	ASSERT_TRUE(sp_memory_reservation(sp_backing_allocation_size(), 1,
+		&capacity));
+	{
+		pool_scope scope(capacity);
+		ASSERT_NE(nullptr, scope.pool);
+		EXPECT_EQ(nullptr, sp_value_copy_to_current_pool(event));
+	}
+	sp_value_release(event);
+	sp_backing_release(backing);
+	EXPECT_EQ(1u, backing_destroy_count);
+}
+
+TEST(FlowMemory, ForeignBackedEventCanUseCurrentPoolBacking)
+{
+	backing_destroy_count = 0;
+	size_t bytes = 0;
+	ASSERT_TRUE(sp_memory_required(1024, 8, &bytes));
+	{
+		pool_scope scope(bytes);
+		auto *data = static_cast<uint64_t *>(malloc(sizeof(uint64_t)));
+		ASSERT_NE(nullptr, data);
+		*data = 123;
+		sp_backing *backing = sp_backing_create(data, destroy_backing);
+		ASSERT_NE(nullptr, backing);
+		uint64_t payload = 9;
+		const sp_type_memory memory = {sizeof(payload),
+		                               alignof(uint64_t)};
+		sp_memory_pool *pool = sp_memory_use(nullptr);
+		sp_value *foreign = sp_make_backed_object(&inline_type, &memory,
+			&payload, backing);
+		sp_memory_use(pool);
+		ASSERT_NE(nullptr, foreign);
+		const sp_value *copy = sp_value_copy_to_current_pool(foreign);
+		ASSERT_NE(nullptr, copy);
+		EXPECT_NE(foreign, copy);
+		EXPECT_TRUE(sp_memory_owns_current(copy));
+		EXPECT_EQ(data, sp_unsafe_get_backing(copy, inline_type.name));
+		sp_value_release(foreign);
+		sp_backing_release(backing);
+		EXPECT_EQ(0u, backing_destroy_count);
+		sp_value_release(copy);
+		EXPECT_EQ(1u, backing_destroy_count);
+	}
+}
+
+TEST(FlowMemory, DatagramPlannerReportsProtocolLimit)
+{
+	sp_registry registry = {};
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	size_t checked = 0;
+	for (size_t i = 0; i < registry.count; ++i) {
+		const sp_action *action = registry.actions[i];
+		if (strcmp(action->name, "udp.receive") &&
+			strcmp(action->name, "multicast.receive"))
+			continue;
+		sp_plan_memory plan =
+		        sp_registry_memory_plan(&registry, action);
+		ASSERT_NE(nullptr, plan);
+		sp_value_bound output = {};
+		sp_action_memory memory = {};
+		ASSERT_EQ(SP_OK, plan({}, nullptr, nullptr, 0, nullptr,
+			&output, 1, &memory, &diagnostic));
+		EXPECT_TRUE(output.bounded);
+		EXPECT_EQ(65507u, output.bytes);
+		EXPECT_EQ(0u, memory.persistent_bytes);
+		size_t count = 0;
+		const sp_allocation_class *classes =
+		        sp_registry_allocation_classes(&registry, action,
+		                                       &count);
+		ASSERT_EQ(2u, count);
+		ASSERT_NE(nullptr, classes);
+		EXPECT_EQ(1u, classes[0].persistent_count);
+		EXPECT_EQ(SP_ALLOCATION_CLASS_OUTPUT, classes[1].size);
+		EXPECT_EQ(1u, classes[1].per_event_count);
+		EXPECT_TRUE(sp_registry_class_outputs(&registry, action));
+		EXPECT_TRUE(sp_registry_class_allocations(&registry, action));
+		++checked;
+	}
+	EXPECT_EQ(2u, checked);
+	sp_registry_destroy(&registry);
+}
+
+TEST(FlowMemory, DatagramSourcesReserveProtocolSizedClasses)
+{
+	static const char *const projects[] = {
+		R"({"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"event_queue_capacity":1,"entry":{"name":"main","nodes":[
+		{"id":"source","action":"udp.receive",
+		 "settings":{"address":"127.0.0.1","port":12345}}]}})",
+		R"({"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"event_queue_capacity":1,"entry":{"name":"main","nodes":[
+		{"id":"source","action":"multicast.receive",
+		 "settings":{"group":"239.1.2.3","port":12345}}]}})"};
+	sp_registry registry = {};
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	for (const char *project : projects) {
+		sp_graph *graph = nullptr;
+		ASSERT_EQ(SP_OK, sp_compile(&registry, project, strlen(project),
+			&graph, &diagnostic)) << diagnostic.text;
+		EXPECT_LT(sp_graph_memory_bytes(graph), 1024u * 1024u);
+		sp_graph_destroy(graph);
+	}
+	sp_registry_destroy(&registry);
+}
+
+TEST(FlowMemory, IoSinksReserveBoundedClasses)
+{
+	static const char *const projects[] = {
+		R"({"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"event_queue_capacity":1,"entry":{"name":"main","nodes":[
+		{"id":"source","action":"udp.receive",
+		 "settings":{"address":"127.0.0.1","port":12345}},
+		{"id":"sink","action":"udp.send",
+		 "settings":{"address":"127.0.0.1","port":12346},
+		 "inputs":{"data":{"node":"source","output":"data"}}}]}})",
+		R"({"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"event_queue_capacity":1,"entry":{"name":"main","nodes":[
+		{"id":"source","action":"udp.receive",
+		 "settings":{"address":"127.0.0.1","port":12345}},
+		{"id":"sink","action":"file.write",
+		 "settings":{"path":"/tmp/stream-pipeline-test"},
+		 "inputs":{"data":{"node":"source","output":"data"}}}]}})"};
+	sp_registry registry = {};
+	sp_diagnostic diagnostic = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
+	size_t checked = 0;
+	for (size_t i = 0; i < registry.count; ++i) {
+		const sp_action *action = registry.actions[i];
+		if (strcmp(action->name, "udp.send") &&
+			strcmp(action->name, "file.write"))
+			continue;
+		EXPECT_NE(nullptr, sp_registry_memory_plan(&registry, action));
+		EXPECT_TRUE(sp_registry_class_allocations(&registry, action));
+		++checked;
+	}
+	EXPECT_EQ(2u, checked);
+	for (const char *project : projects) {
+		sp_graph *graph = nullptr;
+		ASSERT_EQ(SP_OK, sp_compile(&registry, project, strlen(project),
+			&graph, &diagnostic)) << diagnostic.text;
+		EXPECT_LT(sp_graph_memory_bytes(graph), 1024u * 1024u);
+		sp_graph_destroy(graph);
+	}
+	sp_registry_destroy(&registry);
+}
+
 static sp_status add_unbounded(const sp_host_v3 *host)
 {
 	static const sp_action action = {"test.unbounded", "Unbounded",
@@ -151,7 +1174,19 @@ static sp_status add_unbounded(const sp_host_v3 *host)
 	return host->add_action(host->context, &action);
 }
 
-static sp_status add_oversized(const sp_host_v4 *host)
+static sp_status plan_oversized(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *,
+	sp_value_bound *outputs, size_t count, sp_action_memory *memory,
+	sp_diagnostic *)
+{
+	if (count != 1)
+		return SP_ERROR;
+	*memory = {};
+	outputs[0] = {true, SIZE_MAX};
+	return SP_OK;
+}
+
+static sp_status add_oversized(const sp_host_v5 *host)
 {
 	static const sp_port output = {
 		"value", "text[1048576][1048576][1048576]", 0};
@@ -159,9 +1194,17 @@ static sp_status add_oversized(const sp_host_v4 *host)
 		nullptr, 0, &output, 1, nullptr, 0, 0, before_open, nullptr,
 		nothing, nullptr};
 	static const sp_action_memory memory = {};
-	if (host->add_action(host->context, &action) != SP_OK)
+	static const sp_allocation_class classes[] = {
+		{SP_ALLOCATION_CLASS_OUTPUT, 0, 1}};
+	if (host->add_action(host->context, &action) != SP_OK ||
+	    host->add_action_memory(host->context, &action, &memory) != SP_OK ||
+	    host->add_memory_plan(host->context, &action, plan_oversized) !=
+	            SP_OK ||
+	    host->add_allocation_classes(host->context, &action, classes, 1) !=
+	            SP_OK ||
+	    host->require_class_outputs(host->context, &action) != SP_OK)
 		return SP_ERROR;
-	return host->add_action_memory(host->context, &action, &memory);
+	return host->require_class_allocations(host->context, &action);
 }
 
 TEST(FlowMemory, CompileRejectsMissingBoundsBeforePrepare)
@@ -177,12 +1220,12 @@ TEST(FlowMemory, CompileRejectsMissingBoundsBeforePrepare)
 		"records":{},"pipelines":{},
 		"entry":{"name":"run","nodes":[
 			{"id":"input","action":"file.read",
-			 "settings":{"path":"/unopened"}},
+			 "settings":{"path":"/unopened","max_bytes":1}},
 			{"id":"bad","action":"test.unbounded"}
 		]}
 	})"));
 	EXPECT_NE(nullptr, strstr(program.diag.text,
-		"requires v4 memory bounds")) << program.diag.text;
+		"requires a v5 finite memory plan")) << program.diag.text;
 	EXPECT_EQ(0u, prepares);
 }
 
@@ -191,7 +1234,7 @@ TEST(FlowMemory, CompileRejectsExactShapeOverflowBeforePrepare)
 	program_scope program;
 	ASSERT_EQ(SP_OK, sp_registry_init(
 				 &program.registry, false, &program.diag));
-	ASSERT_EQ(SP_OK, sp_registry_register_v4(
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(
 		&program.registry, add_oversized, &program.diag));
 	prepares = 0;
 	EXPECT_EQ(SP_ERROR, program.compile(R"({
@@ -199,12 +1242,12 @@ TEST(FlowMemory, CompileRejectsExactShapeOverflowBeforePrepare)
 		"records":{},"pipelines":{},
 		"entry":{"name":"run","nodes":[
 			{"id":"input","action":"file.read",
-			 "settings":{"path":"/unopened"}},
+			 "settings":{"path":"/unopened","max_bytes":1}},
 			{"id":"huge","action":"test.oversized"}
 		]}
 	})"));
 	EXPECT_NE(nullptr, strstr(program.diag.text,
-		"output memory exceeds limits")) << program.diag.text;
+		"allocation class exceeds limits")) << program.diag.text;
 	EXPECT_EQ(0u, prepares);
 }
 
@@ -233,7 +1276,7 @@ TEST(FlowMemory, CompileRejectsUnboundedRecursiveTupleArguments)
 		}},
 		"entry":{"name":"run","nodes":[
 			{"id":"input","action":"file.read",
-			 "settings":{"path":"/unopened"}}
+			 "settings":{"path":"/unopened","max_bytes":1}}
 		]}
 	})"));
 	EXPECT_NE(nullptr, strstr(program.diag.text,
@@ -244,7 +1287,7 @@ TEST(FlowMemory, CompileRejectsUnboundedRecursiveTupleArguments)
 static sp_status prepare_probe(void **state, sp_settings,
 	const sp_value *const *, size_t, sp_diagnostic *)
 {
-	*state = sp_allocate_zeroed(1, 1);
+	*state = sp_allocate_class(0, 1);
 	return *state ? SP_OK : SP_ERROR;
 }
 
@@ -268,7 +1311,7 @@ static sp_status probe_poll(void *state, uint64_t, bool,
 	sp_event_permit permit;
 	if (!sp_event_try_reserve(writer, &permit))
 		return SP_IDLE;
-	const sp_value *value = sp_make_u64(42);
+	const sp_value *value = sp_make_u64_class(42, 1);
 	if (!value)
 		return SP_ERROR;
 	sp_status status = sp_event_push(writer, permit, &value, 1);
@@ -276,7 +1319,19 @@ static sp_status probe_poll(void *state, uint64_t, bool,
 	return status == SP_OK ? SP_END : status;
 }
 
-static sp_status add_probe(const sp_host_v4 *host)
+static sp_status plan_probe(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *,
+	sp_value_bound *outputs, size_t count, sp_action_memory *memory,
+	sp_diagnostic *)
+{
+	if (count != 1)
+		return SP_ERROR;
+	*memory = {};
+	outputs[0] = {true, 0};
+	return SP_OK;
+}
+
+static sp_status add_probe(const sp_host_v5 *host)
 {
 	static const sp_port output = {"value", "u64", 0};
 	static const sp_producer probe = {
@@ -284,11 +1339,25 @@ static sp_status add_probe(const sp_host_v4 *host)
 			SP_SOURCE, prepare_probe, probe_open, nullptr,
 			sp_deallocate},
 		probe_poll, nullptr};
+	static const sp_allocation_class classes[] = {
+		{1, 1, 0}, {sp_value_allocation_size(0), 0, 1}};
 	sp_action_memory memory = {};
 	if (!sp_memory_required(1, 1, &memory.persistent_bytes) ||
 		host->add_producer(host->context, &probe) != SP_OK)
 		return SP_ERROR;
-	return host->add_action_memory(host->context, &probe.action, &memory);
+	return host->add_action_memory(host->context, &probe.action, &memory) ==
+	                               SP_OK &&
+	                       host->add_memory_plan(host->context,
+	                                             &probe.action,
+	                                             plan_probe) == SP_OK &&
+	                       host->add_allocation_classes(
+	                               host->context, &probe.action, classes,
+	                               2) == SP_OK &&
+	                       host->require_class_outputs(
+	                               host->context, &probe.action) == SP_OK
+	               ? host->require_class_allocations(host->context,
+	                                                 &probe.action)
+	               : SP_ERROR;
 }
 
 TEST(FlowMemory, OpenAndDispatchUseTheCompiledPool)
@@ -296,7 +1365,7 @@ TEST(FlowMemory, OpenAndDispatchUseTheCompiledPool)
 	program_scope program;
 	ASSERT_EQ(SP_OK, sp_registry_init(
 		&program.registry, false, &program.diag));
-	ASSERT_EQ(SP_OK, sp_registry_register_v4(
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(
 		&program.registry, add_probe, &program.diag));
 	ASSERT_EQ(SP_OK, program.compile(R"({
 		"format":"stream-pipeline/3",
@@ -325,7 +1394,7 @@ TEST(FlowMemory, PublicQueryReportsTheCompiledReservation)
 	program_scope program;
 	ASSERT_EQ(SP_OK, sp_registry_init(
 		&program.registry, false, &program.diag));
-	ASSERT_EQ(SP_OK, sp_registry_register_v4(
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(
 		&program.registry, add_probe, &program.diag));
 	ASSERT_EQ(SP_OK, program.compile(project)) << program.diag.text;
 	size_t bytes = sp_graph_memory_bytes(program.graph);

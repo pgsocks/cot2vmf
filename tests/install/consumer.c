@@ -33,7 +33,7 @@ static sp_status produce(void *state, uint64_t id,
 	if (turn > 3)
 		return SP_END;
 	const char *message = messages[turn - 2];
-	sp_value *value = sp_make_text(message, strlen(message));
+	sp_value *value = sp_make_text_class(message, strlen(message), 0);
 	if (!value)
 		return SP_ERROR;
 	sp_status status = emit(context, 0, value);
@@ -75,12 +75,59 @@ static const sp_action late_producer = {
 	SP_SOURCE, prepare, NULL, produce, free
 };
 
-static sp_status register_actions(const sp_host_v3 *host)
+static sp_status source_plan(sp_settings settings, const char *const *inputs,
+	const sp_value_bound *input_bounds, size_t input_count,
+	const char *const *outputs, sp_value_bound *output_bounds,
+	size_t output_count, sp_action_memory *memory, sp_diagnostic *diag)
 {
-	if (host->abi_version != SP_ABI_V3 ||
-		host->add_action(host->context, &producer) != SP_OK)
+	(void)settings;
+	(void)inputs;
+	(void)input_bounds;
+	(void)outputs;
+	(void)diag;
+	if (input_count || output_count != 1 || !output_bounds || !memory)
 		return SP_ERROR;
-	return host->add_action(host->context, &consumer);
+	*memory = (sp_action_memory){0};
+	output_bounds[0] = (sp_value_bound){.bounded = true, .bytes = 11};
+	return SP_OK;
+}
+
+static sp_status sink_plan(sp_settings settings, const char *const *inputs,
+	const sp_value_bound *input_bounds, size_t input_count,
+	const char *const *outputs, sp_value_bound *output_bounds,
+	size_t output_count, sp_action_memory *memory, sp_diagnostic *diag)
+{
+	(void)settings; (void)inputs; (void)input_bounds; (void)input_count;
+	(void)outputs; (void)output_bounds; (void)diag;
+	if (output_count || !memory)
+		return SP_ERROR;
+	*memory = (sp_action_memory){0};
+	return SP_OK;
+}
+
+static sp_status register_actions(const sp_host_v5 *host)
+{
+	static const sp_action_memory consumer_memory = {0};
+	static const sp_allocation_class producer_classes[] = {
+		{SP_ALLOCATION_CLASS_OUTPUT, 0, 1}};
+	if (host->abi_version != SP_ABI_V5 ||
+	    host->add_action(host->context, &producer) != SP_OK ||
+	    host->add_memory_plan(host->context, &producer, source_plan) !=
+	            SP_OK ||
+	    host->add_allocation_classes(host->context, &producer,
+	                                 producer_classes, 1) != SP_OK ||
+	    host->require_class_outputs(host->context, &producer) != SP_OK ||
+	    host->require_class_allocations(host->context, &producer) != SP_OK)
+		return SP_ERROR;
+	return host->add_action(host->context, &consumer) == SP_OK &&
+	                       host->add_action_memory(host->context, &consumer,
+	                                               &consumer_memory) ==
+	                               SP_OK &&
+	                       host->add_memory_plan(host->context, &consumer,
+	                                             sink_plan) == SP_OK
+	               ? host->require_class_allocations(host->context,
+	                                                 &consumer)
+	               : SP_ERROR;
 }
 
 static sp_status register_late(const sp_host_v3 *host)
@@ -134,8 +181,9 @@ int main(int argc, char **argv)
 	sp_runtime_destroy(linked);
 	linked = NULL;
 	CHECK(sp_runtime_create(false, &runtime, &diag) == SP_OK);
-	CHECK(sp_runtime_register(runtime, register_actions, &diag) == SP_OK);
-	CHECK(sp_runtime_register(runtime, register_actions, &diag) ==
+	CHECK(sp_runtime_register_v5(runtime, register_actions, &diag) ==
+	      SP_OK);
+	CHECK(sp_runtime_register_v5(runtime, register_actions, &diag) ==
 		SP_ERROR);
 	CHECK(sp_runtime_load_module(runtime, argv[1], &diag) == SP_OK);
 	if (argc == 3)
@@ -155,8 +203,8 @@ int main(int argc, char **argv)
 	CHECK(sp_flow_memory_bytes(flow) == memory_bytes);
 	if (argc == 3) {
 		CHECK(sp_flow_compile(runtime, legacy_json,
-			sizeof(legacy_json) - 1, &legacy, &diag) == SP_OK);
-		CHECK(sp_flow_open(legacy, &diag) == SP_OK);
+			sizeof(legacy_json) - 1, &legacy, &diag) == SP_ERROR);
+		CHECK(!legacy);
 	}
 	sp_runtime_destroy(runtime);
 	runtime = NULL;
@@ -172,13 +220,6 @@ int main(int argc, char **argv)
 	CHECK(received == 2);
 	sp_flow_destroy(flow);
 	flow = NULL;
-	if (legacy) {
-		CHECK(sp_flow_pump(legacy, NULL, NULL, NULL, &event, &diag) ==
-			SP_PUMP_EVENT);
-		CHECK(event.id == 1 && !event.failed);
-		CHECK(sp_flow_pump(legacy, NULL, NULL, NULL, &event, &diag) ==
-			SP_PUMP_END);
-	}
 	result = 0;
 
 done:

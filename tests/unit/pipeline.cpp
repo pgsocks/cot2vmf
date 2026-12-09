@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "file.h"
+#include "memory.h"
 
 #include <gtest/gtest.h>
 
@@ -23,6 +24,9 @@ struct item {
 };
 
 vector<item> samples;
+vector<uint64_t> indexes;
+bool literal_value_in_pool;
+bool literal_metadata_in_pool;
 unsigned opened;
 unsigned destroyed;
 unsigned chunk_polls;
@@ -49,10 +53,11 @@ sp_status source(void *, uint64_t id, const sp_value *const *, size_t,
 		return SP_END;
 	const char *value = id == 2 ? "invalid" : "17";
 	if (sp_emit_owned(emit, context, 0,
-		    sp_make_text(value, strlen(value))) != SP_OK)
+		    sp_make_text_class(value, strlen(value), 0)) != SP_OK)
 		return SP_ERROR;
 	if (id == 3)
-		return sp_emit_owned(emit, context, 1, sp_make_text("yes", 3));
+		return sp_emit_owned(emit, context, 1,
+		                     sp_make_text_class("yes", 3, 1));
 	return SP_OK;
 }
 
@@ -74,10 +79,16 @@ sp_status record_source(void *, uint64_t id, const sp_value *const *,
 	if (!number)
 		return SP_ERROR;
 	*number = 42;
-	sp_value *value =
-		sp_make_typed_object(&record_type, number, destroy_record);
-	if (!value)
+	sp_backing *backing =
+	        sp_backing_create_class(number, destroy_record, 0);
+	if (!backing) {
 		free(number);
+		return SP_ERROR;
+	}
+	const sp_type_memory memory = {sizeof(*number), alignof(uint64_t)};
+	sp_value *value = sp_make_backed_object_class(&record_type, &memory,
+		number, backing, 1);
+	sp_backing_release(backing);
 	return sp_emit_owned(emit, context, 0, value);
 }
 
@@ -98,7 +109,23 @@ sp_status on_open(void *, sp_diagnostic *)
 sp_status sample(void *, uint64_t id, const sp_value *const *in, size_t,
 	sp_emit, void *, sp_diagnostic *)
 {
-	samples.push_back({id, sp_value_retain(in[0])});
+	samples.push_back({id, sp_internal_value_retain(in[0])});
+	return SP_OK;
+}
+
+sp_status sample_index(void *, uint64_t, const sp_value *const *in, size_t,
+	sp_emit, void *, sp_diagnostic *)
+{
+	indexes.push_back(sp_get_u64(in[0]));
+	return SP_OK;
+}
+
+sp_status sample_literal_pool(void *, uint64_t, const sp_value *const *in,
+	size_t, sp_emit, void *, sp_diagnostic *)
+{
+	literal_value_in_pool = sp_memory_owns_current(in[0]);
+	literal_metadata_in_pool = sp_memory_owns_current(
+		sp_unsafe_get_backing(in[0], sp_value_type(in[0])));
 	return SP_OK;
 }
 
@@ -110,7 +137,9 @@ struct chunk_state {
 sp_status prepare_chunks(void **state, sp_settings, const sp_value *const *,
 	size_t, sp_diagnostic *)
 {
-	*state = calloc(1, sizeof(chunk_state));
+	*state = sp_allocate_class(0, sizeof(chunk_state));
+	if (*state)
+		memset(*state, 0, sizeof(chunk_state));
 	return *state ? SP_OK : SP_ERROR;
 }
 
@@ -125,17 +154,22 @@ sp_status poll_chunks(void *state, uint64_t, const sp_value *const *, size_t,
 	if (++buffer->used < sizeof(buffer->data))
 		return SP_IDLE;
 	return sp_emit_owned(emit, context, 0,
-		sp_make_text(buffer->data, buffer->used));
+		sp_make_text_class(buffer->data, buffer->used, 1));
 }
 
 const sp_port source_ports[] = {{"out", "text", 0}, {"optional", "text", 0}};
 const sp_port record_ports[] = {{"out", "test.record", 0}};
 const sp_port probe_ports[] = {{"in", "any", SP_OPTIONAL}};
+const sp_port index_ports[] = {{"in", "u64", 0}};
 const sp_action fixture[] = {
 	{"test.source", "Source", nullptr, 0, source_ports, 2, nullptr, 0,
 		SP_SOURCE, nullptr, on_open, source, nullptr},
 	{"test.probe", "Probe", probe_ports, 1, nullptr, 0, nullptr, 0, 0,
 		nullptr, nullptr, sample, nullptr},
+	{"test.index", "Index probe", index_ports, 1, nullptr, 0, nullptr, 0,
+		0, nullptr, nullptr, sample_index, nullptr},
+	{"test.literal-pool", "Literal pool probe", probe_ports, 1, nullptr, 0,
+		nullptr, 0, 0, nullptr, nullptr, sample_literal_pool, nullptr},
 	{"test.record-source", "Record source", nullptr, 0, record_ports,
 		1, nullptr, 0, SP_SOURCE, nullptr, nullptr, record_source,
 		nullptr},
@@ -144,7 +178,69 @@ const sp_action fixture[] = {
 		nullptr},
 	{"test.chunks", "Chunked source", nullptr, 0, source_ports, 1,
 		nullptr, 0, SP_SOURCE, prepare_chunks, nullptr, poll_chunks,
-		free}};
+		sp_deallocate}};
+
+static sp_status plan_fixture(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *output_types,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *diag)
+{
+	*memory = {};
+	if (output_count && !strcmp(output_types[0], "test.record"))
+		outputs[0] = {true, sizeof(uint64_t), false, 0};
+	else if (output_count) {
+		outputs[0] = {true, output_count == 2 ? 7u : 2u, false, 0};
+		if (output_count == 2)
+			outputs[1] = {true, 3, false, 0};
+		if (output_count == 1 &&
+		    !sp_memory_required(sizeof(chunk_state), 1,
+		                        &memory->persistent_bytes))
+			return sp_fail(diag, "chunk state bound overflow");
+	}
+	return SP_OK;
+}
+
+static sp_status register_fixtures(const sp_host_v5 *host)
+{
+	static const sp_type_memory record_memory = {
+		sizeof(uint64_t), alignof(uint64_t)};
+	static const sp_allocation_class source_classes[] = {
+		{SP_ALLOCATION_CLASS_OUTPUT_AT(0), 0, 1},
+		{SP_ALLOCATION_CLASS_OUTPUT_AT(1), 0, 1}};
+	static const sp_allocation_class record_classes[] = {
+		{sp_backing_allocation_size(), 0, 1},
+		{sp_backed_object_allocation_size(sizeof(uint64_t)), 0, 1}};
+	static const sp_allocation_class chunk_classes[] = {
+	        {sizeof(chunk_state), 1, 0},
+	        {SP_ALLOCATION_CLASS_OUTPUT, 0, 1}};
+	if (host->add_type(host->context, &record_type) != SP_OK ||
+	    host->add_type_memory(host->context, &record_type,
+	                          &record_memory) != SP_OK ||
+	    host->add_backing_destructor(host->context, destroy_record) !=
+	            SP_OK)
+		return SP_ERROR;
+	for (size_t i = 0; i < SP_COUNT(fixture); ++i) {
+		const sp_action *action = fixture + i;
+		if (host->add_action(host->context, action) != SP_OK ||
+		    host->add_memory_plan(host->context, action,
+		                          plan_fixture) != SP_OK ||
+		    host->require_class_allocations(host->context, action) !=
+		            SP_OK)
+			return SP_ERROR;
+		const sp_allocation_class *classes = i == 0 ? source_classes
+		                                     : (i == 4 || i == 5)
+		                                             ? record_classes
+		                                     : i == 6 ? chunk_classes
+		                                              : nullptr;
+		if (classes &&
+		    (host->add_allocation_classes(host->context, action,
+		                                  classes, 2) != SP_OK ||
+		     host->require_class_outputs(host->context, action) !=
+		             SP_OK))
+			return SP_ERROR;
+	}
+	return SP_OK;
+}
 
 struct Graph {
 	sp_registry registry = {};
@@ -154,12 +250,14 @@ struct Graph {
 	Graph()
 	{
 		EXPECT_EQ(SP_OK, sp_registry_init(&registry, true, &diag));
-		registry.types[registry.type_count++] = &record_type;
-		for (const auto &action : fixture)
-			registry.actions[registry.count++] = &action;
+		EXPECT_EQ(SP_OK, sp_registry_register_v5(&registry,
+			register_fixtures, &diag));
 		opened = 0;
 		destroyed = 0;
 		chunk_polls = 0;
+		indexes.clear();
+		literal_value_in_pool = false;
+		literal_metadata_in_pool = false;
 	}
 	~Graph()
 	{
@@ -282,12 +380,9 @@ TEST(Registry, ResolvesOpaqueTypesFromAbiV2Modules)
 		{"id":"probe","action":"test.probe",
 		 "inputs":{"in":{"node":"source","output":"value"}}}
 	]})";
-	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
-	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
-	ASSERT_EQ(1u, samples.size());
-	const auto *number = static_cast<const sp_value *>(
-		sp_get_object(samples[0].value, "fixture.legacy"));
-	EXPECT_EQ(17u, sp_get_u64(number));
+	EXPECT_EQ(SP_ERROR, run.compile(flow));
+	EXPECT_NE(nullptr, std::strstr(run.diag.text,
+		"requires a v5 finite memory plan"));
 }
 
 TEST(Registry, ExposesConcreteVmfFieldPorts)
@@ -716,7 +811,7 @@ TEST(Events, StagesTheFileSourceAtOpen)
 	ASSERT_EQ(SP_OK, sp_write_file(file.path, "before", 6, &run.diag));
 	string flow = R"({"format":"stream-pipeline/1","nodes":[
 		{"id":"source","action":"file.read","settings":{"path":")" +
-		string(file.path) + R"("}},
+		string(file.path) + R"(","max_bytes":6}},
 		{"id":"probe","action":"test.probe",
 		 "inputs":{"in":{"node":"source","output":"data"}}}
 	]})";
@@ -729,6 +824,36 @@ TEST(Events, StagesTheFileSourceAtOpen)
 	EXPECT_EQ("before", text(samples[0].value));
 }
 
+TEST(Events, PublishesLargeStagedFileWithoutAnotherPoolAllocation)
+{
+	TemporaryFile file;
+	int fd = mkstemp(file.path);
+	ASSERT_GE(fd, 0);
+	ASSERT_EQ(0, close(fd));
+	Graph run;
+	string payload(1024u * 1024u + 17u, 'x');
+	ASSERT_EQ(SP_OK, sp_write_file(file.path, payload.data(),
+	                               payload.size(), &run.diag));
+	string flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"file.read","settings":{"path":")" +
+		string(file.path) + R"(","max_bytes":)" +
+		std::to_string(payload.size()) + R"(}},
+		{"id":"probe","action":"test.probe",
+		 "inputs":{"in":{"node":"source","output":"data"}}}]})";
+	ASSERT_EQ(SP_OK, run.compile(flow.c_str())) << run.diag.text;
+	EXPECT_LT(sp_graph_memory_bytes(run.graph), 4u * payload.size());
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	size_t open_allocations = sp_graph_live_allocations(run.graph);
+	ASSERT_EQ(0, unlink(file.path));
+	sp_pump_event event = {};
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph, nullptr, nullptr,
+	                                       nullptr, &event, &run.diag));
+	EXPECT_FALSE(event.failed);
+	EXPECT_EQ(open_allocations, sp_graph_live_allocations(run.graph));
+	ASSERT_EQ(1u, samples.size());
+	EXPECT_EQ(payload, text(samples[0].value));
+}
+
 TEST(Events, DeliversTheStagedFileReadErrorAsOneEvent)
 {
 	TemporaryFile file;
@@ -739,7 +864,7 @@ TEST(Events, DeliversTheStagedFileReadErrorAsOneEvent)
 	Graph run;
 	string flow = R"({"format":"stream-pipeline/1","nodes":[
 		{"id":"source","action":"file.read","settings":{"path":")" +
-		string(file.path) + R"("}}]})";
+		string(file.path) + R"(","max_bytes":5}}]})";
 	ASSERT_EQ(SP_OK, run.compile(flow.c_str())) << run.diag.text;
 	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
 	ASSERT_EQ(SP_OK, sp_write_file(file.path, "later", 5, &run.diag));
@@ -756,6 +881,174 @@ TEST(Events, DeliversTheStagedFileReadErrorAsOneEvent)
 	EXPECT_NE(string::npos, error.find(file.path));
 	EXPECT_EQ(SP_PUMP_END, sp_graph_pump(run.graph, nullptr, report,
 			  &error, &event, &run.diag));
+}
+
+TEST(Events, FileReadRequiresAndEnforcesConfiguredLimit)
+{
+	TemporaryFile file;
+	int fd = mkstemp(file.path);
+	ASSERT_GE(fd, 0);
+	ASSERT_EQ(0, close(fd));
+	Graph missing;
+	string prefix = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"file.read","settings":{"path":")" +
+		string(file.path);
+	EXPECT_EQ(SP_ERROR, missing.compile((prefix + R"("}}]})").c_str()));
+	Graph limited;
+	ASSERT_EQ(SP_OK, sp_write_file(file.path, "12345", 5, &limited.diag));
+	ASSERT_EQ(SP_OK,
+	          limited.compile((prefix + R"(","max_bytes":4}}]})").c_str()))
+	        << limited.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(limited.graph, &limited.diag));
+	string error;
+	auto report = [](void *user, const sp_outcome *outcome) {
+		if (!strcmp(outcome->status, "error"))
+			*static_cast<string *>(user) = outcome->diagnostic;
+	};
+	sp_pump_event event = {};
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(limited.graph, nullptr, report,
+		&error, &event, &limited.diag));
+	EXPECT_TRUE(event.failed);
+	EXPECT_NE(string::npos, error.find("max_bytes"));
+}
+
+TEST(Events, FileReadAcceptsExplicitLimitAboveEightMiB)
+{
+	TemporaryFile file;
+	int fd = mkstemp(file.path);
+	ASSERT_GE(fd, 0);
+	ASSERT_EQ(0, close(fd));
+	const string data(8u * 1024u * 1024u + 1u, 'x');
+	Graph run;
+	ASSERT_EQ(SP_OK, sp_write_file(file.path, data.data(), data.size(),
+	                               &run.diag));
+	string flow = R"({"format":"stream-pipeline/1","event_queue_capacity":1,
+		"nodes":[{"id":"source","action":"file.read",
+		"settings":{"path":")" +
+		string(file.path) + R"(","max_bytes":)" +
+		std::to_string(data.size()) +
+		R"(}},{"id":"probe","action":"test.probe","inputs":{
+		"in":{"node":"source","output":"data"}}}]})";
+	ASSERT_EQ(SP_OK, run.compile(flow.c_str())) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_run(run.graph, 0, nullptr, nullptr, nullptr,
+		&run.diag)) << run.diag.text;
+	ASSERT_EQ(1u, samples.size());
+	EXPECT_EQ(data, text(samples[0].value));
+}
+
+TEST(Events, JsonArrayV5BatchesWithSmallAndLargeQueues)
+{
+	TemporaryFile file;
+	int fd = mkstemp(file.path);
+	ASSERT_GE(fd, 0);
+	ASSERT_EQ(0, close(fd));
+	const string json = "[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]";
+	sp_diagnostic diag = {};
+	ASSERT_EQ(SP_OK,
+	          sp_write_file(file.path, json.data(), json.size(), &diag));
+	for (unsigned capacity : {1u, 32u}) {
+		Graph run;
+		string flow =
+			R"({"format":"stream-pipeline/1",)"
+			R"("event_queue_capacity":)" +
+			std::to_string(capacity) +
+			R"(,"nodes":[
+			{"id":"source","action":"file.read",
+			"settings":{"path":")" +
+			string(file.path) + R"(","max_bytes":)" +
+			std::to_string(json.size()) +
+			R"(}}, {"id":"text","action":"core.cast",
+			"settings":{"type":"text"},
+			"inputs":{"value":{"node":"source","output":"data"}}},
+			{"id":"parse","action":"json.parse",
+			"inputs":{"text":{"node":"text","output":"value"}}},
+			{"id":"items","action":"json.array-items",
+			"inputs":{"value":{"node":"parse","output":"value"}}},
+			{"id":"probe","action":"test.index",
+			"inputs":{"in":{"node":"items","output":"index"}}}
+			]})";
+		ASSERT_EQ(SP_OK, run.compile(flow.c_str())) << run.diag.text;
+		ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag))
+		        << run.diag.text;
+		ASSERT_EQ(SP_OK, sp_graph_run(run.graph, 0, nullptr, nullptr,
+		                              nullptr, &run.diag))
+		        << run.diag.text;
+		ASSERT_EQ(18u, indexes.size());
+		for (uint64_t index = 0; index < indexes.size(); ++index)
+			EXPECT_EQ(index, indexes[index]);
+	}
+}
+
+TEST(Events, JsonSerializationEnforcesExplicitByteLimit)
+{
+	TemporaryFile file;
+	int fd = mkstemp(file.path);
+	ASSERT_GE(fd, 0);
+	ASSERT_EQ(0, close(fd));
+	Graph run;
+	ASSERT_EQ(SP_OK, sp_write_file(file.path, "[1,2]", 5, &run.diag));
+	string flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"file.read","settings":{"path":")" +
+		string(file.path) + R"(","max_bytes":5}},
+		{"id":"text","action":"core.cast","settings":{"type":"text"},
+		 "inputs":{"value":{"node":"source","output":"data"}}},
+		{"id":"parse","action":"json.parse",
+		 "inputs":{"text":{"node":"text","output":"value"}}},
+		{"id":"serialize","action":"json.serialize",
+		 "settings":{"max_bytes":2},
+		 "inputs":{"value":{"node":"parse","output":"value"}}}]})";
+	ASSERT_EQ(SP_OK, run.compile(flow.c_str())) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	string error;
+	auto report = [](void *user, const sp_outcome *outcome) {
+		if (!strcmp(outcome->status, "error"))
+			*static_cast<string *>(user) = outcome->diagnostic;
+	};
+	sp_pump_event event = {};
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph, nullptr, report,
+		&error, &event, &run.diag));
+	EXPECT_TRUE(event.failed);
+	EXPECT_NE(string::npos, error.find("max_bytes"));
+}
+
+TEST(Events, VmfFieldLiteralAndMetadataResideInFlowPool)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"test.source"},
+		{"id":"probe","action":"test.literal-pool","inputs":{"in":{
+		 "type":"field","value":{"key":"reading","occurrence":[1],
+		 "type":"u64","value":42}}}}]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	sp_pump_event event = {};
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph, nullptr, nullptr,
+	                                       nullptr, &event, &run.diag))
+	        << run.diag.text;
+	EXPECT_FALSE(event.failed);
+	EXPECT_TRUE(literal_value_in_pool);
+	EXPECT_TRUE(literal_metadata_in_pool);
+}
+
+TEST(Events, VmfPayloadLiteralAndMetadataResideInFlowPool)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"test.source"},
+		{"id":"probe","action":"test.literal-pool","inputs":{"in":{
+		 "type":"payload","value":{"fields":[{"type":"field","value":{
+		 "key":"reading","occurrence":[1],"type":"u64",
+		 "value":42}}]}}}}]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	sp_pump_event event = {};
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph, nullptr, nullptr,
+	                                       nullptr, &event, &run.diag))
+	        << run.diag.text;
+	EXPECT_FALSE(event.failed);
+	EXPECT_TRUE(literal_value_in_pool);
+	EXPECT_TRUE(literal_metadata_in_pool);
 }
 
 TEST(Compiler, MaterializesExactBitsAndIntegerArraysAtStartup)
@@ -836,6 +1129,20 @@ TEST(Values, ReservedObjectTypeLeavesOwnershipWithCaller)
 	EXPECT_EQ(0u, calls);
 }
 
+TEST(Values, ByteValuesCanExceedThePreviousLimit)
+{
+	std::string data(SP_VALUE_MAX_BYTES + 1u, 'x');
+	sp_value *text = sp_make_text(data.data(), data.size());
+	ASSERT_NE(nullptr, text);
+	EXPECT_EQ(data.size(), sp_get_span(text).size);
+	sp_value_release(text);
+	sp_value *octets = sp_make_octets(data.data(), data.size());
+	ASSERT_NE(nullptr, octets);
+	EXPECT_EQ(data.size(), sp_get_span(octets).size);
+	sp_value_release(octets);
+	EXPECT_EQ(nullptr, sp_make_octets(data.data(), SIZE_MAX));
+}
+
 TEST(Values, FixedListsRequireExactLengthsAndMemberTypes)
 {
 	const sp_value *value = sp_make_u64(27);
@@ -851,7 +1158,8 @@ TEST(Values, FixedListsRequireExactLengthsAndMemberTypes)
 	const sp_value *nested_items[] = {list};
 	sp_value *nested = sp_make_sequence("u64[2][1]", nested_items, 1);
 	ASSERT_NE(nullptr, nested);
-	EXPECT_EQ(list, sp_get_item(nested, 0));
+	EXPECT_NE(list, sp_get_item(nested, 0));
+	EXPECT_EQ(27u, sp_get_u64(sp_get_item(sp_get_item(nested, 0), 0)));
 	sp_value_release(nested);
 	sp_value_release(list);
 	sp_value_release(value);

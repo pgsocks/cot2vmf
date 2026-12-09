@@ -1,6 +1,7 @@
 #include "internal.h"
 #include "io_plugin.h"
 #include "json_value.h"
+#include "memory.h"
 #include "tak_plugin.h"
 #include "vmf_plugin.h"
 #include "xml_plugin.h"
@@ -41,6 +42,42 @@ const sp_action_memory *sp_registry_action_memory(
 	size_t i = action_index(registry, action);
 	return i < registry->count && registry->has_action_memory[i] ?
 		registry->action_memory + i : nullptr;
+}
+
+sp_plan_memory sp_registry_memory_plan(
+	const sp_registry *registry, const sp_action *action)
+{
+	size_t i = action_index(registry, action);
+	return i < registry->count ? registry->memory_plans[i] : nullptr;
+}
+
+const sp_allocation_class *sp_registry_allocation_classes(
+	const sp_registry *registry, const sp_action *action, size_t *count)
+{
+	size_t i = action_index(registry, action);
+	*count = i < registry->count ? registry->allocation_class_count[i] : 0;
+	return *count ? registry->allocation_classes[i] : nullptr;
+}
+
+bool sp_registry_class_outputs(const sp_registry *registry,
+	const sp_action *action)
+{
+	size_t i = action_index(registry, action);
+	return i < registry->count && registry->class_outputs[i];
+}
+
+bool sp_registry_class_allocations(const sp_registry *registry,
+	const sp_action *action)
+{
+	size_t i = action_index(registry, action);
+	return i < registry->count && registry->class_allocations[i];
+}
+
+unsigned sp_registry_action_abi(
+	const sp_registry *registry, const sp_action *action)
+{
+	size_t i = action_index(registry, action);
+	return i < registry->count ? registry->action_abi[i] : 0;
 }
 
 const sp_type_memory *sp_registry_type_memory(
@@ -145,6 +182,12 @@ static sp_status record_action(sp_registry *registry, const sp_action *action,
 	registry->actions[index] = action;
 	registry->producers[index] = producer;
 	registry->has_action_memory[index] = false;
+	registry->memory_plans[index] = nullptr;
+	registry->allocation_classes[index] = nullptr;
+	registry->allocation_class_count[index] = 0;
+	registry->class_outputs[index] = false;
+	registry->class_allocations[index] = false;
+	registry->action_abi[index] = SP_ABI_V3;
 	return SP_OK;
 }
 
@@ -184,6 +227,101 @@ static sp_status add_action_memory(void *context, const sp_action *action,
 	}
 	registry->action_memory[i] = *memory;
 	registry->has_action_memory[i] = true;
+	return SP_OK;
+}
+
+static sp_status add_memory_plan(void *context, const sp_action *action,
+	sp_plan_memory plan)
+{
+	auto *transaction = static_cast<registration *>(context);
+	sp_registry *registry = transaction->registry;
+	size_t i = action_index(registry, action);
+	if (transaction->failed || !plan || i == registry->count ||
+		i < transaction->first_action || registry->memory_plans[i]) {
+		transaction->failed = true;
+		return SP_ERROR;
+	}
+	registry->memory_plans[i] = plan;
+	return SP_OK;
+}
+
+static sp_status add_allocation_classes(void *context, const sp_action *action,
+	const sp_allocation_class *classes, size_t count)
+{
+	auto *transaction = static_cast<registration *>(context);
+	sp_registry *registry = transaction->registry;
+	size_t i = action_index(registry, action);
+	if (transaction->failed || !classes || !count ||
+		count > SP_ALLOCATION_CLASS_LIMIT || i == registry->count ||
+		i < transaction->first_action ||
+		registry->allocation_class_count[i]) {
+		transaction->failed = true;
+		return SP_ERROR;
+	}
+	for (size_t j = 0; j < count; ++j) {
+		if (!classes[j].size || (!classes[j].persistent_count &&
+			!classes[j].per_event_count)) {
+			transaction->failed = true;
+			return SP_ERROR;
+		}
+	}
+	registry->allocation_classes[i] = classes;
+	registry->allocation_class_count[i] = count;
+	return SP_OK;
+}
+
+static sp_status require_class_outputs(void *context, const sp_action *action)
+{
+	auto *transaction = static_cast<registration *>(context);
+	sp_registry *registry = transaction->registry;
+	size_t i = action_index(registry, action);
+	if (transaction->failed || i == registry->count ||
+		i < transaction->first_action || registry->class_outputs[i]) {
+		transaction->failed = true;
+		return SP_ERROR;
+	}
+	registry->class_outputs[i] = true;
+	return SP_OK;
+}
+
+static sp_status require_class_allocations(void *context,
+	const sp_action *action)
+{
+	auto *transaction = static_cast<registration *>(context);
+	sp_registry *registry = transaction->registry;
+	size_t i = action_index(registry, action);
+	if (transaction->failed || i == registry->count ||
+	    i < transaction->first_action || registry->class_allocations[i]) {
+		transaction->failed = true;
+		return SP_ERROR;
+	}
+	registry->class_allocations[i] = true;
+	return SP_OK;
+}
+
+static sp_status add_backing_destructor(void *context, void (*destroy)(void *))
+{
+	auto *transaction = static_cast<registration *>(context);
+	sp_registry *registry = transaction->registry;
+	if (transaction->failed || !destroy) {
+		transaction->failed = true;
+		return SP_ERROR;
+	}
+	for (size_t i = 0; i < registry->backing_lease_count; ++i)
+		if (sp_backing_lease_matches(registry->backing_leases[i],
+		                             destroy))
+			return SP_OK;
+	if (registry->backing_lease_count ==
+	    SP_COUNT(registry->backing_leases)) {
+		transaction->failed = true;
+		return SP_ERROR;
+	}
+	sp_backing_lease *lease = sp_backing_lease_create(destroy);
+	if (!lease) {
+		transaction->failed = true;
+		return SP_ERROR;
+	}
+	registry->backing_leases[registry->backing_lease_count++] = lease;
 	return SP_OK;
 }
 
@@ -286,50 +424,45 @@ static sp_host_v4 host_v4(registration *transaction)
 		add_action_memory, add_type_memory};
 }
 
+static sp_host_v5 host_v5(registration *transaction)
+{
+	return {SP_ABI_V5, transaction, add_action, add_type, add_producer,
+		add_action_memory, add_type_memory, add_memory_plan,
+		add_allocation_classes, require_class_outputs,
+		add_backing_destructor, require_class_allocations};
+}
+
 static void builtin_memory(sp_registry *registry)
 {
 	for (size_t i = 0; i < registry->count; ++i) {
-		if (registry->has_action_memory[i])
+		if (registry->has_action_memory[i] || registry->memory_plans[i])
 			continue;
 		const sp_action *action = registry->actions[i];
 		const char *name = action->name;
 		sp_action_memory memory = {};
-		/* Settings fit in a flow document. A file read may stage a
-		 * full value. A decoder may cache its registry between events.
-		 */
+		/* Legacy preparation still needs a conservative allowance. */
 		if (action->prepare)
 			memory.persistent_bytes = SP_VALUE_MAX_BYTES + 4096u;
 		if (!strcmp(name, "core.cast") || !strcmp(name, "array.make"))
 			memory.persistent_bytes = 256u;
-		if (!strcmp(name, "file.read")) {
-			memory.persistent_bytes += SP_VALUE_MAX_BYTES + 4096u;
-			memory.scratch_bytes = SP_VALUE_MAX_BYTES + 4096u;
-		} else if (!strcmp(name, "file.write") ||
-			!strcmp(name, "vmf.decode-pdu") ||
-			!strcmp(name, "vmf.decode") ||
-			!strcmp(name, "vmf.report")) {
-			memory.scratch_bytes = SP_VALUE_MAX_BYTES + 4096u;
-		} else if (!strncmp(name, "vmf.fields.", 11)) {
-			memory.scratch_bytes = SP_VALUE_MAX_BYTES + 4096u;
-		} else if (!strncmp(name, "vmf.encode-", 11)) {
-			memory.scratch_bytes = SP_VALUE_MAX_BYTES + 4096u;
-		}
 		registry->action_memory[i] = memory;
 		registry->has_action_memory[i] = true;
+		if (!strcmp(name, "core.cast")) {
+			registry->memory_plans[i] = sp_builtin_cast_plan;
+			registry->allocation_classes[i] =
+			        sp_builtin_cast_class();
+			registry->allocation_class_count[i] = 2;
+			registry->class_outputs[i] = true;
+			registry->class_allocations[i] = true;
+		}
 	}
 	for (size_t i = 0; i < registry->type_count; ++i) {
 		if (registry->has_type_memory[i])
 			continue;
 		const char *name = registry->types[i]->name;
 		size_t size = 0;
-		if (!strcmp(name, "json"))
-			size = 3 * sizeof(void *);
-		else if (!strcmp(name, "xml") || !strcmp(name, "payload"))
+		if (!strcmp(name, "xml"))
 			size = SP_VALUE_MAX_BYTES + 4096u;
-		else if (!strcmp(name, "field") || !strcmp(name, "vmf.control"))
-			size = 256u;
-		else if (!strcmp(name, "vmf.header"))
-			size = 4096u;
 		registry->type_memory[i] = {size, size ? alignof(void *) : 1u};
 		registry->has_type_memory[i] = true;
 	}
@@ -342,30 +475,41 @@ sp_status sp_registry_init(
 	registration transaction = {registry, 0, 0, false};
 	const sp_host_v3 host = {SP_ABI_V3, &transaction, add_action, add_type};
 	const sp_host_v4 bounded = host_v4(&transaction);
-	if (sp_json_register_type(&host) != SP_OK ||
+	const sp_host_v5 planned = host_v5(&transaction);
+	if (sp_json_register_type_v4(&bounded) != SP_OK ||
+		sp_json_register_backing(&planned) != SP_OK ||
 		sp_builtin_register(&host) != SP_OK ||
-		sp_io_register(&bounded) != SP_OK ||
+		sp_io_register(&planned) != SP_OK ||
 		sp_tak_register(&bounded) != SP_OK ||
 		sp_xml_register(&host) != SP_OK ||
-		sp_vmf_register(&host) != SP_OK ||
-		(json && sp_json_register_v4(&bounded) != SP_OK) ||
+		sp_vmf_register_v5(&planned) != SP_OK ||
+		(json && sp_json_register_v5(&planned) != SP_OK) ||
 		transaction.failed) {
+		sp_registry_destroy(registry);
 		*registry = {};
 		return sp_fail(diag, "static registration failed");
 	}
 	builtin_memory(registry);
+	for (size_t i = 0; i < registry->count; ++i)
+		if (registry->memory_plans[i])
+			registry->action_abi[i] = SP_ABI_V5;
 	return SP_OK;
 }
 
-static sp_status register_module(sp_registry *registry, sp_register_fn_v4 v4,
+static sp_status register_module(sp_registry *registry, sp_register_fn_v5 v5,
+	sp_register_fn_v4 v4,
 	sp_register_fn_v3 entry, sp_register_fn legacy)
 {
 	const size_t action_count = registry->count;
 	const size_t type_count = registry->type_count;
 	const size_t legacy_count = registry->legacy_count;
+	const size_t backing_lease_count = registry->backing_lease_count;
 	registration transaction = {registry, action_count, type_count, false};
 	sp_status result;
-	if (v4) {
+	if (v5) {
+		const sp_host_v5 host = host_v5(&transaction);
+		result = v5(&host);
+	} else if (v4) {
 		const sp_host_v4 host = host_v4(&transaction);
 		result = v4(&host);
 	} else if (entry) {
@@ -379,20 +523,40 @@ static sp_status register_module(sp_registry *registry, sp_register_fn_v4 v4,
 	}
 	bool changed = action_count != registry->count ||
 		type_count != registry->type_count;
+	if (v5 && result == SP_OK && !transaction.failed) {
+		for (size_t i = action_count; i < registry->count; ++i)
+			if ((!registry->has_action_memory[i] &&
+				!registry->memory_plans[i]) ||
+				(registry->allocation_class_count[i] &&
+				 !registry->memory_plans[i]) ||
+				(registry->class_outputs[i] &&
+				 !registry->allocation_class_count[i]))
+				transaction.failed = true;
+		for (size_t i = type_count; i < registry->type_count; ++i)
+			if (!registry->has_type_memory[i])
+				transaction.failed = true;
+	}
 	if (result != SP_OK || transaction.failed || !changed) {
+		while (registry->backing_lease_count > backing_lease_count)
+			sp_backing_lease_release(registry->backing_leases[
+				--registry->backing_lease_count]);
 		registry->count = action_count;
 		registry->type_count = type_count;
 		registry->legacy_count = legacy_count;
 		return SP_ERROR;
 	}
+	unsigned abi = v5 ? SP_ABI_V5 : v4 ? SP_ABI_V4 :
+		entry ? SP_ABI_V3 : SP_ABI_V2;
+	for (size_t i = action_count; i < registry->count; ++i)
+		registry->action_abi[i] = abi;
 	return SP_OK;
 }
 
 sp_status sp_registry_register(sp_registry *registry, sp_register_fn_v3 entry,
 	sp_diagnostic *diag)
 {
-	if (!entry ||
-		register_module(registry, nullptr, entry, nullptr) != SP_OK)
+	if (!entry || register_module(registry, nullptr, nullptr, entry,
+	                              nullptr) != SP_OK)
 		return sp_fail(diag, "static module registration failed");
 	return SP_OK;
 }
@@ -400,8 +564,17 @@ sp_status sp_registry_register(sp_registry *registry, sp_register_fn_v3 entry,
 sp_status sp_registry_register_v4(
 	sp_registry *registry, sp_register_fn_v4 entry, sp_diagnostic *diag)
 {
-	if (!entry ||
-		register_module(registry, entry, nullptr, nullptr) != SP_OK)
+	if (!entry || register_module(registry, nullptr, entry, nullptr,
+	                              nullptr) != SP_OK)
+		return sp_fail(diag, "static module registration failed");
+	return SP_OK;
+}
+
+sp_status sp_registry_register_v5(
+	sp_registry *registry, sp_register_fn_v5 entry, sp_diagnostic *diag)
+{
+	if (!entry || register_module(registry, entry, nullptr, nullptr,
+	                              nullptr) != SP_OK)
 		return sp_fail(diag, "static module registration failed");
 	return SP_OK;
 }
@@ -414,19 +587,23 @@ sp_status sp_registry_load(
 	void *module = dlopen(path, RTLD_LOCAL | RTLD_NOW);
 	if (!module)
 		return sp_fail(diag, "%s", dlerror());
-	auto v4 = reinterpret_cast<sp_register_fn_v4>(
+	auto v5 = reinterpret_cast<sp_register_fn_v5>(
+		dlsym(module, SP_MODULE_ENTRY_V5));
+	auto v4 = v5 ? nullptr : reinterpret_cast<sp_register_fn_v4>(
 		dlsym(module, SP_MODULE_ENTRY_V4));
-	auto entry = v4 ? nullptr : reinterpret_cast<sp_register_fn_v3>(
+	auto entry = v5 || v4 ? nullptr : reinterpret_cast<sp_register_fn_v3>(
 		dlsym(module, SP_MODULE_ENTRY_V3));
-	auto legacy = v4 || entry ? nullptr : reinterpret_cast<sp_register_fn>(
-		dlsym(module, SP_MODULE_ENTRY_V2));
-	if (!v4 && !entry && !legacy) {
+	auto legacy = v5 || v4 || entry
+	                      ? nullptr
+	                      : reinterpret_cast<sp_register_fn>(
+	                                dlsym(module, SP_MODULE_ENTRY_V2));
+	if (!v5 && !v4 && !entry && !legacy) {
 		dlclose(module);
-		return sp_fail(diag, "module %s needs %s, %s, or %s", path,
-			SP_MODULE_ENTRY_V4, SP_MODULE_ENTRY_V3,
-			SP_MODULE_ENTRY_V2);
+		return sp_fail(diag, "module %s needs %s, %s, %s, or %s", path,
+		               SP_MODULE_ENTRY_V5, SP_MODULE_ENTRY_V4,
+		               SP_MODULE_ENTRY_V3, SP_MODULE_ENTRY_V2);
 	}
-	if (register_module(registry, v4, entry, legacy) != SP_OK) {
+	if (register_module(registry, v5, v4, entry, legacy) != SP_OK) {
 		dlclose(module);
 		return sp_fail(diag, "registration failed for %s", path);
 	}
@@ -436,6 +613,9 @@ sp_status sp_registry_load(
 
 void sp_registry_destroy(sp_registry *registry)
 {
+	while (registry->backing_lease_count)
+		sp_backing_lease_release(registry->backing_leases[
+			--registry->backing_lease_count]);
 	while (registry->module_count)
 		dlclose(registry->modules[--registry->module_count]);
 	registry->count = 0;

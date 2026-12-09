@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "json_value.h"
+#include "memory.h"
 #include "xml_plugin.h"
 
 #include <ctype.h>
@@ -39,8 +40,10 @@ static sp_status fallback(void *, uint64_t, const sp_value *const *in,
 static sp_status join(void *, uint64_t, const sp_value *const *in, size_t count,
 	sp_emit emit, void *context, sp_diagnostic *)
 {
-	return sp_emit_owned(
-		emit, context, 0, sp_make_sequence("tuple", in, count));
+	sp_value *value = sp_memory_has_class(0) ?
+		sp_internal_make_sequence_class("tuple", in, count, 0) :
+		sp_internal_make_sequence("tuple", in, count);
+	return sp_emit_owned(emit, context, 0, value);
 }
 
 static sp_status type_setting(void **state, sp_settings settings,
@@ -49,8 +52,16 @@ static sp_status type_setting(void **state, sp_settings settings,
 	yyjson_doc *doc = sp_parse(settings);
 	const char *type =
 		sp_string(yyjson_obj_get(yyjson_doc_get_root(doc), "type"));
-	if (sp_type(type))
-		*state = sp_copy_string(type);
+	if (sp_type(type)) {
+		if (sp_memory_has_class(1)) {
+			size_t size = strlen(type) + 1;
+			*state = sp_allocate_class(1, size);
+			if (*state)
+				memcpy(*state, type, size);
+		} else {
+			*state = sp_copy_string(type);
+		}
+	}
 	yyjson_doc_free(doc);
 	return *state ? SP_OK : sp_fail(diag, "invalid type");
 }
@@ -60,8 +71,10 @@ static sp_status array(void *state, uint64_t, const sp_value *const *in,
 {
 	char type[32];
 	snprintf(type, sizeof(type), "%s[]", static_cast<const char *>(state));
-	return sp_emit_owned(
-		emit, context, 0, sp_make_sequence(type, in, count));
+	sp_value *value = sp_memory_has_class(0) ?
+		sp_internal_make_sequence_class(type, in, count, 0) :
+		sp_internal_make_sequence(type, in, count);
+	return sp_emit_owned(emit, context, 0, value);
 }
 
 static sp_status fixed_array(void *state, uint64_t, const sp_value *const *in,
@@ -70,8 +83,10 @@ static sp_status fixed_array(void *state, uint64_t, const sp_value *const *in,
 	char type[SP_TYPE_MAX_BYTES + 1];
 	if (!sp_list_name(type, static_cast<const char *>(state), count))
 		return sp_fail(diag, "list type exceeds size limit");
-	return sp_emit_owned(
-		emit, context, 0, sp_make_sequence(type, in, count));
+	sp_value *value = sp_memory_has_class(0) ?
+		sp_internal_make_sequence_class(type, in, count, 0) :
+		sp_internal_make_sequence(type, in, count);
+	return sp_emit_owned(emit, context, 0, value);
 }
 
 static sp_status index_item(void *, uint64_t, const sp_value *const *in,
@@ -86,8 +101,10 @@ static sp_status index_item(void *, uint64_t, const sp_value *const *in,
 static sp_status length(void *, uint64_t, const sp_value *const *in, size_t,
 	sp_emit emit, void *context, sp_diagnostic *)
 {
-	return sp_emit_owned(
-		emit, context, 0, sp_make_u64(sp_get_count(in[0])));
+	sp_value *value = sp_memory_has_class(0) ?
+		sp_make_u64_class(sp_get_count(in[0]), 0) :
+		sp_make_u64(sp_get_count(in[0]));
+	return sp_emit_owned(emit, context, 0, value);
 }
 
 static bool decimal_text(const char *text)
@@ -122,6 +139,44 @@ static bool decimal_text(const char *text)
 
 enum number_type { NOT_NUMBER, SIGNED, UNSIGNED, REAL };
 
+static sp_value *cast_bool_value(bool value, bool fixed)
+{
+	return fixed ? sp_make_bool_class(value, 0) : sp_make_bool(value);
+}
+
+static sp_value *cast_i64_value(int64_t value, bool fixed)
+{
+	return fixed ? sp_make_i64_class(value, 0) : sp_make_i64(value);
+}
+
+static sp_value *cast_u64_value(uint64_t value, bool fixed)
+{
+	return fixed ? sp_make_u64_class(value, 0) : sp_make_u64(value);
+}
+
+static sp_value *cast_f64_value(double value, bool fixed)
+{
+	return fixed ? sp_make_f64_class(value, 0) : sp_make_f64(value);
+}
+
+static sp_value *cast_text_value(const char *data, size_t size, bool fixed)
+{
+	return fixed ? sp_make_text_class(data, size, 0) :
+		sp_make_text(data, size);
+}
+
+static sp_value *cast_octets_value(const void *data, size_t size, bool fixed)
+{
+	return fixed ? sp_make_octets_class(data, size, 0) :
+		sp_make_octets(data, size);
+}
+
+static sp_value *cast_bits_value(const void *data, size_t count, bool fixed)
+{
+	return fixed ? sp_make_bits_class(data, count, 0) :
+		sp_make_bits(data, count);
+}
+
 static number_type numeric_type(const char *type)
 {
 	if (!strcmp(type, "i64"))
@@ -133,17 +188,17 @@ static number_type numeric_type(const char *type)
 	return NOT_NUMBER;
 }
 
-static sp_value *cast_string(const sp_value *in, const char *to)
+static sp_value *cast_string(const sp_value *in, const char *to, bool fixed)
 {
 	sp_span span = sp_get_span(in);
 	const char *text = reinterpret_cast<const char *>(span.data);
 	if (!strcmp(to, "octets"))
-		return sp_make_octets(span.data, span.size);
+		return cast_octets_value(span.data, span.size, fixed);
 	if (!text || memchr(text, 0, span.size))
 		return nullptr;
 	if (!strcmp(to, "bool")) {
 		if (!strcmp(text, "true") || !strcmp(text, "false"))
-			return sp_make_bool(text[0] == 't');
+			return cast_bool_value(text[0] == 't', fixed);
 		return nullptr;
 	}
 	if (!decimal_text(text))
@@ -153,105 +208,112 @@ static sp_value *cast_string(const sp_value *in, const char *to)
 	switch (numeric_type(to)) {
 	case REAL: {
 		double number = strtod(text, &end);
-		return !errno && !*end && isfinite(number) ? sp_make_f64(number)
-							: nullptr;
+		return !errno && !*end && isfinite(number) ?
+			cast_f64_value(number, fixed) : nullptr;
 	}
 	case SIGNED: {
 		int64_t number = strtoll(text, &end, 10);
-		return !errno && !*end ? sp_make_i64(number) : nullptr;
+		return !errno && !*end ? cast_i64_value(number, fixed)
+		                       : nullptr;
 	}
 	case UNSIGNED: {
 		if (*text == '-')
 			return nullptr;
 		uint64_t number = strtoull(text, &end, 10);
-		return !errno && !*end ? sp_make_u64(number) : nullptr;
+		return !errno && !*end ? cast_u64_value(number, fixed)
+		                       : nullptr;
 	}
 	default:
 		return nullptr;
 	}
 }
 
-static sp_value *cast_signed(int64_t number, number_type to)
+static sp_value *cast_signed(int64_t number, number_type to, bool fixed)
 {
 	if (to == UNSIGNED)
-		return number >= 0 ? sp_make_u64(number) : nullptr;
+		return number >= 0 ? cast_u64_value(number, fixed) : nullptr;
 	double exact = number;
 	return exact < 0x1p63 && static_cast<int64_t>(exact) == number
-		       ? sp_make_f64(exact)
+		       ? cast_f64_value(exact, fixed)
 		       : nullptr;
 }
 
-static sp_value *cast_unsigned(uint64_t number, number_type to)
+static sp_value *cast_unsigned(uint64_t number, number_type to, bool fixed)
 {
 	if (to == SIGNED)
-		return number <= INT64_MAX ? sp_make_i64(number) : nullptr;
+		return number <= INT64_MAX ? cast_i64_value(number, fixed)
+		                           : nullptr;
 	if (to == UNSIGNED)
-		return sp_make_u64(number);
+		return cast_u64_value(number, fixed);
 	double exact = number;
 	return exact < 0x1p64 && static_cast<uint64_t>(exact) == number
-		       ? sp_make_f64(exact)
+		       ? cast_f64_value(exact, fixed)
 		       : nullptr;
 }
 
-static sp_value *cast_real(double number, number_type to)
+static sp_value *cast_real(double number, number_type to, bool fixed)
 {
 	if (trunc(number) != number)
 		return nullptr;
 	if (to == SIGNED)
 		return number >= -0x1p63 && number < 0x1p63
-			       ? sp_make_i64(static_cast<int64_t>(number))
-			       : nullptr;
+		               ? cast_i64_value(static_cast<int64_t>(number),
+		                                fixed)
+		               : nullptr;
 	return number >= 0 && number < 0x1p64
-		       ? sp_make_u64(static_cast<uint64_t>(number))
+		       ? cast_u64_value(static_cast<uint64_t>(number), fixed)
 		       : nullptr;
 }
 
 static sp_value *cast_number(const sp_value *in, const char *from,
-	number_type to)
+	number_type to, bool fixed)
 {
 	if (!strcmp(from, "bool"))
-		return cast_unsigned(sp_get_bool(in), to);
+		return cast_unsigned(sp_get_bool(in), to, fixed);
 	switch (numeric_type(from)) {
 	case SIGNED:
-		return cast_signed(sp_get_i64(in), to);
+		return cast_signed(sp_get_i64(in), to, fixed);
 	case UNSIGNED:
-		return cast_unsigned(sp_get_u64(in), to);
+		return cast_unsigned(sp_get_u64(in), to, fixed);
 	case REAL:
-		return cast_real(sp_get_f64(in), to);
+		return cast_real(sp_get_f64(in), to, fixed);
 	default:
 		return nullptr;
 	}
 }
 
-static sp_value *format_scalar(const yyjson_val *value)
+static sp_value *format_scalar(const yyjson_val *value, bool fixed)
 {
 	size_t size;
 	char *text = yyjson_val_write(value, 0, &size);
 	if (!text)
 		return nullptr;
-	sp_value *result = sp_make_text(text, size);
+	sp_value *result = cast_text_value(text, size, fixed);
 	free(text);
 	return result;
 }
 
-static sp_value *cast_text(const sp_value *in, const char *from)
+static sp_value *cast_text(const sp_value *in, const char *from, bool fixed)
 {
 	if (!strcmp(from, "xml")) {
 		sp_span xml = sp_xml_text(in);
-		return xml.data ? sp_make_text(
-			reinterpret_cast<const char *>(xml.data), xml.size) :
-			nullptr;
+		return xml.data
+		               ? cast_text_value(reinterpret_cast<const char *>(
+		                                         xml.data),
+		                                 xml.size, fixed)
+		               : nullptr;
 	}
 	if (!strcmp(from, "octets") ||
 		(!strcmp(from, "bits") && !(sp_get_bit_count(in) % 8))) {
 		sp_span span = sp_get_span(in);
-		return sp_make_text(
-			reinterpret_cast<const char *>(span.data), span.size);
+		return cast_text_value(
+		        reinterpret_cast<const char *>(span.data), span.size,
+		        fixed);
 	}
 	if (!strcmp(from, "json")) {
 		yyjson_val *value = sp_get_json(in);
 		return yyjson_is_num(value) || yyjson_is_bool(value)
-			       ? format_scalar(value)
+			       ? format_scalar(value, fixed)
 			       : nullptr;
 	}
 
@@ -273,27 +335,29 @@ static sp_value *cast_text(const sp_value *in, const char *from)
 			return nullptr;
 		}
 	}
-	return format_scalar(&scalar);
+	return format_scalar(&scalar, fixed);
 }
 
 static sp_value *cast_value(const sp_value *in, const char *from,
-	const char *to)
+	const char *to, bool fixed)
 {
 	if (!strcmp(to, "text"))
-		return cast_text(in, from);
+		return cast_text(in, from, fixed);
 	if (!strcmp(from, "text"))
-		return cast_string(in, to);
+		return cast_string(in, to, fixed);
 	number_type target = numeric_type(to);
 	if (target != NOT_NUMBER)
-		return cast_number(in, from, target);
+		return cast_number(in, from, target, fixed);
 	if (!strcmp(from, "octets") && !strcmp(to, "bits")) {
 		sp_span span = sp_get_span(in);
-		return sp_make_bits(span.data, span.size * 8);
+		if (span.size > SIZE_MAX / 8)
+			return nullptr;
+		return cast_bits_value(span.data, span.size * 8, fixed);
 	}
 	if (!strcmp(from, "bits") && !strcmp(to, "octets") &&
 		!(sp_get_bit_count(in) % 8)) {
 		sp_span span = sp_get_span(in);
-		return sp_make_octets(span.data, span.size);
+		return cast_octets_value(span.data, span.size, fixed);
 	}
 	return nullptr;
 }
@@ -303,12 +367,89 @@ static sp_status cast(void *state, uint64_t, const sp_value *const *in, size_t,
 {
 	const char *to = static_cast<const char *>(state);
 	const char *from = sp_value_type(in[0]);
-	if (!strcmp(from, to))
-		return forward(emit, context, 0, in[0]);
-	if (sp_emit_owned(emit, context, 0, cast_value(in[0], from, to)) ==
-		SP_OK)
+	bool fixed = sp_memory_has_class(0);
+	if (!strcmp(from, to)) {
+		if (!fixed)
+			return forward(emit, context, 0, in[0]);
+		sp_value *copy = nullptr;
+		if (!strcmp(to, "bool"))
+			copy = cast_bool_value(sp_get_bool(in[0]), true);
+		else if (!strcmp(to, "i64"))
+			copy = cast_i64_value(sp_get_i64(in[0]), true);
+		else if (!strcmp(to, "u64"))
+			copy = cast_u64_value(sp_get_u64(in[0]), true);
+		else if (!strcmp(to, "f64"))
+			copy = cast_f64_value(sp_get_f64(in[0]), true);
+		else {
+			sp_span span = sp_get_span(in[0]);
+			if (!strcmp(to, "text"))
+				copy = cast_text_value(
+				        reinterpret_cast<const char *>(
+				                span.data),
+				        span.size, true);
+			else if (!strcmp(to, "octets"))
+				copy = cast_octets_value(span.data, span.size,
+				                         true);
+			else if (!strcmp(to, "bits"))
+				copy = cast_bits_value(span.data,
+					sp_get_bit_count(in[0]), true);
+		}
+		return sp_emit_owned(emit, context, 0, copy);
+	}
+	if (sp_emit_owned(emit, context, 0,
+	                  cast_value(in[0], from, to, fixed)) == SP_OK)
 		return SP_OK;
 	return sp_fail(diag, "cannot cast %s to %s", from, to);
+}
+
+static bool cast_scalar_type(const char *type)
+{
+	return !strcmp(type, "bool") || !strcmp(type, "i64") ||
+		!strcmp(type, "u64") || !strcmp(type, "f64");
+}
+
+static bool cast_byte_type(const char *type)
+{
+	return !strcmp(type, "text") || !strcmp(type, "octets") ||
+		!strcmp(type, "bits");
+}
+
+sp_status sp_builtin_cast_plan(sp_settings, const char *const *input_types,
+	const sp_value_bound *inputs, size_t input_count,
+	const char *const *output_types, sp_value_bound *outputs,
+	size_t output_count, sp_action_memory *memory, sp_diagnostic *diag)
+{
+	if (input_count != 1 || output_count != 1)
+		return sp_fail(diag, "invalid cast memory plan");
+	*memory = {};
+	if (!sp_memory_required(SP_TYPE_MAX_BYTES + 1u, 1,
+		&memory->persistent_bytes))
+		return sp_fail(diag, "cast memory plan exceeds limits");
+	outputs[0] = {};
+	const char *from = input_types[0];
+	const char *to = output_types[0];
+	if (cast_scalar_type(to) &&
+		(cast_scalar_type(from) || !strcmp(from, "text"))) {
+		outputs[0] = {true, 0};
+	} else if (!strcmp(to, "text") &&
+		(cast_scalar_type(from) || !strcmp(from, "json"))) {
+		/* yyjson formats an IEEE double in at most 64 bytes. */
+		outputs[0] = {true, 64};
+	} else if (cast_byte_type(to) && cast_byte_type(from) &&
+		inputs[0].bounded &&
+		(strcmp(to, "bits") || strcmp(from, "octets") ||
+		 inputs[0].bytes <= SIZE_MAX / 8)) {
+		outputs[0] = {true, inputs[0].bytes};
+	}
+	return SP_OK;
+}
+
+const sp_allocation_class *sp_builtin_cast_class()
+{
+	static const sp_allocation_class allocations[] = {
+		{SP_ALLOCATION_CLASS_OUTPUT, 0, 1},
+		{SP_TYPE_MAX_BYTES + 1u, 1, 0}};
+	return allocations;
 }
 
 static const sp_setting types[] = {{"type", "text", 1}};

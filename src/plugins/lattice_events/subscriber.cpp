@@ -7,6 +7,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -129,7 +130,8 @@ static void set_components(em::StreamEntityComponentsRequest *request,
 
 static attempt_result read_events(em::EntityManagerAPI::Stub *stub,
 	const sandbox_credentials &credentials, bool snapshot,
-	bool all_components, const char *components, peer_monitor *monitor)
+	bool all_components, const char *components, int max_message_bytes,
+	peer_monitor *monitor)
 {
 	grpc::ClientContext context;
 	context.AddMetadata("authorization",
@@ -168,9 +170,9 @@ static attempt_result read_events(em::EntityManagerAPI::Stub *stub,
 			continue;
 		}
 		const auto &event = response.entity_event();
-		if (event.ByteSizeLong() > SP_VALUE_MAX_BYTES) {
-			result.error = "Lattice entity event "
-				"exceeds the value limit";
+		if (response.ByteSizeLong() > static_cast<size_t>(max_message_bytes) ||
+			event.ByteSizeLong() > static_cast<size_t>(max_message_bytes)) {
+			result.error = "Lattice response exceeds max_message_bytes";
 			break;
 		}
 		if (!event.SerializeToString(&encoded)) {
@@ -205,7 +207,8 @@ static int report_failure(grpc::StatusCode status)
 	case grpc::StatusCode::INVALID_ARGUMENT:
 		return send_error("Lattice stream failed: INVALID_ARGUMENT");
 	case grpc::StatusCode::RESOURCE_EXHAUSTED:
-		return send_error("Lattice stream failed: RESOURCE_EXHAUSTED");
+		return send_error("Lattice stream failed: RESOURCE_EXHAUSTED "
+			"(check max_message_bytes)");
 	case grpc::StatusCode::UNAVAILABLE:
 		return send_error("Lattice stream failed: UNAVAILABLE");
 	default:
@@ -226,7 +229,8 @@ static bool wait_before_retry(peer_monitor *monitor, unsigned delay_ms)
 
 static int subscribe(em::EntityManagerAPI::Stub *stub,
 	const sandbox_credentials &credentials, bool snapshot,
-	bool all_components, const char *components, peer_monitor *monitor)
+	bool all_components, const char *components, int max_message_bytes,
+	peer_monitor *monitor)
 {
 	constexpr unsigned initial_delay_ms = 1000;
 	constexpr unsigned maximum_delay_ms = 30000;
@@ -235,7 +239,7 @@ static int subscribe(em::EntityManagerAPI::Stub *stub,
 	std::minstd_rand random(static_cast<unsigned>(seed) ^ getpid());
 	while (true) {
 		auto result = read_events(stub, credentials, snapshot,
-			all_components, components, monitor);
+			all_components, components, max_message_bytes, monitor);
 		if (result.stopped)
 			return 0;
 		if (result.error)
@@ -262,7 +266,7 @@ static int subscribe(em::EntityManagerAPI::Stub *stub,
 }
 
 static bool parse_arguments(int argc, char **argv, bool *snapshot,
-	bool *all_components, const char **components)
+	bool *all_components, const char **components, int *max_message_bytes)
 {
 	bool components_seen = false;
 	for (int index = 1; index < argc; ++index) {
@@ -275,11 +279,24 @@ static bool parse_arguments(int argc, char **argv, bool *snapshot,
 			!components_seen && index + 1 < argc) {
 			*components = argv[++index];
 			components_seen = true;
+		} else if (!strcmp(argv[index], "--max-message-bytes") &&
+			!*max_message_bytes && index + 1 < argc) {
+			const char *text = argv[++index];
+			if (!*text || strspn(text, "0123456789") != strlen(text))
+				return false;
+			errno = 0;
+			char *end = nullptr;
+			unsigned long number = strtoul(text, &end, 10);
+			if (errno || *end || !number || number > INT_MAX)
+				return false;
+			*max_message_bytes = static_cast<int>(number);
 		} else {
 			return false;
 		}
 	}
 	if (*all_components && components_seen)
+		return false;
+	if (!*max_message_bytes)
 		return false;
 	if (*all_components)
 		return true;
@@ -293,8 +310,9 @@ int main(int argc, char **argv)
 	bool snapshot = false;
 	bool all_components = false;
 	const char *components = nullptr;
+	int max_message_bytes = 0;
 	if (!parse_arguments(argc, argv, &snapshot, &all_components,
-		&components))
+		&components, &max_message_bytes))
 		return 2;
 
 	sockaddr_storage peer = {};
@@ -329,7 +347,7 @@ int main(int argc, char **argv)
 #endif
 
 	grpc::ChannelArguments args;
-	args.SetMaxReceiveMessageSize(SP_VALUE_MAX_BYTES);
+	args.SetMaxReceiveMessageSize(max_message_bytes);
 	auto channel = grpc::CreateCustomChannel(address,
 		grpc::SslCredentials(tls), args);
 	auto stub = em::EntityManagerAPI::NewStub(channel);
@@ -344,7 +362,7 @@ int main(int argc, char **argv)
 			"subscriber socket");
 	}
 	int status = subscribe(stub.get(), credentials, snapshot,
-		all_components, components, &monitor);
+		all_components, components, max_message_bytes, &monitor);
 	while (eventfd_write(monitor.finished_fd, 1) < 0 && errno == EINTR) {
 	}
 	pthread_join(watcher, nullptr);
