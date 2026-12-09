@@ -60,6 +60,10 @@ sp_status sp_runtime_create(
  */
 sp_status sp_runtime_register(sp_runtime *runtime, sp_register_fn_v3 entry,
 	sp_diagnostic *diagnostic);
+
+/* Register a statically linked ABI v4 module before compiling a flow. */
+sp_status sp_runtime_register_v4(sp_runtime *runtime, sp_register_fn_v4 entry,
+	sp_diagnostic *diagnostic);
 sp_status sp_runtime_load_module(sp_runtime *runtime, const char *path,
 	sp_diagnostic *diagnostic);
 

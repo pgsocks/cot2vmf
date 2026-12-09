@@ -142,14 +142,14 @@ static void destroy_header(void *object)
 {
 	auto *options = static_cast<header_options *>(object);
 	yyjson_doc_free(options->settings);
-	free(options);
+	sp_deallocate(options);
 }
 
 static sp_status prepare_header(void **state, sp_settings settings,
 	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
 	auto *options = static_cast<header_options *>(
-		calloc(1, sizeof(header_options)));
+		sp_allocate_zeroed(1, sizeof(header_options)));
 	if (!options)
 		return sp_fail(diag, "could not allocate VMF header");
 	options->settings = sp_parse(settings);

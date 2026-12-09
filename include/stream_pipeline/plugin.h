@@ -13,6 +13,8 @@ extern "C" {
 #define SP_MODULE_ENTRY_V2 "sp_register_v2"
 #define SP_ABI_V3 3u
 #define SP_MODULE_ENTRY_V3 "sp_register_v3"
+#define SP_ABI_V4 4u
+#define SP_MODULE_ENTRY_V4 "sp_register_v4"
 
 /* Limits for byte payloads, type names, and nested sequences. */
 #define SP_VALUE_MAX_BYTES (8u * 1024u * 1024u)
@@ -23,6 +25,45 @@ extern "C" {
  * a callback. Release every owned reference before unloading its module.
  */
 typedef struct sp_value sp_value;
+
+/* Allocate framework-owned bytes. Inside a flow callback memory comes
+ * from the preallocated flow pool. Exhaustion returns NULL. Outside a flow
+ * callback these helpers use the host allocator. Memory aligns to max_align_t.
+ * Resize keeps the original allocation on failure. Deallocate accepts NULL.
+ * Pointers must come from these helpers. A zero-sized allocation occupies
+ * one byte and must be released. A string copy includes its terminating NUL.
+ */
+void *sp_allocate(size_t size);
+void *sp_allocate_zeroed(size_t count, size_t size);
+void *sp_resize(void *data, size_t size);
+void sp_deallocate(void *data);
+char *sp_copy_string(const char *text);
+
+/* Calculate a worst-case arena bound for concurrently live allocations with
+ * the stated total size and count, including headers and alignment padding.
+ * Count zero-sized allocations as one byte. Returns false on overflow.
+ */
+bool sp_memory_required(size_t bytes, size_t allocations, size_t *required);
+
+/* Worst-case framework-managed memory by action instance. Persistent bytes
+ * cover allocations retained across callbacks. Scratch covers concurrent
+ * allocations released within a callback. Output covers native storage
+ * beyond the output type bounds, per invocation or per produced event.
+ * Include allocator bookkeeping in each field (see sp_memory_required).
+ */
+typedef struct sp_action_memory {
+	size_t persistent_bytes;
+	size_t scratch_bytes;
+	size_t output_bytes;
+} sp_action_memory;
+
+/* Size and alignment of one pool-backed object, excluding the value header.
+ * Alignment is a power of two no greater than the alignment of max_align_t.
+ */
+typedef struct sp_type_memory {
+	size_t size;
+	size_t alignment;
+} sp_type_memory;
 
 /* Borrowed bytes. An empty valid span has non-NULL data. */
 typedef struct sp_span {
@@ -50,10 +91,11 @@ sp_value *sp_make_octets(const void *data, size_t size);
 sp_value *sp_make_bits(const void *data, size_t count);
 
 /* Copy the type string and retain each item. "tuple" permits heterogeneous
- * items and NULL slots. T[] requires a present value of type T at every
- * position. items may be NULL for count zero. The item pointer list must fit
- * within SP_VALUE_MAX_BYTES. Nesting counts this sequence and is bounded by
- * SP_VALUE_MAX_DEPTH.
+ * items and NULL slots. T[N] uses a decimal length N matching count and
+ * requires a present value of type T at every position. The legacy T[]
+ * form accepts any count. items may be NULL for count zero. The item pointer
+ * list must fit within SP_VALUE_MAX_BYTES. Nesting counts this sequence and
+ * is bounded by SP_VALUE_MAX_DEPTH.
  */
 sp_value *sp_make_sequence(
 	const char *type, const sp_value *const *items, size_t count);
@@ -146,6 +188,7 @@ sp_value *sp_make_typed_object(const sp_type_descriptor *type, void *data,
 /* An optional input receives NULL on absence. An omitted output is absent.
  * An indexed port expands to name.0, name.1, ... in ascending order.
  * "$type" and "$type[]" resolve using the action's string setting "type".
+ * A T[] input descriptor accepts exact T[N] lengths in version 3 flows.
  * "any" inputs accept any concrete type. Only input ports can be indexed.
  */
 enum sp_port_flag { SP_OPTIONAL = 1, SP_INDEXED = 2 };
@@ -249,6 +292,91 @@ typedef sp_status (*sp_register_fn_v3)(const sp_host_v3 *host);
 
 /* Entry point provided by an ABI v3 shared module. */
 sp_status sp_register_v3(const sp_host_v3 *host);
+
+/* A permit reserves one pending event slot. Its fields are opaque. Permits
+ * are valid only during the poll that granted them. */
+typedef struct sp_event_permit {
+	size_t slot;
+	uint64_t serial;
+} sp_event_permit;
+
+/* The callback borrows this writer. Use the functions below to access it. */
+typedef struct sp_event_writer {
+	void *context;
+	bool (*reserve)(void *context, sp_event_permit *permit);
+	sp_status (*push)(void *context, sp_event_permit permit,
+		const sp_value *const *values, size_t count);
+} sp_event_writer;
+
+/* Reserve before obtaining or constructing the next event. A false result
+ * leaves permit invalid and signals that no slot is available. */
+static inline bool sp_event_try_reserve(
+	sp_event_writer *writer, sp_event_permit *permit)
+{
+	if (!permit)
+		return false;
+	permit->slot = 0;
+	permit->serial = 0;
+	return writer && writer->reserve(writer->context, permit);
+}
+
+/* Transfer one event to the queue by retaining its output values. Supply
+ * one slot per declared output in declaration order, with NULL for absence.
+ * A successful push consumes the permit. The caller keeps its references.
+ * Push with a stale/reused permit or an invalid output returns SP_ERROR.
+ * Unused permits are returned automatically when the poll returns. */
+static inline sp_status sp_event_push(sp_event_writer *writer,
+	sp_event_permit permit, const sp_value *const *values, size_t count)
+{
+	return writer ? writer->push(writer->context, permit, values, count)
+		      : SP_ERROR;
+}
+
+/* Bound work, scratch memory, and the number of events per poll independently
+ * of the backlog and queue capacity. Save partial progress and yield when
+ * the budget or available queue space is exhausted. Use nonblocking I/O.
+ * Root producers have no inputs and parent_event is zero.
+ * Child producers receive one parent's inputs on every poll. first is true
+ * on the first call for that activation. SP_OK requires a nonempty batch.
+ * SP_END closes this activation and can publish its final batch. SP_IDLE
+ * publishes nothing and permits another poll. SP_ERROR discards the batch,
+ * reports a failed event and closes a child activation. A root remains live.
+ */
+typedef sp_status (*sp_produce)(void *state, uint64_t parent_event, bool first,
+	const sp_value *const *inputs, size_t count, sp_event_writer *writer,
+	sp_diagnostic *diagnostic);
+
+/* Release per-activation resources after a terminal result or cancellation.
+ * Prepared state remains valid until action.destroy. */
+typedef void (*sp_producer_reset)(void *state);
+
+/* The action metadata declares the output tuple. Leave action.invoke NULL.
+ * SP_SOURCE marks a root producer. Other producers start on a parent event
+ * and send outputs to a child event domain. poll and outputs are required. */
+typedef struct sp_producer {
+	sp_action action;
+	sp_produce poll;
+	sp_producer_reset reset;
+} sp_producer;
+
+/* Registration borrows descriptors for the lifetime of the module. Check
+ * abi_version before using any callback. */
+typedef struct sp_host_v4 {
+	uint32_t abi_version;
+	void *context;
+	sp_status (*add_action)(void *context, const sp_action *action);
+	sp_status (*add_type)(void *context, const sp_type_descriptor *type);
+	sp_status (*add_producer)(void *context, const sp_producer *producer);
+	sp_status (*add_action_memory)(void *context, const sp_action *action,
+		const sp_action_memory *memory);
+	sp_status (*add_type_memory)(void *context,
+		const sp_type_descriptor *type, const sp_type_memory *memory);
+} sp_host_v4;
+
+typedef sp_status (*sp_register_fn_v4)(const sp_host_v4 *host);
+
+/* Entry point provided by an ABI v4 shared module. */
+sp_status sp_register_v4(const sp_host_v4 *host);
 
 #ifdef __cplusplus
 }

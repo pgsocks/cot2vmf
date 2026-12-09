@@ -1,5 +1,5 @@
 add_executable(unit_tests main.cpp pipeline.cpp project.cpp c_header.c
-	lattice_events.cpp)
+	lattice_events.cpp producers.cpp memory.cpp)
 target_link_libraries(unit_tests PRIVATE GTest::gtest sp_runner sp_files
 	sp_lattice_frame)
 foreach(module type_module conflict_module legacy_module)

@@ -66,8 +66,10 @@ bool sp_literal(
 	    (!strcmp(type, "tuple") && yyjson_is_arr(value)))
 		return true;
 	char item[32];
-	if (sp_item_type(type, item, sizeof(item))) {
-		if (!yyjson_is_arr(value))
+	size_t length;
+	if (sp_list_type(type, item, sizeof(item), &length)) {
+		if (!yyjson_is_arr(value) || (length != SP_LIST_DYNAMIC &&
+				length != yyjson_arr_size(value)))
 			return false;
 		size_t index, max;
 		yyjson_val *child;
@@ -104,7 +106,7 @@ static bool unhex(yyjson_val *value, uint8_t **bytes, size_t *size)
 
 static sp_value *sequence(const sp_registry *registry, const char *type,
 	const char *element_type, yyjson_val *values, sp_diagnostic *diag,
-	size_t depth)
+	size_t depth, bool fixed_lists)
 {
 	if (!yyjson_is_arr(values))
 		return nullptr;
@@ -131,8 +133,8 @@ static sp_value *sequence(const sp_registry *registry, const char *type,
 			item_type = sp_string(yyjson_obj_get(item, "type"));
 			item = yyjson_obj_get(item, "value");
 		}
-		items[i] = sp_from_json(
-			registry, item_type, item, diag, depth + 1);
+		items[i] = sp_from_json(registry, item_type, item, diag,
+			depth + 1, fixed_lists);
 		if (!items[i]) {
 			valid = false;
 			break;
@@ -164,6 +166,7 @@ static sp_value *binary(const char *type, yyjson_val *value)
 struct literal_context {
 	const sp_registry *registry;
 	size_t depth;
+	bool fixed_lists;
 };
 
 static sp_value *decode_literal(
@@ -176,14 +179,15 @@ static sp_value *decode_literal(
 	}
 	yyjson_doc *doc = sp_parse(json);
 	sp_value *value = sp_from_json(literal->registry, type,
-		yyjson_doc_get_root(doc), diag, literal->depth + 1);
+		yyjson_doc_get_root(doc), diag, literal->depth + 1,
+		literal->fixed_lists);
 	yyjson_doc_free(doc);
 	return value;
 }
 
 static sp_value *registered_literal(const sp_registry *registry,
 	const sp_type_descriptor *type, yyjson_val *value, sp_diagnostic *diag,
-	size_t depth)
+	size_t depth, bool fixed_lists)
 {
 	if (!type->parse_literal ||
 	    (type->literal_form == SP_LITERAL_TEXT && !yyjson_is_str(value)))
@@ -192,7 +196,7 @@ static sp_value *registered_literal(const sp_registry *registry,
 	char *json = yyjson_val_write(value, 0, &size);
 	if (!json)
 		return nullptr;
-	literal_context context = {registry, depth};
+	literal_context context = {registry, depth, fixed_lists};
 	sp_literal_reader reader = {&context, decode_literal};
 	sp_diagnostic ignored = {};
 	sp_value *literal = type->parse_literal(
@@ -208,24 +212,34 @@ static sp_value *registered_literal(const sp_registry *registry,
 }
 
 sp_value *sp_from_json(const sp_registry *registry, const char *type,
-	yyjson_val *value, sp_diagnostic *diag, size_t depth)
+	yyjson_val *value, sp_diagnostic *diag, size_t depth, bool fixed_lists)
 {
 	if (depth > 128) {
 		sp_fail(diag, "typed literal exceeds nesting limit");
 		return nullptr;
 	}
-	if (!value || !sp_type(type))
+	if (!value || !(fixed_lists ? sp_fixed_type(type) : sp_type(type)))
 		return nullptr;
 	const sp_type_descriptor *registered =
 		sp_registry_find_type(registry, type);
 	if (registered)
 		return registered_literal(registry, registered, value, diag,
-			depth);
+			depth, fixed_lists);
 	char item[32];
-	if (sp_item_type(type, item, sizeof(item)))
-		return sequence(registry, type, item, value, diag, depth);
+	size_t length;
+	if (sp_list_type(type, item, sizeof(item), &length)) {
+		if (length != SP_LIST_DYNAMIC &&
+			length != yyjson_arr_size(value)) {
+			sp_fail(diag, "list requires exactly %zu items",
+				length);
+			return nullptr;
+		}
+		return sequence(registry, type, item, value, diag, depth,
+			fixed_lists);
+	}
 	if (!strcmp(type, "tuple"))
-		return sequence(registry, type, nullptr, value, diag, depth);
+		return sequence(registry, type, nullptr, value, diag, depth,
+			fixed_lists);
 	sp_json_scalar_kind kind = sp_json_scalar_type(type);
 	if (kind != SP_JSON_NOT_SCALAR)
 		return sp_json_to_scalar(kind, value);

@@ -4,8 +4,8 @@ A `stream-pipeline/1` document contains a `format` string and a `nodes` array.
 Every node has a unique `id` and a registered `action`. Its optional
 `settings` and `inputs` objects use the names in the action catalog. Bind an
 input with either a typed literal or an output reference. The current
-`stream-pipeline/2` format adds named records and pipelines. See the
-[version 2 flow format](design.md#flow-format).
+`stream-pipeline/3` format supports named records and pipelines, exact list
+types, and a bounded event queue. See the [flow format](design.md#flow-format).
 
 ```json
 {
@@ -34,15 +34,22 @@ input with either a typed literal or an output reference. The current
 Primitive types are `bool`, `i64`, `u64`, `f64`, `text`, `octets`, and
 `bits`. Octets are a hexadecimal string. Bits have a shape such as
 `{"hex":"15","count":5}`. The first bit occupies the low bit of the first
-octet. Unused high bits must be zero. A suffix of `[]` forms a typed array.
+octet. Unused high bits must be zero. A suffix such as `[3]` forms an exact
+list. A `u64[3]` literal contains three unsigned integers, and a `u64[2][3]`
+literal contains three lists of two unsigned integers. A list with the wrong
+length cannot connect to an exact input. `[]` belongs to legacy formats.
 Additional types carry JSON, XML, ordered join tuples, and VMF card values.
 An `any` input accepts any one concrete type. A card whose ports use `$type`
 takes the concrete type from its `type` setting. Indexed inputs use
 `item.0`, `item.1`, and so on, in contiguous ascending order.
 
-A source's result creates an event. Connections can reference nodes in any
-document order. The runner rejects invalid names, missing required bindings,
-incompatible types, and dependency cycles before opening I/O. Settings and
+External sources push events. Entry-graph producer cards can also push
+child events. Each child has its own event ID and activates its downstream
+cards. Those cards can use literals, startup values, and values in the same
+event. A producer can include needed context among its outputs. Connections
+can reference nodes in any document order. The runner rejects invalid names,
+missing required bindings, incompatible types, and dependency cycles before
+opening I/O. Settings and
 startup values are available at validation. A missing runtime value resolves
 as absence. The condition action only emits its selected output. Ordered
 fallback chooses the first available input. Join preserves positions, with
@@ -64,6 +71,36 @@ and paired client certificate and key paths.
 JSON selection uses RFC 6901 pointers. XML selection uses a configured XPath
 expression and optional prefix-to-namespace map. An XPath empty node set or
 missing JSON Pointer target produces absence.
+
+**JSON Array Items** (`json.array-items`) accepts a JSON array from **Parse
+JSON**, **Select JSON**, or any `json` output. It pushes each item on `value`
+and its zero-based position on `index` in the same child event. An empty
+array produces zero child events. A non-array produces an error. A nested
+array remains a JSON value and can feed another **JSON Array Items** card.
+For `[10, null, {"sample": 20}]`, a downstream JSON serializer receives
+three events in that order. `null` is a JSON value.
+
+## Lattice cards
+
+**Stream Lattice Entities** publishes one immutable `lattice.entity_event`
+per entity change. Set `snapshot` to read a finite stream of existing
+entities. The source subscribes to `aliases` by default. Set `components`
+to choose specific components or use `include_all_components`. Include
+`location` to use the position card.
+
+| Card | Output |
+| --- | --- |
+| **Lattice Entity ID** | Entity ID as `text` |
+| **Lattice Event Kind** | Exact Protobuf enum name as `text` |
+| **Lattice Event Timestamp** | Unix `seconds` as `i64` and `nanoseconds` as `u64` |
+| **Lattice Entity Name** | Display name as optional `text` |
+| **Lattice Entity Position** | WGS84 latitude and longitude in degrees, and optional height above the ellipsoid in meters, all as `f64` |
+| **Lattice Event to JSON** | Complete subscribed event as `json` |
+
+Each accessor takes the source's `event` output. A missing name or
+position produces absent outputs. A present zero coordinate or altitude
+is emitted as zero. Use **Lattice Event to JSON** to connect the event to
+a JSON card. The source and typed accessors use the Protobuf event.
 
 ## VMF cards
 
@@ -141,16 +178,14 @@ and per-message fields for inspection. The
 ## Registration ABI
 
 `<stream_pipeline/plugin.h>` defines the C11 plug-in interface. The `.hpp`
-header exposes the same procedural interface to C++. An ABI v3 shared module
-exports `sp_register_v3`. Register a statically linked module by passing its
-`sp_register_fn_v3` entry point, such as `sp_json_register_v3`, to
-`sp_runtime_register`. Both forms receive `sp_host_v3`. Check
-`abi_version` before reading the table, then use
-`add_type` to register types and `add_action` to register actions. The host
+header exposes the same procedural interface to C++. An ABI v4 shared module
+exports `sp_register_v4`. Pass a statically linked module's entry point to
+`sp_runtime_register_v4`. Both forms receive `sp_host_v4`. Check `abi_version`
+before reading the table, then use `add_type` for value types, `add_action`
+for synchronous actions, and `add_producer` for event producers. The host
 borrows immutable descriptors for the module's lifetime and discards the
-entire registration if it fails. The loader also accepts an ABI v2 shared
-module through `sp_register_v2` and its action-only `sp_host_v2` table.
-When a module exports both entry points, the loader uses v3.
+entire registration if it fails. ABI v3 and v2 entry points serve legacy
+flows. The loader chooses the highest supported entry point.
 [C11 plug-in header](../include/stream_pipeline/plugin.h)
 
 The runner lends inputs to `invoke` for the duration of the call. When
@@ -163,7 +198,7 @@ Compiled flows keep modules loaded. Release separately retained plug-in
 values before releasing the last runtime or flow handle that keeps their
 module loaded. [C11 runtime header](../include/stream_pipeline/runtime.h)
 
-## Writing action callbacks
+## Writing actions and producers
 
 Each callback runs synchronously on the caller's thread. Its execution time
 directly affects when other producers and the host's event loop can run.
@@ -172,14 +207,10 @@ directly affects when other producers and the host's event loop can run.
   constant work for fixed-size operations and a single pass when processing
   requires visiting each byte or item. Reuse buffers and prepare reusable
   state, such as a compiled XPath expression, once at startup.
-- Use nonblocking operations in `invoke`. A producer poll must never sleep,
-  wait for new input, or drain the backlog. Do a small amount of work, save
-  partial progress in action state, and return `SP_IDLE` if no complete event
-  is ready. Emit one complete event on `SP_OK`, return `SP_END` when
-  exhausted, or return `SP_ERROR` to report a source failure event. A
-  non-source invocation returns `SP_OK` or `SP_ERROR`.
-- Leave thread creation to the host. Action callbacks must never create
-  threads, including through a dependency.
+- Use nonblocking operations in `invoke` where the underlying operation
+  allows it. A synchronous action returns `SP_OK` or `SP_ERROR`.
+- Leave thread creation to the host. Keep SDKs that require their own
+  threads or blocking receive loops in a separate helper process.
 - Compute startup state in `prepare` using the settings JSON and available
   startup inputs. This phase performs no external I/O. Acquire resources in
   `open` after validation. For example, `file.read` stages the file at open,
@@ -188,10 +219,92 @@ directly affects when other producers and the host's event loop can run.
   at open. A hostname reconnect can check or reload the local hosts file.
   [C11 runtime header](../include/stream_pipeline/runtime.h) · [Runtime details](design.md#runtime)
 
-Treat a producer poll like a step of a cooperative coroutine. Saving progress
-and returning gives the caller control over when to resume. As with a POSIX
-signal handler, do the immediate work and defer the rest.
-Action callbacks run in ordinary application context and can allocate memory
-and call SDK functions. POSIX async-signal-safety rules govern actual signal
-handlers. [Cooperative scheduling](https://docs.python.org/3/library/asyncio-task.html#task-object)
-· [POSIX signal safety](https://man7.org/linux/man-pages/man7/signal-safety.7.html)
+### Bound each producer poll
+
+- Set a per-poll limit on bytes, input operations, and emitted events. Make
+  that limit independent of the input backlog and configured event queue
+  capacity. Even when the queue has room, return after one bounded record
+  or a small batch of bounded steps. Read larger records in bounded
+  chunks and keep a cursor or partial record for the next poll.
+- Use nonblocking reads. When input would block or an operation is
+  interrupted, yield or retry within the same fixed budget. Move one-time
+  work into `prepare` or `open`, and account for any bounded startup I/O
+  separately from poll work.
+- Reuse a buffer with a known capacity. Reject an oversized record before
+  buffering its body. Keep a bounded amount of partial input and release
+  it when the activation completes or is cancelled. Share immutable input
+  storage when producing subviews.
+- For an SDK that exposes only a blocking or coarse operation, document
+  the operation, which resource bound the SDK prevents, and how the
+  adapter limits its impact. Prefer an isolated helper with bounded
+  handoff when the SDK must wait or manage threads.
+
+Use a fixed-length list when a card knows its output count at compile time.
+For a count determined by input data, use a child producer and push one typed
+event per item. Call `sp_event_try_reserve` before consuming or constructing
+the next item. If it returns false, leave that item pending and return to the
+runner. On success, send the complete output tuple with `sp_event_push`.
+Each push requires a fresh permit. The runner returns unused permits after
+the poll. Yield with `SP_IDLE` if nothing was published, or `SP_OK` after
+publishing a batch when work remains. Return `SP_END` after the final
+batch, which may be empty. `SP_ERROR` reports failure and discards the
+current batch.
+
+Declare persistent, scratch, and output memory bounds with
+`add_action_memory`. Use `sp_memory_required` to include allocator overhead
+in those bounds. Use `sp_allocate` and the related helpers for
+framework-owned allocations. The run reserves its pool before opening I/O.
+An allocation that exhausts the pool returns `NULL`.
+Use `add_type_memory` to register a custom type's size and alignment when
+its layout lets the compiler calculate the event size. For example, a type
+can store a fixed set of measurement fields and an exact `u64[4]` instead
+of pointing to a result buffer of unknown size. SDKs and third-party
+libraries own their heaps.
+
+### Bundled producer limits and SDK exceptions
+
+| Producer | Work on the runner thread per poll |
+| --- | --- |
+| `file.read` | Publish one snapshot staged at open, with one copy of up to 8 MiB. Synchronous file staging retries up to 32 interrupted reads at startup. |
+| `udp.receive`, `multicast.receive` | Receive one datagram without waiting, using a 65,507-byte buffer. |
+| `json.array-items` | Advance one cursor by up to 16 items. Each child contains a view of the existing document and a `u64` index. |
+| `tak.server` | Reserve one slot, call Gateway's zero-wait receiver once, and publish at most one CoT XML message of up to 8 MiB. |
+| `lattice.entity.stream` | Read up to one 5-byte header and one 64 KiB body chunk. Decode and publish at most one Protobuf event, using one reusable 8 MiB buffer per source. |
+
+- **TAK Gateway.** The receiver exposes a zero-wait poll for the session
+  as a whole. Its c-ares resolver can drain ready DNS responses or refresh
+  the local hosts file, and OpenSSL handles TLS processing inside the
+  same call. The adapter can bound its receiver calls and emitted message
+  size. The SDK controls how much resolver and TLS work each call does.
+  A numeric `host` bypasses DNS. Set `server_name` when needed to match
+  the server certificate. [TAK runtime details](design.md#runtime)
+- **Lattice.** The synchronous gRPC subscription uses blocking reads and
+  SDK-managed threads in a separate subscriber process. The subscriber
+  checks each event's encoded size and sends a binary Protobuf frame.
+  A bounded socket hands frames to the runner. When it fills, the helper
+  waits before reading the next response. The runner decodes one complete
+  frame into an immutable event. Protobuf manages the decoded object on
+  its heap.
+  [Lattice subscriber](../src/plugins/lattice_events/subscriber.cpp)
+
+These limits apply to producer polls. A single event can still invoke
+several downstream cards, and the runner dispatches descendants before
+resuming the parent queue. [Runtime scheduling](design.md#runtime)
+
+### Lattice transport benchmark
+
+The in-process async client is available in the test fixture. It keeps one
+response slot per source and advances one gRPC completion or publication per
+poll. The production plug-in uses the helper because the pinned SDK's
+detached workers can still be exiting when the module unloads.
+
+```sh
+cmake --preset lattice-benchmark
+cmake --build --preset lattice-benchmark
+python3 tests/acceptance/lattice_benchmark.py --build-dir build/lattice-benchmark
+```
+
+The report includes three paired Release trials per workload and repeated
+load and unload checks in one process. Switching transports requires a poll
+p99 of at most 5 ms, a UDP p99 within 2 ms of the helper, no poll above
+20 ms in two trials of a workload, and clean delivery and teardown.

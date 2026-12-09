@@ -41,6 +41,15 @@
 			}
 		},
 		{
+			"name": "lattice-benchmark",
+			"displayName": "Release Lattice benchmark fixtures",
+			"inherits": "acceptance-only",
+			"cacheVariables": {
+				"CMAKE_BUILD_TYPE": "Release",
+				"SP_BUILD_WEB": false
+			}
+		},
+		{
 			"name": "no-suites",
 			"displayName": "Both test suites disabled",
 			"inherits": "base",
@@ -106,6 +115,11 @@
 		{
 			"name": "acceptance-only",
 			"configurePreset": "acceptance-only"
+		},
+		{
+			"name": "lattice-benchmark",
+			"configurePreset": "lattice-benchmark",
+			"targets": ["stream_lattice_benchmark"]
 		},
 		{
 			"name": "no-suites",

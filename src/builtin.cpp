@@ -50,7 +50,7 @@ static sp_status type_setting(void **state, sp_settings settings,
 	const char *type =
 		sp_string(yyjson_obj_get(yyjson_doc_get_root(doc), "type"));
 	if (sp_type(type))
-		*state = strdup(type);
+		*state = sp_copy_string(type);
 	yyjson_doc_free(doc);
 	return *state ? SP_OK : sp_fail(diag, "invalid type");
 }
@@ -60,6 +60,16 @@ static sp_status array(void *state, uint64_t, const sp_value *const *in,
 {
 	char type[32];
 	snprintf(type, sizeof(type), "%s[]", static_cast<const char *>(state));
+	return sp_emit_owned(
+		emit, context, 0, sp_make_sequence(type, in, count));
+}
+
+static sp_status fixed_array(void *state, uint64_t, const sp_value *const *in,
+	size_t count, sp_emit emit, void *context, sp_diagnostic *diag)
+{
+	char type[SP_TYPE_MAX_BYTES + 1];
+	if (!sp_list_name(type, static_cast<const char *>(state), count))
+		return sp_fail(diag, "list type exceeds size limit");
 	return sp_emit_owned(
 		emit, context, 0, sp_make_sequence(type, in, count));
 }
@@ -324,13 +334,21 @@ static const sp_action actions[] = {
 	{"core.join", "Join", joined, 1, tuple, 1, nullptr, 0, 0, nullptr,
 		nullptr, join, nullptr},
 	{"core.cast", "Checked cast", any, 1, one, 1, types, 1, 0, type_setting,
-		nullptr, cast, free},
+		nullptr, cast, sp_deallocate},
 	{"array.make", "Build array", items, 1, arrays, 1, types, 1, 0,
-		type_setting, nullptr, array, free},
+		type_setting, nullptr, array, sp_deallocate},
 	{"array.index", "Array index", indexed, 2, one, 1, types, 1, 0,
 		nullptr, nullptr, index_item, nullptr},
 	{"array.length", "Array length", arrays, 1, lengths, 1, types, 1, 0,
 		nullptr, nullptr, length, nullptr}};
+
+const sp_action *sp_fixed_array_action()
+{
+	static const sp_action action = {"array.make", "Build array", items, 1,
+		arrays, 1, types, 1, 0, type_setting, nullptr, fixed_array,
+		sp_deallocate};
+	return &action;
+}
 
 sp_status sp_builtin_register(const sp_host_v3 *host)
 {

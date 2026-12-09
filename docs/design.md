@@ -88,9 +88,14 @@ ports express value routing and ordered choice among available inputs.
 
 A clause ends with a result binding or a tail call. Tail calls stay within
 a recursive group, and every call within that group uses the tail position.
-Each member declares a required array parameter that decreases. A call must pass the
-tail bound by a `cons` pattern directly into the callee's corresponding
-parameter. The group uses the same decreasing array type and result signature.
+Each member declares a required list parameter that decreases, such as
+`u64[N]`. The initial call determines `N` from a concrete argument. A
+`cons` pattern binds a tail of length `N - 1`, which the tail call passes
+directly into the callee's corresponding parameter. An `empty` pattern
+establishes a length of zero. The group uses the same list element type
+and result signature. Version 3 requires statically bounded argument shapes
+throughout a recursive group. Use a named record to carry a fixed set of
+values in a recursive accumulator.
 This borrows a termination argument from structural recursion and uses
 Scheme's tail-position rule to reuse the current execution frame. Each
 iteration takes a view into the same sequence and keeps its parent event ID.
@@ -109,16 +114,18 @@ tracks effects in function signatures through its type system.
 
 ## Flow format
 
-`stream-pipeline/2` uses `entry: {name, nodes}` for the active graph,
+`stream-pipeline/3` uses `entry: {name, nodes}` for the active graph,
 `records` for named field schemas, and `pipelines` for named definitions.
-Both maps are required and may be empty.
+Both maps are required and may be empty. The optional top-level
+`event_queue_capacity` is a positive integer and defaults to `1`.
 Each definition has an `inputs` map of parameter names to types and a
 `result` with a type. A result declared with `optional: true` can return
 absence explicitly using `"return": {"absent": true}`. Each ordered clause
 has `nodes`, exactly one of `return` or `tailcall`, and optional `patterns`.
 Define a call card with `{id, call, inputs}` and bind to its `value` output.
 An optional `label` sets a card's display name. Legacy `stream-pipeline/1`
-files keep their top-level `nodes` and can still be imported and run.
+files keep their top-level `nodes`. Version 2 uses the same project envelope
+with legacy `T[]` types. Both can still be imported and run.
 
 Entry, pipeline, parameter, field, alias, and record names follow
 `[A-Za-z_][A-Za-z0-9_-]*`. Record names can use up to 20 characters and
@@ -145,11 +152,11 @@ pattern omitted for a parameter acts as a wildcard.
 
 The following excerpt takes the last number in an array, using the initial
 accumulator when the array is empty. A call card can combine the result with
-other typed outputs. [Synthetic demo](../examples/synthetic-v2.flow.json)
+other typed outputs. [Synthetic demo](../examples/synthetic-v3.flow.json)
 
 ```json
 {
-  "inputs": {"items": {"type": "u64[]"}, "current": {"type": "u64"}},
+  "inputs": {"items": {"type": "u64[N]"}, "current": {"type": "u64"}},
   "result": {"type": "u64"},
   "decreases": "items",
   "clauses": [
@@ -172,21 +179,29 @@ other typed outputs. [Synthetic demo](../examples/synthetic-v2.flow.json)
 
 ## Runtime
 
-Validation resolves names, types, indexed input slots, patterns, and
-dependencies across the entry graph and every clause. It runs pure startup
-callbacks for constants and layouts and prepares card state, including
-compiled XPath expressions and VMF schemas. The open phase acquires I/O after
-successful validation. Starting from the editor runs a snapshot of the saved
-project.
+Validation resolves names, types, exact list lengths, indexed input slots,
+patterns, and dependencies across the entry graph and every clause. For
+version 3 the compiler checks the storage bounds for framework-owned values
+and action state. The flow reserves its memory pool during compilation and
+uses it to prepare card state and run pure startup callbacks. The open phase
+acquires I/O. Starting from the editor runs a snapshot of the saved project.
 
-One event is a complete message emitted by one source, such as a file, a
+A root event is a complete message pushed by a source, such as a file, a
 UDP datagram, or a complete TAK message. The runner polls sources in
-round-robin order and gives each event a monotonically increasing internal
-ID within that run. Two messages with the same CoT UID have distinct event
-IDs. Other sources start absent for that event. Each graph runs in dependency
-order, so a join runs after all its connected inputs settle. The runner
-discards event-local values before polling again and retains startup values
-across events.
+round-robin order between batches. Each push consumes a reservation from
+the shared queue. The runner gives each dispatched event a monotonically
+increasing ID. Two messages with the same CoT UID have distinct event IDs.
+Other sources start absent for that event. Each graph runs in dependency
+order, so a join runs after all its connected inputs settle.
+
+An entry-graph producer can expand a parent into child events. The runner
+drains descendants before resuming the parent's queue. Each child runs in
+its own event domain and can use startup values and literals. Connections
+cannot cross from a parent or sibling event into a child domain. Named
+pipelines run synchronously within the event that called them. The runner
+holds only reserved pending events, active continuations, and the values
+needed to dispatch them. Array length changes the total number of events
+without changing the queue reservation.
 
 An optional binding accepts absence. A failed input blocks ordinary
 dependents while an independent branch can still complete. A call can
@@ -230,7 +245,7 @@ the complete typed values.
 
 ## Synthetic example
 
-Import `examples/synthetic-v2.flow.json` in the editor and inspect the
+Import `examples/synthetic-v3.flow.json` in the editor and inspect the
 `extract_sample` pipeline for field-specific XPath cards. The entry passes
 the result as one typed sample record to `build_payload`. That pipeline
 counts the sample array, calls `last_sample` for the second wire occurrence,

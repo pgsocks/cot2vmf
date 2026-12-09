@@ -77,7 +77,8 @@ static sp_status gateway_config(
 static sp_status gateway_prepare(void **state, sp_settings settings,
 	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
-	auto *source = static_cast<tak_source *>(calloc(1, sizeof(tak_source)));
+	auto *source = static_cast<tak_source *>(
+		sp_allocate_zeroed(1, sizeof(tak_source)));
 	if (!source)
 		return sp_fail(diag, "could not allocate Gateway source");
 	*state = source;
@@ -123,7 +124,7 @@ static void gateway_destroy(void *state)
 	auto *source = static_cast<tak_source *>(state);
 	tg_receiver_destroy(source->receiver);
 	tg_config_destroy(source->config);
-	free(source);
+	sp_deallocate(source);
 }
 
 static sp_status tak_datagram(void *, uint64_t, const sp_value *const *in,
@@ -161,14 +162,25 @@ static const sp_setting gateway[] = {{"host", "text", 1}, {"port", "u64", 1},
 	{"server_name", "text", 0}, {"cert_file", "text", 0},
 	{"key_file", "text", 0}, {"key_password_file", "text", 0},
 	{"key_password_env", "text", 0}};
-static const sp_action actions[] = {
+static sp_status produce_gateway(void *state, uint64_t, bool,
+	const sp_value *const *, size_t, sp_event_writer *writer,
+	sp_diagnostic *diag)
+{
+	return sp_produce_one(gateway_receive, state, writer, diag);
+}
+
+static const sp_producer producer = {
 	{"tak.server", "TAK server ingress", nullptr, 0, xml, 1, gateway,
 		SP_COUNT(gateway), SP_SOURCE, gateway_prepare, gateway_open,
-		gateway_receive, gateway_destroy},
-	{"tak.datagram", "Normalize TAK datagram", data, 1, xml, 1, nullptr, 0,
-		0, nullptr, nullptr, tak_datagram, nullptr}};
+		nullptr, gateway_destroy},
+	produce_gateway, nullptr};
+static const sp_action datagram = {
+	"tak.datagram", "Normalize TAK datagram", data, 1, xml, 1, nullptr, 0,
+	0, nullptr, nullptr, tak_datagram, nullptr};
 
-sp_status sp_tak_register(const sp_host_v3 *host)
+sp_status sp_tak_register(const sp_host_v4 *host)
 {
-	return sp_register(host, actions, SP_COUNT(actions));
+	if (host->add_producer(host->context, &producer) != SP_OK)
+		return SP_ERROR;
+	return host->add_action(host->context, &datagram);
 }

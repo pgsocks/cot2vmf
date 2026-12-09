@@ -13,10 +13,23 @@ enum {
 };
 
 enum lattice_frame : uint8_t {
-	LATTICE_EVENT_FRAME = 1,
 	LATTICE_END_FRAME = 2,
-	LATTICE_ERROR_FRAME = 3
+	LATTICE_ERROR_FRAME = 3,
+	LATTICE_PROTO_EVENT_FRAME = 4
 };
+
+static inline bool lattice_frame_size_valid(lattice_frame kind, size_t size)
+{
+	switch (kind) {
+	case LATTICE_PROTO_EVENT_FRAME:
+		return size && size <= SP_VALUE_MAX_BYTES;
+	case LATTICE_END_FRAME:
+		return size == 0;
+	case LATTICE_ERROR_FRAME:
+		return size && size <= LATTICE_ERROR_MAX_BYTES;
+	}
+	return false;
+}
 
 static inline bool lattice_endpoint_valid(const char *endpoint)
 {

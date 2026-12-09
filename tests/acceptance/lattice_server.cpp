@@ -1,4 +1,5 @@
 #include "anduril/entitymanager/v1/entity_manager_api.pub.grpc.pb.h"
+#include "lattice_benchmark.h"
 
 #include <grpcpp/grpcpp.h>
 
@@ -30,9 +31,8 @@ static bool send_heartbeat(
 	return writer.Write(response);
 }
 
-static bool send_event(
-	grpc::ServerWriter<em::StreamEntityComponentsResponse> &writer,
-	em::EventType type, const char *alias)
+static em::StreamEntityComponentsResponse make_event(
+	em::EventType type, const char *alias, bool position = false)
 {
 	em::StreamEntityComponentsResponse response;
 	auto *event = response.mutable_entity_event();
@@ -43,7 +43,20 @@ static bool send_event(
 	entity->set_entity_id("sim-demo-1");
 	if (alias)
 		entity->mutable_aliases()->set_name(alias);
-	return writer.Write(response);
+	if (position) {
+		auto *point = entity->mutable_location()->mutable_position();
+		point->set_latitude_degrees(0);
+		point->set_longitude_degrees(0);
+		point->mutable_altitude_hae_meters()->set_value(0);
+	}
+	return response;
+}
+
+static bool send_event(
+	grpc::ServerWriter<em::StreamEntityComponentsResponse> &writer,
+	em::EventType type, const char *alias, bool position = false)
+{
+	return writer.Write(make_event(type, alias, position));
 }
 
 class fixture_service final : public em::EntityManagerAPI::Service {
@@ -58,8 +71,12 @@ public:
 		grpc::ServerWriter<em::StreamEntityComponentsResponse> *writer)
 		override
 	{
+		const lattice_benchmark_case *benchmark =
+			lattice_benchmark_find(mode_.c_str());
+		const bool oversize = mode_ == "oversize";
 		const bool snapshot = mode_ == "snapshot" || mode_ == "empty" ||
-			mode_ == "components";
+			mode_ == "components" || oversize ||
+			(benchmark && benchmark->snapshot);
 		const auto remaining = context->deadline() -
 			std::chrono::system_clock::now();
 		const bool custom_components = mode_ == "components";
@@ -97,17 +114,76 @@ public:
 				"accepted expired token"};
 		if (!send_heartbeat(*writer))
 			return grpc::Status::CANCELLED;
+		if (benchmark)
+			return run_benchmark(*benchmark, context, *writer);
 		if (mode_ == "empty")
 			return grpc::Status::OK;
-		if (mode_ == "snapshot")
+		if (oversize) {
+			const std::string alias(SP_VALUE_MAX_BYTES + 1u, 'A');
+			std::ofstream(directory_ / "oversize").put('\n');
+			writer->WriteLast(make_event(em::EVENT_TYPE_PREEXISTING,
+				alias.c_str()), grpc::WriteOptions());
+			return grpc::Status::OK;
+		}
+		if (snapshot)
 			return send_event(*writer, em::EVENT_TYPE_PREEXISTING,
-				"Training fixture") ? grpc::Status::OK :
+				"Training fixture", custom_components)
+				? grpc::Status::OK :
 				grpc::Status::CANCELLED;
 
 		return live(context, writer);
 	}
 
 private:
+	grpc::Status run_benchmark(const lattice_benchmark_case &workload,
+		grpc::ServerContext *context,
+		grpc::ServerWriter<em::StreamEntityComponentsResponse> &writer)
+	{
+		const unsigned attempt = ++attempts_;
+		const bool reconnect = mode_ == "reconnect";
+		const bool lifecycle = mode_ == "lifecycle";
+		const unsigned limit = lifecycle ? 5u : reconnect ? 2u : 1u;
+		if (attempt > limit)
+			return {grpc::StatusCode::INTERNAL,
+				"unexpected benchmark retry"};
+		const std::string suffix = lifecycle
+			? "-" + std::to_string(attempt) : "";
+		std::ofstream(directory_ / ("ready" + suffix))
+			<< attempt << '\n';
+		const size_t group = workload.messages / (reconnect ? 2u : 1u);
+		const size_t offset = group * (attempt - 1);
+		em::StreamEntityComponentsResponse response;
+		auto *event = response.mutable_entity_event();
+		event->set_event_type(workload.snapshot
+				? em::EVENT_TYPE_PREEXISTING
+				: em::EVENT_TYPE_UPDATE);
+		event->mutable_time()->set_seconds(1735689600);
+		event->mutable_time()->set_nanos(250000000);
+		auto *entity = event->mutable_entity();
+		if (workload.alias_bytes) {
+			std::string alias = "Training fixture";
+			alias.resize(workload.alias_bytes, 'A');
+			entity->mutable_aliases()->set_name(alias);
+		}
+		for (size_t i = 0; i < group; ++i) {
+			entity->set_entity_id(
+				"bench-" + std::to_string(offset + i));
+			if (!writer.Write(response))
+				return grpc::Status::CANCELLED;
+		}
+		if (workload.snapshot) {
+			std::ofstream(directory_ / "sent") << workload.messages;
+			return grpc::Status::OK;
+		}
+		if (reconnect && attempt == 1)
+			return {grpc::StatusCode::UNAVAILABLE,
+				"benchmark reconnect"};
+		while (!context->IsCancelled())
+			std::this_thread::sleep_for(5ms);
+		std::ofstream(directory_ / ("cancelled" + suffix)).put('\n');
+		return grpc::Status::CANCELLED;
+	}
+
 	grpc::Status live(grpc::ServerContext *context,
 		grpc::ServerWriter<em::StreamEntityComponentsResponse> *writer)
 	{

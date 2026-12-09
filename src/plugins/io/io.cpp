@@ -21,7 +21,8 @@ struct endpoint {
 
 struct file_state {
 	char *path;
-	sp_value *contents;
+	char *contents;
+	size_t size;
 	sp_diagnostic error;
 	bool delivered;
 };
@@ -32,10 +33,11 @@ static sp_status file_prepare(void **state, sp_settings settings,
 	yyjson_doc *doc = sp_parse(settings);
 	const char *path =
 		sp_string(yyjson_obj_get(yyjson_doc_get_root(doc), "path"));
-	auto *file = static_cast<file_state *>(calloc(1, sizeof(file_state)));
+	auto *file = static_cast<file_state *>(
+		sp_allocate_zeroed(1, sizeof(file_state)));
 	*state = file;
 	if (file && path && *path)
-		file->path = strdup(path);
+		file->path = sp_copy_string(path);
 	yyjson_doc_free(doc);
 	return file && file->path ? SP_OK : sp_fail(diag, "invalid file path");
 }
@@ -43,22 +45,16 @@ static sp_status file_prepare(void **state, sp_settings settings,
 static void file_destroy(void *state)
 {
 	auto *file = static_cast<file_state *>(state);
-	sp_value_release(file->contents);
-	free(file->path);
-	free(file);
+	sp_deallocate(file->contents);
+	sp_deallocate(file->path);
+	sp_deallocate(file);
 }
 
 static sp_status file_open(void *state, sp_diagnostic *)
 {
 	auto *file = static_cast<file_state *>(state);
-	size_t size = 0;
-	char *data = sp_read_file(file->path, &size, &file->error);
-	if (data) {
-		file->contents = sp_make_octets(data, size);
-		free(data);
-		if (!file->contents)
-			sp_fail(&file->error, "could not stage file contents");
-	}
+	file->contents =
+		sp_read_pooled_file(file->path, &file->size, &file->error);
 	/* A read failure belongs to the first event. */
 	return SP_OK;
 }
@@ -75,8 +71,11 @@ static sp_status file_read(void *state, uint64_t, const sp_value *const *,
 			*diag = file->error;
 		return SP_ERROR;
 	}
-	sp_value *value = file->contents;
+	sp_value *value = sp_make_octets(file->contents, file->size);
+	sp_deallocate(file->contents);
 	file->contents = nullptr;
+	if (!value)
+		return sp_fail(diag, "could not publish file contents");
 	return sp_emit_owned(emit, context, 0, value);
 }
 
@@ -111,7 +110,8 @@ static bool parse_multicast_interface(endpoint *ep, yyjson_val *value)
 static sp_status make_endpoint(
 	void **state, sp_settings settings, sp_diagnostic *diag, bool multicast)
 {
-	auto *ep = static_cast<endpoint *>(calloc(1, sizeof(endpoint)));
+	auto *ep = static_cast<endpoint *>(
+		sp_allocate_zeroed(1, sizeof(endpoint)));
 	if (!ep)
 		return sp_fail(diag, "could not allocate endpoint");
 	*state = ep;
@@ -196,7 +196,7 @@ static void endpoint_destroy(void *state)
 	auto *ep = static_cast<endpoint *>(state);
 	if (ep->fd >= 0)
 		close(ep->fd);
-	free(ep);
+	sp_deallocate(ep);
 }
 
 static sp_status udp_receive(void *state, uint64_t, const sp_value *const *,
@@ -237,20 +237,46 @@ static const sp_setting path[] = {{"path", "text", 1}};
 static const sp_setting udp[] = {{"address", "text", 1}, {"port", "u64", 1}};
 static const sp_setting multicast[] = {
 	{"group", "text", 1}, {"port", "u64", 1}, {"interface", "text", 0}};
+
+static sp_status produce_file(void *state, uint64_t, bool,
+	const sp_value *const *, size_t, sp_event_writer *writer,
+	sp_diagnostic *diag)
+{
+	return sp_produce_one(file_read, state, writer, diag);
+}
+
+static sp_status produce_datagram(void *state, uint64_t, bool,
+	const sp_value *const *, size_t, sp_event_writer *writer,
+	sp_diagnostic *diag)
+{
+	return sp_produce_one(udp_receive, state, writer, diag);
+}
+
+static const sp_producer producers[] = {
+	{{"file.read", "Read message file", nullptr, 0, data, 1, path, 1,
+		 SP_SOURCE, file_prepare, file_open, nullptr, file_destroy},
+		produce_file, nullptr},
+	{{"udp.receive", "Receive UDP", nullptr, 0, data, 1, udp, 2, SP_SOURCE,
+		 udp_prepare, udp_receive_open, nullptr, endpoint_destroy},
+		produce_datagram, nullptr},
+	{{"multicast.receive", "Receive IPv4 multicast", nullptr, 0, data, 1,
+		 multicast, 3, SP_SOURCE, multicast_prepare, udp_receive_open,
+		 nullptr, endpoint_destroy},
+		produce_datagram, nullptr}};
+
 static const sp_action actions[] = {
-	{"file.read", "Read message file", nullptr, 0, data, 1, path, 1,
-		SP_SOURCE, file_prepare, file_open, file_read, file_destroy},
 	{"file.write", "Write message file", data, 1, nullptr, 0, path, 1, 0,
 		file_prepare, nullptr, file_write, file_destroy},
-	{"udp.receive", "Receive UDP", nullptr, 0, data, 1, udp, 2, SP_SOURCE,
-		udp_prepare, udp_receive_open, udp_receive, endpoint_destroy},
 	{"udp.send", "Send UDP", data, 1, nullptr, 0, udp, 2, 0, udp_prepare,
-		udp_send_open, udp_send, endpoint_destroy},
-	{"multicast.receive", "Receive IPv4 multicast", nullptr, 0, data, 1,
-		multicast, 3, SP_SOURCE, multicast_prepare, udp_receive_open,
-		udp_receive, endpoint_destroy}};
+		udp_send_open, udp_send, endpoint_destroy}};
 
-sp_status sp_io_register(const sp_host_v3 *host)
+sp_status sp_io_register(const sp_host_v4 *host)
 {
-	return sp_register(host, actions, SP_COUNT(actions));
+	for (const auto &producer : producers)
+		if (host->add_producer(host->context, &producer) != SP_OK)
+			return SP_ERROR;
+	for (const auto &action : actions)
+		if (host->add_action(host->context, &action) != SP_OK)
+			return SP_ERROR;
+	return SP_OK;
 }

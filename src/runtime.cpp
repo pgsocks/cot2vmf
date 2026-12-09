@@ -46,6 +46,14 @@ sp_status sp_runtime_register(sp_runtime *runtime, sp_register_fn_v3 entry,
 	return sp_registry_register(&runtime->registry, entry, diag);
 }
 
+sp_status sp_runtime_register_v4(sp_runtime *runtime, sp_register_fn_v4 entry,
+	sp_diagnostic *diag)
+{
+	if (!registration_open(runtime))
+		return sp_fail(diag, "runtime registration is closed");
+	return sp_registry_register_v4(&runtime->registry, entry, diag);
+}
+
 sp_status sp_runtime_load_module(
 	sp_runtime *runtime, const char *path, sp_diagnostic *diag)
 {

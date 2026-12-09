@@ -44,7 +44,7 @@ static void destroy_xml(void *object)
 {
 	auto *xml = static_cast<sp_xml *>(object);
 	xmlFreeDoc(xml->document);
-	free(xml);
+	sp_deallocate(xml);
 }
 
 static sp_value *parse_xml_literal(
@@ -67,7 +67,8 @@ sp_value *sp_make_xml(const char *text, size_t size)
 {
 	if (!text || !size || size > SP_VALUE_LIMIT || memchr(text, 0, size))
 		return nullptr;
-	auto *xml = static_cast<sp_xml *>(malloc(sizeof(sp_xml) + size + 1));
+	auto *xml = static_cast<sp_xml *>(
+		sp_allocate(sizeof(sp_xml) + size + 1));
 	if (!xml)
 		return nullptr;
 	auto *copy = reinterpret_cast<char *>(xml + 1);
@@ -75,7 +76,7 @@ sp_value *sp_make_xml(const char *text, size_t size)
 	copy[size] = '\0';
 	xmlDocPtr doc = parse_xml(copy, size);
 	if (!doc) {
-		free(xml);
+		sp_deallocate(xml);
 		return nullptr;
 	}
 	*xml = {copy, size, doc};
@@ -147,7 +148,8 @@ static void quiet_xml(void *, const xmlError *) {}
 static sp_status xpath_prepare(void **state, sp_settings settings,
 	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
-	auto *select = static_cast<selection *>(calloc(1, sizeof(selection)));
+	auto *select = static_cast<selection *>(
+		sp_allocate_zeroed(1, sizeof(selection)));
 	if (!select)
 		return sp_fail(diag, "could not allocate XPath");
 	*state = select;
@@ -170,7 +172,7 @@ static void xpath_destroy(void *state)
 	auto *select = static_cast<selection *>(state);
 	xmlXPathFreeCompExpr(select->path);
 	yyjson_doc_free(select->settings);
-	free(select);
+	sp_deallocate(select);
 }
 
 static sp_status xpath(void *state, uint64_t, const sp_value *const *in, size_t,

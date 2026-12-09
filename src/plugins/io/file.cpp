@@ -8,7 +8,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-char *sp_read_file(const char *path, size_t *size, sp_diagnostic *diag)
+static char *read_file(const char *path, size_t *size, sp_diagnostic *diag,
+	bool pooled)
 {
 	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0) {
@@ -22,13 +23,18 @@ char *sp_read_file(const char *path, size_t *size, sp_diagnostic *diag)
 	if (!fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_size >= 0 &&
 		info.st_size <= SP_VALUE_MAX_BYTES) {
 		size_t len = info.st_size;
-		data = static_cast<char *>(malloc(len + 1));
+		data = static_cast<char *>(
+			pooled ? sp_allocate(len + 1) : malloc(len + 1));
 		size_t offset = 0;
+		unsigned interrupt_retries = 32;
 		while (data && offset < len) {
 			ssize_t read_size =
 				read(fd, data + offset, len - offset);
-			if (read_size < 0 && errno == EINTR)
+			if (read_size < 0 && errno == EINTR &&
+				interrupt_retries) {
+				--interrupt_retries;
 				continue;
+			}
 			if (read_size <= 0)
 				break;
 			offset += read_size;
@@ -37,7 +43,10 @@ char *sp_read_file(const char *path, size_t *size, sp_diagnostic *diag)
 			*size = len;
 			data[len] = 0;
 		} else {
-			free(data);
+			if (pooled)
+				sp_deallocate(data);
+			else
+				free(data);
 			data = nullptr;
 		}
 	}
@@ -46,6 +55,16 @@ char *sp_read_file(const char *path, size_t *size, sp_diagnostic *diag)
 		snprintf(diag->text, sizeof(diag->text),
 			"%s: could not read bounded regular file", path);
 	return data;
+}
+
+char *sp_read_file(const char *path, size_t *size, sp_diagnostic *diag)
+{
+	return read_file(path, size, diag, false);
+}
+
+char *sp_read_pooled_file(const char *path, size_t *size, sp_diagnostic *diag)
+{
+	return read_file(path, size, diag, true);
 }
 
 static bool write_all(int fd, const uint8_t *bytes, size_t size)
@@ -65,10 +84,20 @@ static bool write_all(int fd, const uint8_t *bytes, size_t size)
 sp_status sp_write_file(
 	const char *path, const void *data, size_t size, sp_diagnostic *diag)
 {
-	char *temp = nullptr;
-	int fd = asprintf(&temp, "%s.stream-XXXXXX", path) < 0
-			 ? -1
-			 : mkostemp(temp, O_CLOEXEC);
+	static const char suffix[] = ".stream-XXXXXX";
+	size_t length = strlen(path);
+	char *temp = length <= SIZE_MAX - sizeof(suffix) ?
+		static_cast<char *>(sp_allocate(length + sizeof(suffix))) :
+		nullptr;
+	if (!temp) {
+		if (diag)
+			snprintf(diag->text, sizeof(diag->text),
+				"could not allocate file write path");
+		return SP_ERROR;
+	}
+	memcpy(temp, path, length);
+	memcpy(temp + length, suffix, sizeof(suffix));
+	int fd = mkostemp(temp, O_CLOEXEC);
 	bool ok = false;
 	if (fd >= 0) {
 		bool wrote =
@@ -83,6 +112,6 @@ sp_status sp_write_file(
 	if (!ok && diag)
 		snprintf(diag->text, sizeof(diag->text), "file write: %s",
 			strerror(errno));
-	free(temp);
+	sp_deallocate(temp);
 	return ok ? SP_OK : SP_ERROR;
 }

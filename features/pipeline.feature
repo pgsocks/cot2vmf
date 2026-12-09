@@ -38,6 +38,9 @@ Feature: Run a typed stream pipeline
   Scenario: Discover the same types and run JSON through static and shared modules
     Then the "plugins" pipeline check succeeds
 
+  Scenario: Expand nested JSON arrays under a bounded event queue
+    Then the "json-child-events" pipeline check succeeds
+
   Scenario: A C11 host pumps events through a statically registered producer and shared JSON actions
     Then the "runtime" pipeline check succeeds
 
@@ -52,3 +55,9 @@ Feature: Run a typed stream pipeline
 
   Scenario: Report Lattice authentication failure without exposing credentials
     Then the "lattice-auth" pipeline check succeeds
+
+  Scenario: Reject an oversized Lattice response before publishing an event
+    Then the "lattice-oversize" pipeline check succeeds
+
+  Scenario: Repeatedly cancel and unload a Lattice source in one host process
+    Then the "lattice-lifecycle" pipeline check succeeds

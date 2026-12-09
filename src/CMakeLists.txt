@@ -4,12 +4,13 @@ set(runtime_install_dir "${CMAKE_INSTALL_LIBDIR}/stream-pipeline")
 set(package_install_dir "${CMAKE_INSTALL_LIBDIR}/cmake/StreamPipeline")
 
 # All modules use the same implementation for the ABI's opaque value handles.
-add_library(sp_values SHARED native_value.cpp value.cpp
+add_library(sp_values SHARED native_value.cpp value.cpp memory.cpp
 	plugins/json/json_value.cpp)
 target_include_directories(sp_values PUBLIC
 	"$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
 	"$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
-target_link_libraries(sp_values PRIVATE yyjson)
+find_package(Threads REQUIRED)
+target_link_libraries(sp_values PRIVATE yyjson Threads::Threads)
 set_target_properties(sp_values PROPERTIES SOVERSION 2 EXPORT_NAME values)
 
 add_subdirectory(plugins/support)

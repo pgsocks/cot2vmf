@@ -1,32 +1,41 @@
-#include "event_frame.h"
+#include "entity_event.h"
 #include "json_value.h"
 #include "plugin_support.h"
+#include "protocol.h"
 
+#ifdef SP_LATTICE_ASYNC
+#include "async_source.h"
+#else
+#include "event_frame.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <signal.h>
 #include <spawn.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
-static const char subscriber_name[] = "stream-lattice-subscriber";
+#include <stdlib.h>
+#include <string.h>
+
 static const char default_components[] = "aliases";
 
 struct lattice_source {
+#ifdef SP_LATTICE_ASYNC
+	lattice_async_source *async;
+#else
 	lattice_frame_reader frame;
 	int fd;
 	pid_t child;
-	char *components;
-	bool snapshot;
-	bool all_components;
 	bool closing;
 	bool killed;
 	timespec reap_at;
+#endif
+	char *components;
+	bool snapshot;
+	bool all_components;
 };
 
 static char *copy_components(yyjson_val *value)
@@ -53,7 +62,7 @@ static char *copy_components(yyjson_val *value)
 		}
 		++count;
 	}
-	char *result = static_cast<char *>(malloc(total + 1));
+	char *result = static_cast<char *>(sp_allocate(total + 1));
 	if (!result)
 		return nullptr;
 	char *next = result;
@@ -92,30 +101,43 @@ static sp_status prepare_source(void **state, sp_settings settings,
 		valid = false;
 	if (!valid) {
 		yyjson_doc_free(doc);
-		free(component_list);
+		sp_deallocate(component_list);
 		return sp_fail(diag, "invalid Lattice stream settings");
 	}
 	bool preexisting = yyjson_get_bool(snapshot);
 	bool include_all = yyjson_get_bool(all_components);
 	if (!include_all && !components)
-		component_list = strdup(default_components);
+		component_list = sp_copy_string(default_components);
 	yyjson_doc_free(doc);
 	if (!component_list && !include_all)
 		return sp_fail(diag, "could not allocate Lattice component settings");
 
 	auto *source = static_cast<lattice_source *>(
-		calloc(1, sizeof(lattice_source)));
+		sp_allocate_zeroed(1, sizeof(lattice_source)));
 	if (!source) {
-		free(component_list);
+		sp_deallocate(component_list);
 		return sp_fail(diag, "could not allocate Lattice stream state");
 	}
+#ifndef SP_LATTICE_ASYNC
+	source->frame.body =
+		static_cast<char *>(sp_allocate(SP_VALUE_MAX_BYTES));
+	if (!source->frame.body) {
+		sp_deallocate(component_list);
+		sp_deallocate(source);
+		return sp_fail(diag, "could not allocate Lattice frame buffer");
+	}
+	source->frame.body_capacity = SP_VALUE_MAX_BYTES;
 	source->fd = -1;
+#endif
 	source->components = component_list;
 	source->snapshot = preexisting;
 	source->all_components = include_all;
 	*state = source;
 	return SP_OK;
 }
+
+#ifndef SP_LATTICE_ASYNC
+static const char subscriber_name[] = "stream-lattice-subscriber";
 
 static char *subscriber_path()
 {
@@ -128,7 +150,7 @@ static char *subscriber_path()
 	const char *slash = strrchr(path, '/');
 	size_t directory = slash - path + 1;
 	char *subscriber = static_cast<char *>(
-		malloc(directory + sizeof(subscriber_name)));
+		sp_allocate(directory + sizeof(subscriber_name)));
 	if (subscriber) {
 		memcpy(subscriber, path, directory);
 		memcpy(subscriber + directory, subscriber_name,
@@ -187,12 +209,12 @@ static sp_status open_source(void *state, sp_diagnostic *diag)
 		return sp_fail(diag, "could not locate the Lattice subscriber");
 	int sockets[2];
 	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) < 0) {
-		free(path);
+		sp_deallocate(path);
 		return sp_fail(diag, "could not open Lattice socket");
 	}
 	int error = spawn_subscriber(source, path, sockets[1]);
 	close(sockets[1]);
-	free(path);
+	sp_deallocate(path);
 	if (error) {
 		close(sockets[0]);
 		return sp_fail(diag, "could not start Lattice subscriber: %s",
@@ -242,11 +264,8 @@ static bool reap_subscriber(lattice_source *source)
 	return false;
 }
 
-static void destroy_source(void *state)
+static void destroy_transport(lattice_source *source)
 {
-	auto *source = static_cast<lattice_source *>(state);
-	if (!source)
-		return;
 	close_source(source);
 	while (!reap_subscriber(source) && !source->killed) {
 		const timespec interval = {0, 5000000};
@@ -255,22 +274,21 @@ static void destroy_source(void *state)
 	if (source->child)
 		while (waitpid(source->child, nullptr, 0) < 0 && errno == EINTR)
 			;
-	free(source->components);
-	free(source);
+	sp_deallocate(source->frame.body);
 }
 
 static sp_status emit_event(lattice_source *source, sp_emit emit, void *context,
 	sp_diagnostic *diag)
 {
 	lattice_frame_reader *frame = &source->frame;
-	yyjson_doc *doc = yyjson_read(frame->body, frame->size, 0);
+	sp_value *event = lattice_entity_event_parse(
+		frame->body, frame->size, diag);
 	lattice_frame_clear(frame);
-	if (!yyjson_is_obj(yyjson_doc_get_root(doc))) {
-		yyjson_doc_free(doc);
+	if (!event) {
 		close_source(source);
-		return sp_fail(diag, "invalid JSON from Lattice subscriber");
+		return SP_ERROR;
 	}
-	if (sp_emit_owned(emit, context, 0, sp_json_from_doc(doc)) != SP_OK)
+	if (sp_emit_owned(emit, context, 0, event) != SP_OK)
 		return sp_fail(diag, "could not emit Lattice entity event");
 	return SP_OK;
 }
@@ -286,7 +304,7 @@ static sp_status poll_source(void *state, uint64_t, const sp_value *const *,
 	if (status == SP_IDLE)
 		return status;
 	if (status == SP_OK) {
-		if (frame->header[0] == LATTICE_EVENT_FRAME)
+		if (frame->header[0] == LATTICE_PROTO_EVENT_FRAME)
 			return emit_event(source, emit, context, diag);
 		if (frame->header[0] == LATTICE_ERROR_FRAME)
 			status = sp_fail(diag, "%.*s",
@@ -297,23 +315,85 @@ static sp_status poll_source(void *state, uint64_t, const sp_value *const *,
 	close_source(source);
 	return status;
 }
+#else
+static sp_status open_source(void *state, sp_diagnostic *diag)
+{
+	auto *source = static_cast<lattice_source *>(state);
+	return lattice_async_open(source->snapshot, source->all_components,
+		source->components, &source->async, diag);
+}
+
+static void destroy_transport(lattice_source *source)
+{
+	lattice_async_destroy(source->async);
+}
+
+static void reset_source(void *state)
+{
+	auto *source = static_cast<lattice_source *>(state);
+	lattice_async_cancel(source->async);
+}
+#endif
+
+static void destroy_source(void *state)
+{
+	auto *source = static_cast<lattice_source *>(state);
+	if (!source)
+		return;
+	destroy_transport(source);
+	sp_deallocate(source->components);
+	sp_deallocate(source);
+}
 
 static const sp_setting settings[] = {
 	{"snapshot", "bool", 0},
 	{"components", "json", 0},
 	{"include_all_components", "bool", 0}};
-static const sp_port outputs[] = {{"event", "json", 0}};
-static const sp_action actions[] = {
+static const sp_port outputs[] = {{"event", "lattice.entity_event", 0}};
+
+static sp_status produce_source(void *state, uint64_t, bool,
+	const sp_value *const *, size_t, sp_event_writer *writer,
+	sp_diagnostic *diag)
+{
+#ifdef SP_LATTICE_ASYNC
+	auto *source = static_cast<lattice_source *>(state);
+	return lattice_async_poll(source->async, writer, diag);
+#else
+	return sp_produce_one(poll_source, state, writer, diag);
+#endif
+}
+
+static const sp_producer producer = {
 	{"lattice.entity.stream", "Stream Lattice Entities", nullptr, 0,
 		outputs, SP_COUNT(outputs), settings, SP_COUNT(settings),
-		SP_SOURCE, prepare_source, open_source, poll_source,
-		destroy_source}
+		SP_SOURCE, prepare_source, open_source, nullptr,
+		destroy_source},
+	produce_source,
+#ifdef SP_LATTICE_ASYNC
+	reset_source
+#else
+	nullptr
+#endif
 };
 
-extern "C" __attribute__((visibility("default"))) sp_status sp_register_v3(
-	const sp_host_v3 *host)
+extern "C" __attribute__((visibility("default"))) sp_status sp_register_v4(
+	const sp_host_v4 *host)
 {
-	if (sp_json_register_type(host) != SP_OK)
+	if (sp_json_register_type_v4(host) != SP_OK ||
+		lattice_entity_event_register(host) != SP_OK)
 		return SP_ERROR;
-	return sp_register(host, actions, SP_COUNT(actions));
+	sp_action_memory memory = {};
+	/* Component settings plus backend state, excluding the SDK heap. */
+	size_t backend_bytes = SP_VALUE_MAX_BYTES;
+#ifdef SP_LATTICE_ASYNC
+	backend_bytes = lattice_async_state_size();
+#endif
+	if (!sp_memory_required(SP_VALUE_MAX_BYTES + 1u +
+		    sizeof(lattice_source) + backend_bytes, 3,
+		    &memory.persistent_bytes) ||
+		!sp_memory_required(8192u, 1, &memory.scratch_bytes) ||
+		host->add_producer(host->context, &producer) != SP_OK)
+		return SP_ERROR;
+	return host->add_action_memory(
+		host->context, &producer.action, &memory);
 }

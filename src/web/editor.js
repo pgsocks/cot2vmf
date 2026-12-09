@@ -42,15 +42,38 @@ let lastStatus;
 const drafts = new Map();
 const clauseIds = new WeakMap();
 let nextClauseId = 0;
-const empty = () => ({format: "stream-pipeline/2", entry: {name: "main", nodes: []},
+const empty = () => ({format: "stream-pipeline/3", entry: {name: "main", nodes: []},
 	records: {}, pipelines: {}});
 const parse = text => JSON.parse(text, (_, value, context) =>
 	typeof value === "number" && !Number.isSafeInteger(value) &&
 	context && decimalInteger.test(context.source) ? JSON.rawJSON(context.source) : value);
 const pretty = value => JSON.stringify(value, null, 2);
-const concrete = (type, card) => type.startsWith("$type") ?
-	(card?.settings?.type || "?") + type.slice(5) : type;
-const v2 = () => flow.format === "stream-pipeline/2";
+const exactLists = () => flow.format === "stream-pipeline/3";
+const isProject = () => exactLists() || flow.format === "stream-pipeline/2";
+const listParts = type => /^(.*)\[(0|[1-9][0-9]*|N(?:-1)?)?\]$/.exec(type);
+function concrete(type, card) {
+	if (!type.startsWith("$type")) return type;
+	const item = card?.settings?.type || "?";
+	const suffix = type.slice(5);
+	if (exactLists() && card?.action === "array.make" && suffix === "[]")
+		return `${item}[${ports(card).filter(port => port.family).length}]`;
+	return item + suffix;
+}
+
+function listBase(type) {
+	let list;
+	while ((list = listParts(type))) type = list[1];
+	return type;
+}
+
+function compatible(expected, actual) {
+	if (expected === "any" || expected === actual) return true;
+	if (!exactLists()) return false;
+	const wanted = listParts(expected);
+	const provided = listParts(actual);
+	return Boolean(wanted && provided && (wanted[2] === undefined || wanted[2] === "N") &&
+		compatible(wanted[1], provided[1]));
+}
 const owns = (map, name) => map && Object.hasOwn(map, name) ? map[name] : undefined;
 const records = () => flow.records || {};
 const pipelines = () => flow.pipelines || {};
@@ -58,7 +81,7 @@ const recordName = type => /^record<([^>]+)>$/.exec(type || "")?.[1];
 const members = type => owns(records(), recordName(type));
 const pipelineHere = () => view.kind === "pipeline" ? owns(pipelines(), view.name) : undefined;
 const clauseHere = () => pipelineHere()?.clauses[view.clause];
-const graph = () => !v2() ? flow : view.kind === "entry" ? flow.entry :
+const graph = () => !isProject() ? flow : view.kind === "entry" ? flow.entry :
 	view.kind === "pipeline" ? clauseHere() : undefined;
 const nodes = () => graph()?.nodes || [];
 const cardById = id => nodes().find(node => node.id === id);
@@ -81,7 +104,7 @@ function cardDefinition(card) {
 		return definition && {label: cardAction(card), settings: [],
 			inputs: portDefinitions(definition.inputs), outputs: [outputPort(definition.result)]};
 	}
-	if (v2() && (card.action === "record.make" || card.action === "record.get")) {
+	if (isProject() && (card.action === "record.make" || card.action === "record.get")) {
 		const type = card.settings?.type || "?";
 		const fields = members(type);
 		const make = card.action === "record.make";
@@ -132,7 +155,7 @@ function refreshPalette() {
 	if (view.kind === "record" || !graph()) return;
 	const available = [...actions.values()].filter(action =>
 		action.name !== "vmf.field" && (view.kind !== "pipeline" || action.callable));
-	if (v2()) {
+	if (isProject()) {
 		if (Object.keys(records()).length) {
 			for (const name of ["record.make", "record.get"])
 				available.push({name, label: cardDefinition({action: name}).label});
@@ -471,8 +494,7 @@ function field(parent, title, key, type, value, change, required = false) {
 	const form = moduleTypes.get(type);
 	const isText = type === "text" || form === "text";
 	const isNumber = numericType(type);
-	const multiline = form === "json" || type === "bits" || type === "tuple" ||
-		type.endsWith("[]");
+	const multiline = form === "json" || type === "bits" || type === "tuple" || listParts(type);
 	const input = element(multiline ? "textarea" : "input");
 	const bounds = isNumber && integerBounds[type];
 	const updateStepping = () => {
@@ -668,6 +690,10 @@ function addSetting(form, card, setting) {
 				if (card.action === "record.get") delete card.settings.field;
 				edit(); render();
 			});
+		if (exactLists() && card.action.startsWith("array."))
+			listTypeEditor(form, key, value, next => types.includes(listBase(next)), next => {
+				setEntry(card.settings, key, next); edit(); render();
+			});
 		return;
 	}
 	if (key === "protocol" || key === "profile") {
@@ -706,7 +732,7 @@ function addSetting(form, card, setting) {
 }
 
 function defaultLiteral(type) {
-	if (type.endsWith("[]") || type === "tuple") return [];
+	if (listParts(type) || type === "tuple") return [];
 	if (type === "i64" || type === "u64" || type === "f64") return 0;
 	if (type === "bool") return false;
 	if (type === "bits") return {hex: "", count: 0};
@@ -717,18 +743,22 @@ function defaultLiteral(type) {
 function bindingRow(container, port, binding, change, card) {
 	const row = element("div", undefined, "input-row");
 	const type = concrete(port.type, card);
+	const list = listParts(type);
+	const generic = exactLists() && list && (list[2] === undefined || list[2] === "N");
 	const key = draftKey(card ? card.id + ".inputs." + port.name : "clause." + port.name);
 	row.append(element("h4", `${port.name} · ${type}${port.optional ? " · optional" : ""}`));
 	const candidates = new Map(port.family ? [] : [["", ["Unbound", undefined]]]);
 	if (port.allowAbsent) candidates.set("absent", ["Absent", {absent: true}]);
-	if (type === "any" || type === "?" || literalTypes().includes(type.replace(/(\[\])+$/, "")))
-		candidates.set("literal", ["Typed literal", {type: type === "any" || type === "?" ? "text" : type}]);
+	if (type === "any" || type === "?" || literalTypes().includes(listBase(type))) {
+		const initial = generic ? `${list[1]}[0]` : type === "any" || type === "?" ? "text" : type;
+		candidates.set("literal", ["Typed literal", {type: initial}]);
+	}
 	for (const source of nodes()) {
 		const def = cardDefinition(source);
 		if (source === card || (card && cardDefinition(card)?.startup && !def?.startup)) continue;
 		for (const output of def?.outputs || []) {
 			const actual = concrete(output.type, source);
-			if (type !== "any" && type !== actual) continue;
+			if (!compatible(type, actual)) continue;
 			const value = {node: source.id, output: output.name};
 			const name = cardReference(source.id, customName(source));
 			candidates.set(JSON.stringify(value), [`${name} → ${output.name} (${actual})`, value]);
@@ -736,7 +766,7 @@ function bindingRow(container, port, binding, change, card) {
 	}
 	if (!card || !cardDefinition(card)?.startup) {
 		for (const [name, variable] of variables()) {
-			if (type !== "any" && type !== variable.type) continue;
+			if (!compatible(type, variable.type)) continue;
 			const value = {var: name};
 			candidates.set(JSON.stringify(value), [`Parameter ${name} (${variable.type})`, value]);
 		}
@@ -757,15 +787,20 @@ function bindingRow(container, port, binding, change, card) {
 			render();
 		});
 	if (choice === "literal" && typeof binding?.type === "string") {
-		if (type === "any") {
+		if (type === "any" || generic) {
 			const names = literalTypes();
-			const types = [...new Set([...names, ...names.map(type => type + "[]"), binding.type])];
-			picker(row, `${port.name} literal type`, types.map(type => [type, type]), binding.type,
-				next => {
-					binding.type = next; binding.value = defaultLiteral(next);
-					drafts.delete(key);
-					edit(); render();
-				});
+			const types = exactLists() ? [...names, binding.type] :
+				[...names, ...names.map(type => type + "[]"), binding.type];
+			const setType = next => {
+				binding.type = next;
+				binding.value = defaultLiteral(next);
+				drafts.delete(key);
+				edit(); render();
+			};
+			if (!generic) picker(row, `${port.name} literal type`,
+				[...new Set(types)].map(type => [type, type]), binding.type, setType);
+			if (exactLists()) listTypeEditor(row, `${port.name} literal type`, binding.type,
+				next => names.includes(listBase(next)) && (!generic || compatible(type, next)), setType);
 		}
 		const changeLiteral = next => setEntry(binding, "value", next);
 		if (port.name === "occurrence" && binding.type === "u64[]" && vmfAddressCard(card))
@@ -943,10 +978,34 @@ function layoutElement(parent, card, value, path, replace) {
 
 function typeChoices(current, all = false) {
 	const types = [...primitiveTypes, ...moduleTypes.keys()];
-	if (v2()) types.push(...Object.keys(records()).map(name => `record<${name}>`));
+	if (isProject()) types.push(...Object.keys(records()).map(name => `record<${name}>`));
 	if (all) types.push("tuple");
-	return [...new Set([...types, ...types.map(type => type + "[]"), current])]
+	if (!exactLists()) types.push(...types.map(type => type + "[]"));
+	return [...new Set([...types, current])]
 		.filter(type => type && type.length <= 31);
+}
+
+function listTypeEditor(parent, label, type, accepts, choose, symbolic = false) {
+	const controls = element("div", undefined, "name-form");
+	const input = labeled(controls, `${label} list shape`, element("input"));
+	input.maxLength = 31;
+	input.placeholder = symbolic ? "u64[4] or u64[N]" : "u64[4]";
+	if (listParts(type)) input.value = type;
+	const apply = () => {
+		const next = input.value.trim();
+		const shape = /^(?:[^\[\]]+)(?:\[(?:0|[1-9][0-9]*)\])*\[(0|[1-9][0-9]*|N)\]$/.exec(next);
+		const valid = shape && (shape[1] !== "N" || symbolic) && accepts(next);
+		input.setCustomValidity(valid ? "" : "Enter a supported element type and list length.");
+		if (input.reportValidity()) choose(next);
+	};
+	input.addEventListener("input", () => input.setCustomValidity(""));
+	input.addEventListener("keydown", event => {
+		if (event.key !== "Enter") return;
+		event.preventDefault();
+		apply();
+	});
+	controls.append(button("Apply list type", apply, `Apply ${label} list type`));
+	parent.append(controls);
 }
 
 function variables() {
@@ -956,9 +1015,16 @@ function variables() {
 	const result = new Map(parameters);
 	for (const [name, spec] of parameters) {
 		const pattern = owns(clause.patterns, name);
+		const list = listParts(spec.type);
+		if (pattern?.tag === "empty" && list?.[2] === "N")
+			result.set(name, {type: `${list[1]}[0]`});
 		if (pattern?.tag === "cons") {
-			if (pattern.head) result.set(pattern.head, {type: spec.type.slice(0, -2)});
-			if (pattern.tail) result.set(pattern.tail, {type: spec.type});
+			if (!list) continue;
+			if (pattern.head) result.set(pattern.head, {type: list[1]});
+			const length = list[2];
+			const tail = length === "N" ? `${list[1]}[N-1]` :
+				decimalInteger.test(length) && length !== "0" ? `${list[1]}[${BigInt(length) - 1n}]` : spec.type;
+			if (pattern.tail) result.set(pattern.tail, {type: tail});
 		}
 		if (pattern?.tag === "record") {
 			for (const [field, alias] of Object.entries(pattern.fields || {})) {
@@ -1031,20 +1097,21 @@ function projectNavigation() {
 	const clauses = byId("clause-tools");
 	const pipeline = pipelineHere();
 	const showActions = view.kind !== "record" && (view.kind !== "pipeline" || Boolean(clauseHere()));
-	project.hidden = !v2();
+	project.hidden = !isProject();
 	byId("action-title").hidden = byId("filter").hidden = !showActions;
-	byId("scope-title").textContent = v2() ?
+	byId("scope-title").textContent = isProject() ?
 		view.kind === "entry" ? `Entry · ${flow.entry.name}` :
 			view.kind === "record" ? `Record · ${view.name}` : `Pipeline · ${view.name}` : "Flow";
 	project.replaceChildren();
 	clauses.replaceChildren();
 	clauses.hidden = !pipeline;
-	if (!v2()) return;
+	if (!isProject()) return;
 	project.append(element("h2", "Project"),
 		selectedButton(flow.entry.name, view.kind === "entry", () => selectScope("entry"),
 			`Entry ${flow.entry.name}`),
-		button("Edit entry name", () => selectScope("entry", undefined, 0, "entry")),
-		element("h3", "Pipelines"));
+		button("Edit entry name", () => selectScope("entry", undefined, 0, "entry")));
+	if (exactLists()) project.append(button("Event queue", () => selectScope("entry", undefined, 0, "queue")));
+	project.append(element("h3", "Pipelines"));
 	for (const name of Object.keys(pipelines()))
 		project.append(selectedButton(name, view.kind === "pipeline" && view.name === name,
 			() => selectScope("pipeline", name), `Pipeline ${name}`));
@@ -1068,9 +1135,12 @@ function projectNavigation() {
 	}));
 }
 
-function chooseType(parent, label, type, choose) {
+function chooseType(parent, label, type, choose, symbolic = false) {
+	const update = next => { choose(next); edit(); render(); };
 	picker(parent, label, typeChoices(type, true).map(value => [value, value]), type,
-		value => { choose(value); edit(); render(); });
+		update);
+	if (exactLists()) listTypeEditor(parent, label, type,
+		next => typeChoices(undefined).includes(listBase(next)), update, symbolic);
 }
 
 function optionalField(parent, label, spec) {
@@ -1102,8 +1172,9 @@ function signatureInspector(panel) {
 		});
 		chooseType(row, `${name} type`, spec.type, next => {
 			spec.type = next;
-			if (pipeline.decreases === name && !next.endsWith("[]")) delete pipeline.decreases;
-		});
+			const decreases = exactLists() ? listParts(next)?.[2] === "N" : Boolean(listParts(next));
+			if (!decreases && pipeline.decreases === name) delete pipeline.decreases;
+		}, !acceptsAbsence(spec));
 		picker(row, `${name} mode`, [["", "Required"], ["optional", "Optional"], ["outcome", "Outcome"]],
 			acceptsAbsence(spec) ? spec.mode : "", value => {
 				setEntry(spec, "mode", value || undefined);
@@ -1116,7 +1187,8 @@ function signatureInspector(panel) {
 	chooseType(panel, "Result type", pipeline.result.type, next => { pipeline.result.type = next; });
 	optionalField(panel, "Result presence", pipeline.result);
 	const arrays = Object.entries(pipeline.inputs)
-		.filter(([, spec]) => !acceptsAbsence(spec) && spec.type.endsWith("[]"))
+		.filter(([, spec]) => !acceptsAbsence(spec) &&
+			(exactLists() ? listParts(spec.type)?.[2] === "N" : listParts(spec.type)))
 		.map(([name]) => [name, name]);
 	picker(panel, "Decreasing parameter", [["", "None"], ...arrays], pipeline.decreases || "",
 		next => { setEntry(pipeline, "decreases", next || undefined); edit(); });
@@ -1135,6 +1207,16 @@ function entryInspector(panel) {
 	panel.append(element("h2", "Entry name"), form);
 }
 
+function queueInspector(panel) {
+	panel.append(element("h2", "Event queue"));
+	const input = field(panel, "Event queue capacity", "event_queue_capacity", "u64",
+		flow.event_queue_capacity ?? 1, next => {
+			if (next === 0) throw Error("Expected a positive capacity");
+			flow.event_queue_capacity = next;
+		}, true);
+	input.min = "1";
+}
+
 function recordInspector(panel) {
 	const record = owns(records(), view.name);
 	panel.append(element("h2", `Record ${view.name}`));
@@ -1150,7 +1232,12 @@ function patternOptions(spec) {
 	if (spec.mode === "outcome") return [["present", "Present"], ["absent", "Absent"], ["failed", "Failed"]];
 	if (spec.mode === "optional") return [["present", "Present"], ["absent", "Absent"]];
 	if (spec.type === "bool") return [["true", "True"], ["false", "False"]];
-	if (spec.type.endsWith("[]")) return [["empty", "Empty array"], ["cons", "Head and tail"]];
+	const list = listParts(spec.type);
+	if (list) {
+		if (list[2] === "0") return [["empty", "Empty array"]];
+		if (decimalInteger.test(list[2])) return [["cons", "Head and tail"]];
+		return [["empty", "Empty array"], ["cons", "Head and tail"]];
+	}
 	if (members(spec.type)) return [["record", "Record fields"]];
 	return [];
 }
@@ -1261,9 +1348,10 @@ function inspector() {
 	const panel = byId("inspector");
 	const card = cardById(selected);
 	panel.replaceChildren();
-	if (v2() && view.kind === "entry" && panelMode === "entry") return entryInspector(panel);
-	if (v2() && view.kind === "record") return recordInspector(panel);
-	if (v2() && view.kind === "pipeline") {
+	if (isProject() && view.kind === "entry" && panelMode === "entry") return entryInspector(panel);
+	if (exactLists() && view.kind === "entry" && panelMode === "queue") return queueInspector(panel);
+	if (isProject() && view.kind === "record") return recordInspector(panel);
+	if (isProject() && view.kind === "pipeline") {
 		if (panelMode === "signature" || !clauseHere()) return signatureInspector(panel);
 		if (panelMode === "clause" || !card) return clauseInspector(panel);
 	}
@@ -1390,8 +1478,8 @@ function validProject(value) {
 
 function openFlow(value) {
 	if (!(value?.format === "stream-pipeline/1" && validNodes(value.nodes, false)) &&
-		!(value?.format === "stream-pipeline/2" && validProject(value)))
-		throw Error("Expected a stream-pipeline/1 flow or a stream-pipeline/2 project");
+		!(["stream-pipeline/2", "stream-pipeline/3"].includes(value?.format) && validProject(value)))
+		throw Error("Expected a stream-pipeline flow or project");
 	flow = value;
 	drafts.clear();
 	view = {kind: "entry"};

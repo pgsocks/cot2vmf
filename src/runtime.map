@@ -4,6 +4,7 @@ STREAM_PIPELINE_1 {
 		sp_flow_*;
 		sp_json_register_v2;
 		sp_json_register_v3;
+		sp_json_register_v4;
 	local:
 		*;
 };

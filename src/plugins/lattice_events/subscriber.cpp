@@ -1,8 +1,8 @@
+#include "entity_event.h"
 #include "protocol.h"
 
 #include "anduril/entitymanager/v1/entity_manager_api.pub.grpc.pb.h"
 
-#include <google/protobuf/util/json_util.h>
 #include <grpcpp/grpcpp.h>
 
 #include <arpa/inet.h>
@@ -66,6 +66,8 @@ static bool send_all(const void *data, size_t size)
 
 static bool send_frame(lattice_frame kind, const char *data, size_t size)
 {
+	if (!lattice_frame_size_valid(kind, size))
+		return false;
 	uint8_t header[LATTICE_FRAME_HEADER_SIZE] = {kind};
 	uint32_t length = htonl(static_cast<uint32_t>(size));
 	memcpy(header + 1, &length, sizeof(length));
@@ -106,16 +108,6 @@ static bool set_active_rpc(peer_monitor *monitor, grpc::ClientContext *rpc)
 	std::lock_guard lock(monitor->mutex);
 	monitor->active_rpc = monitor->stopped ? nullptr : rpc;
 	return !monitor->stopped;
-}
-
-static bool valid_event(const em::StreamEntityComponentsResponse &message)
-{
-	if (!message.has_entity_event())
-		return false;
-	const auto &event = message.entity_event();
-	return em::EventType_IsValid(event.event_type()) &&
-		event.event_type() != em::EVENT_TYPE_INVALID &&
-		event.has_time() && !event.entity().entity_id().empty();
 }
 
 static void set_components(em::StreamEntityComponentsRequest *request,
@@ -162,33 +154,32 @@ static attempt_result read_events(em::EntityManagerAPI::Stub *stub,
 	attempt_result result = {};
 	bool warned = false;
 	em::StreamEntityComponentsResponse response;
-	std::string json;
+	std::string encoded;
 	while (stream->Read(&response)) {
 		result.received_response = true;
 		if (!response.has_entity_event() && response.has_heartbeat())
 			continue;
-		if (!valid_event(response)) {
+		if (!response.has_entity_event() ||
+			!lattice_entity_event_valid(response.entity_event())) {
 			if (!warned)
 				fputs("Lattice stream skipped an unknown or "
 					"incomplete event\n", stderr);
 			warned = true;
 			continue;
 		}
-		json.clear();
-		auto status = google::protobuf::util::MessageToJsonString(
-			response.entity_event(), &json);
-		if (!status.ok()) {
-			result.error = "could not serialize "
-				"Lattice entity event";
-			break;
-		}
-		if (json.size() > SP_VALUE_MAX_BYTES) {
+		const auto &event = response.entity_event();
+		if (event.ByteSizeLong() > SP_VALUE_MAX_BYTES) {
 			result.error = "Lattice entity event "
 				"exceeds the value limit";
 			break;
 		}
-		if (!send_frame(LATTICE_EVENT_FRAME, json.data(),
-			json.size())) {
+		if (!event.SerializeToString(&encoded)) {
+			result.error = "could not serialize Lattice entity "
+				"event";
+			break;
+		}
+		if (!send_frame(LATTICE_PROTO_EVENT_FRAME, encoded.data(),
+			encoded.size())) {
 			result.stopped = true;
 			break;
 		}
@@ -213,6 +204,8 @@ static int report_failure(grpc::StatusCode status)
 		return send_error("Lattice stream failed: DEADLINE_EXCEEDED");
 	case grpc::StatusCode::INVALID_ARGUMENT:
 		return send_error("Lattice stream failed: INVALID_ARGUMENT");
+	case grpc::StatusCode::RESOURCE_EXHAUSTED:
+		return send_error("Lattice stream failed: RESOURCE_EXHAUSTED");
 	case grpc::StatusCode::UNAVAILABLE:
 		return send_error("Lattice stream failed: UNAVAILABLE");
 	default:

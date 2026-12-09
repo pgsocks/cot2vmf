@@ -15,6 +15,7 @@ THEN("^the \"([a-z-]+)\" pipeline check succeeds$")
 		execl(PYTHON, PYTHON, PROBE, scenario.c_str(), RUNNER,
 			JSON_MODULE, COT_ENCODE, RUNTIME_CONSUMER,
 			LATTICE_EVENTS_MODULE, LATTICE_SERVER,
+			LATTICE_LIFECYCLE,
 			static_cast<const char *>(nullptr));
 		_exit(127);
 	}

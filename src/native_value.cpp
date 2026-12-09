@@ -1,6 +1,8 @@
 #include "internal.h"
+#include "memory.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -42,16 +44,69 @@ struct sp_value {
 	} as;
 };
 
+size_t sp_value_storage_size()
+{
+	return sizeof(sp_value);
+}
+
+bool sp_list_type(const char *type, char *item, size_t capacity,
+	size_t *length)
+{
+	if (!type)
+		return false;
+	size_t size = strlen(type);
+	if (size < 3 || size > SP_TYPE_EXPRESSION_MAX_BYTES ||
+		type[size - 1] != ']')
+		return false;
+	const char *bracket = strrchr(type, '[');
+	if (!bracket || bracket == type || size_t(bracket - type) >= capacity)
+		return false;
+	const char *next = bracket + 1;
+	size_t count = 0;
+	if (!strcmp(next, "]")) {
+		count = SP_LIST_DYNAMIC;
+	} else if (!strcmp(next, "N]")) {
+		count = SP_LIST_VARIABLE;
+	} else if (!strcmp(next, "N-1]")) {
+		count = SP_LIST_TAIL;
+	} else {
+		if (*next == '0' && next[1] != ']')
+			return false;
+		const size_t maximum = SP_VALUE_MAX_BYTES / sizeof(sp_value *);
+		for (; *next != ']'; ++next) {
+			if (*next < '0' || *next > '9')
+				return false;
+			size_t digit = size_t(*next - '0');
+			if (count > (maximum - digit) / 10)
+				return false;
+			count = count * 10 + digit;
+		}
+		if (next != type + size - 1)
+			return false;
+	}
+	if (size > SP_TYPE_MAX_BYTES && count != SP_LIST_TAIL)
+		return false;
+	memcpy(item, type, bracket - type);
+	item[bracket - type] = 0;
+	*length = count;
+	return true;
+}
+
 bool sp_item_type(const char *array, char *out, size_t capacity)
 {
-	if (!array)
-		return false;
-	size_t len = strlen(array);
-	if (len < 3 || strcmp(array + len - 2, "[]") || len - 2 >= capacity)
-		return false;
-	memcpy(out, array, len - 2);
-	out[len - 2] = 0;
-	return true;
+	size_t length;
+	return sp_list_type(array, out, capacity, &length);
+}
+
+bool sp_list_name(char *out, const char *item, size_t length, size_t capacity)
+{
+	const char *marker = length == SP_LIST_DYNAMIC ? "" :
+		length == SP_LIST_VARIABLE ? "N" :
+		length == SP_LIST_TAIL ? "N-1" : nullptr;
+	int written = marker ?
+		snprintf(out, capacity, "%s[%s]", item, marker) :
+		snprintf(out, capacity, "%s[%zu]", item, length);
+	return written > 0 && size_t(written) < capacity;
 }
 
 bool sp_type_name(const char *type)
@@ -96,9 +151,21 @@ bool sp_type(const char *type)
 	if (length > 8 && !strncmp(type, "record<", 7) &&
 		type[length - 1] == '>')
 		return true; /* The project compiler resolves declared names. */
-	char item[32];
+	char item[SP_TYPE_MAX_BYTES + 1];
+	size_t count;
 	return sp_type_name(type) ||
-	       (sp_item_type(type, item, sizeof(item)) && sp_type(item));
+		(sp_list_type(type, item, sizeof(item), &count) &&
+			(count < SP_LIST_TAIL || count == SP_LIST_DYNAMIC) &&
+			sp_type(item));
+}
+
+bool sp_fixed_type(const char *type)
+{
+	char item[SP_TYPE_MAX_BYTES + 1];
+	size_t count;
+	if (sp_list_type(type, item, sizeof(item), &count))
+		return count < SP_LIST_TAIL && sp_fixed_type(item);
+	return sp_type(type);
 }
 
 bool sp_matches(const char *type, const char *actual)
@@ -110,7 +177,8 @@ static sp_value *allocate(const char *type, representation form, size_t extra)
 {
 	if (extra > SIZE_MAX - sizeof(sp_value))
 		return nullptr;
-	auto *value = static_cast<sp_value *>(malloc(sizeof(sp_value) + extra));
+	auto *value = static_cast<sp_value *>(
+		sp_allocate(sizeof(sp_value) + extra));
 	if (!value)
 		return nullptr;
 	value->references = 1;
@@ -147,7 +215,7 @@ void sp_value_release(const sp_value *value)
 	}
 	if (value->form == OBJECT)
 		value->as.object.destroy(value->as.object.data);
-	free(const_cast<sp_value *>(value));
+	sp_deallocate(const_cast<sp_value *>(value));
 }
 
 const char *sp_value_type(const sp_value *value)
@@ -292,7 +360,9 @@ sp_value *sp_make_sequence(
 		return nullptr;
 	bool tuple = !strcmp(type, "tuple");
 	char item[32];
-	if (!tuple && !sp_item_type(type, item, sizeof(item)))
+	size_t length;
+	if (!tuple && (!sp_list_type(type, item, sizeof(item), &length) ||
+		(length != SP_LIST_DYNAMIC && length != count)))
 		return nullptr;
 	unsigned depth = 1;
 	for (size_t i = 0; i < count; ++i) {
@@ -335,7 +405,14 @@ sp_value *sp_array_tail(const sp_value *value)
 {
 	if (!sp_get_count(value) || !strcmp(value->type, "tuple"))
 		return nullptr;
-	sp_value *tail = allocate(value->type, SEQUENCE, 0);
+	char item[SP_TYPE_MAX_BYTES + 1];
+	char type[SP_TYPE_MAX_BYTES + 1];
+	size_t count;
+	if (!sp_list_type(value->type, item, sizeof(item), &count) ||
+		!sp_list_name(type, item,
+			count == SP_LIST_DYNAMIC ? count : count - 1))
+		return nullptr;
+	sp_value *tail = allocate(type, SEQUENCE, 0);
 	if (!tail)
 		return nullptr;
 	const sp_value *base =

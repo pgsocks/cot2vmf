@@ -42,7 +42,7 @@ yyjson_mut_val *sp_hex(yyjson_mut_doc *doc, const void *data, size_t size)
 	if (size > SP_VALUE_LIMIT / 2)
 		return nullptr;
 	static const char digits[] = "0123456789abcdef";
-	char *hex = static_cast<char *>(malloc(size * 2 + 1));
+	char *hex = static_cast<char *>(sp_allocate(size * 2 + 1));
 	if (!hex)
 		return nullptr;
 	const uint8_t *bytes = static_cast<const uint8_t *>(data);
@@ -52,7 +52,7 @@ yyjson_mut_val *sp_hex(yyjson_mut_doc *doc, const void *data, size_t size)
 	}
 	hex[size * 2] = 0;
 	yyjson_mut_val *result = yyjson_mut_strncpy(doc, hex, size * 2);
-	free(hex);
+	sp_deallocate(hex);
 	return result;
 }
 

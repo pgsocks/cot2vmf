@@ -3,14 +3,13 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 
 static sp_status read_part(int fd, void *data, size_t size, size_t *used,
 	sp_diagnostic *diag)
 {
-	const size_t limit = 64u * 1024u;
+	const size_t limit = LATTICE_FRAME_READ_MAX_BYTES;
 	size_t left = size - *used;
 	ssize_t received = recv(fd, static_cast<char *>(data) + *used,
 		left < limit ? left : limit, MSG_DONTWAIT);
@@ -36,25 +35,11 @@ static sp_status read_header(
 	uint32_t size;
 	memcpy(&size, frame->header + 1, sizeof(size));
 	frame->size = ntohl(size);
-	bool valid = false;
-	switch (frame->header[0]) {
-	case LATTICE_EVENT_FRAME:
-		valid = frame->size && frame->size <= SP_VALUE_MAX_BYTES;
-		break;
-	case LATTICE_END_FRAME:
-		valid = frame->size == 0;
-		break;
-	case LATTICE_ERROR_FRAME:
-		valid = frame->size && frame->size <= LATTICE_ERROR_MAX_BYTES;
-		break;
-	}
-	if (!valid)
+	auto kind = static_cast<lattice_frame>(frame->header[0]);
+	if (!lattice_frame_size_valid(kind, frame->size))
 		return sp_fail(diag, "invalid Lattice subscriber frame");
-	if (frame->size) {
-		frame->body = static_cast<char *>(malloc(frame->size));
-		if (!frame->body)
-			return sp_fail(diag, "could not allocate frame body");
-	}
+	if (frame->size > frame->body_capacity)
+		return sp_fail(diag, "Lattice subscriber frame exceeds buffer");
 	return SP_OK;
 }
 
@@ -74,6 +59,7 @@ sp_status lattice_frame_read(
 
 void lattice_frame_clear(lattice_frame_reader *frame)
 {
-	free(frame->body);
-	*frame = {};
+	frame->header_used = 0;
+	frame->size = 0;
+	frame->body_used = 0;
 }

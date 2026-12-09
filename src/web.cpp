@@ -244,7 +244,7 @@ static int send_status(mg_connection *conn, server *web)
 
 static int load_saved(mg_connection *conn, server *web)
 {
-	static const char empty_project[] = "{\"format\":\"stream-pipeline/2\","
+	static const char empty_project[] = "{\"format\":\"stream-pipeline/3\","
 		"\"entry\":{\"name\":\"main\",\"nodes\":[]},"
 		"\"records\":{},\"pipelines\":{}}";
 	if (access(web->path, F_OK) && errno == ENOENT)

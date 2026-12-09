@@ -1,3 +1,4 @@
+#include "memory.h"
 #include "record.h"
 #include "vmf_plugin.h"
 
@@ -20,6 +21,16 @@ struct call_frame {
 };
 
 struct node;
+struct producer_context;
+
+struct queued_event {
+	const sp_value *values[SP_PORT_LIMIT];
+	sp_diagnostic error;
+	uint64_t permit;
+	size_t next;
+	size_t reserved_next;
+	bool failed;
+};
 
 struct binding {
 	node *producer;
@@ -40,6 +51,9 @@ enum graph_state {
 
 struct node {
 	const sp_action *action;
+	const sp_producer *producer;
+	producer_context *production;
+	const node *domain;
 	sp_action generated;
 	sp_port *generated_inputs;
 	sp_port generated_output;
@@ -66,6 +80,20 @@ struct node {
 	sp_diagnostic error;
 };
 
+struct producer_context {
+	node *card;
+	producer_context *parent;
+	producer_context *sibling;
+	producer_context *children;
+	producer_context *last_child;
+	const sp_value *inputs[SP_PORT_LIMIT];
+	uint64_t parent_event;
+	size_t head;
+	size_t tail;
+	bool started;
+	bool complete;
+};
+
 struct sp_graph {
 	const sp_registry *registry;
 	yyjson_doc *document;
@@ -83,6 +111,13 @@ struct sp_graph {
 	node **sources;
 	size_t source_count;
 	size_t source_cursor;
+	queued_event *events;
+	size_t event_capacity;
+	sp_memory_pool *memory;
+	size_t free_event;
+	producer_context *producers;
+	size_t producer_count;
+	producer_context *active_producer;
 	uint64_t event_id;
 	graph_state state;
 	bool pumping;
@@ -102,10 +137,17 @@ static void clear_outputs(node *card)
 	card->failure_used = false;
 }
 
+static void clear_production(sp_graph *graph);
+
 void sp_graph_destroy(sp_graph *graph)
 {
 	if (!graph)
 		return;
+	sp_memory_pool *memory = graph->memory;
+	sp_memory_pool *previous = nullptr;
+	if (memory)
+		previous = sp_memory_use(memory);
+	clear_production(graph);
 	if (graph->document && graph->project) {
 		for (size_t i = 0; i < graph->project->pipeline_count; ++i) {
 			sp_pipeline *def = graph->project->pipelines + i;
@@ -136,12 +178,19 @@ void sp_graph_destroy(sp_graph *graph)
 	yyjson_doc_free(graph->document);
 	free(graph->call_frames);
 	free(graph->sources);
+	free(graph->events);
+	free(graph->producers);
 	free(graph->nodes);
 	free(graph->order);
 	free(graph);
+	if (memory) {
+		sp_memory_use(previous);
+		sp_memory_pool_release(memory);
+	}
 }
 
-static bool resolve_type(const node *card, const char *type, char out[32])
+static bool resolve_type(const sp_graph *graph, const node *card,
+	const char *type, char out[32])
 {
 	if (type[0] != '$') {
 		snprintf(out, 32, "%s", type);
@@ -149,7 +198,8 @@ static bool resolve_type(const node *card, const char *type, char out[32])
 	}
 	const char *selected =
 		sp_string(yyjson_obj_get(card->settings, "type"));
-	if (!sp_type(selected))
+	if (!(graph->project && graph->project->fixed_lists ?
+			sp_fixed_type(selected) : sp_type(selected)))
 		return false;
 	int written = snprintf(out, 32, "%s%s", selected, type + 5);
 	return written > 0 && written < 32 && sp_type(out);
@@ -215,8 +265,28 @@ static bool valid_label(const char *label)
 
 static bool scope_type(const sp_graph *graph, const char *type)
 {
-	return graph->project ? sp_project_type(graph->project, type)
+	return graph->project ? sp_project_port_type(graph->project, type)
 			      : sp_registry_type(graph->registry, type);
+}
+
+static bool binding_type(const sp_graph *graph, const char *expected,
+	const char *actual)
+{
+	if (sp_matches(expected, actual))
+		return true;
+	if (!graph->project || !graph->project->fixed_lists)
+		return false;
+	char expected_item[SP_TYPE_MAX_BYTES + 1];
+	char actual_item[SP_TYPE_MAX_BYTES + 1];
+	size_t expected_length, actual_length;
+	return sp_list_type(expected, expected_item, sizeof(expected_item),
+		       &expected_length) &&
+		sp_list_type(actual, actual_item, sizeof(actual_item),
+			&actual_length) && actual_length != SP_LIST_DYNAMIC &&
+		(expected_length == SP_LIST_DYNAMIC ||
+			expected_length == SP_LIST_VARIABLE ||
+			expected_length == actual_length) &&
+		binding_type(graph, expected_item, actual_item);
 }
 
 static bool generated_ports(node *card, size_t count, const char *type)
@@ -337,6 +407,16 @@ static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 			if (!card->action)
 				return sp_fail(diag, "%s: unknown action %s",
 					id, name ? name : "(missing)");
+			card->producer =
+				sp_registry_producer(registry, card->action);
+			bool source = card->action->flags & SP_SOURCE;
+			if (source && !card->producer && graph->project &&
+				graph->project->fixed_lists)
+				return sp_fail(diag,
+					"%s: source needs v4 producer ABI", id);
+			if (graph->project && graph->project->fixed_lists &&
+				!strcmp(name, "array.make"))
+				card->action = sp_fixed_array_action();
 			if (graph->clause && !sp_callable(card->action))
 				return sp_fail(
 					diag, "%s: %s is entry-only", id, name);
@@ -345,17 +425,84 @@ static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 		}
 		const sp_action *action = card->action;
 		for (size_t j = 0; j < action->output_count; ++j) {
-			if (!resolve_type(card, action->outputs[j].type,
+			if (!resolve_type(graph, card, action->outputs[j].type,
 				    card->types[j]) ||
 				!scope_type(graph, card->types[j]))
 				return sp_fail(
 					diag, "%s: invalid type setting", id);
+		}
+		if (action == sp_fixed_array_action()) {
+			const char *item =
+				sp_string(yyjson_obj_get(settings, "type"));
+			size_t length = yyjson_obj_size(inputs);
+			if (length > SP_PORT_LIMIT ||
+				!sp_list_name(card->types[0], item, length))
+				return sp_fail(
+					diag, "%s: invalid list size", id);
 		}
 		source |= (action->flags & SP_SOURCE) != 0;
 	}
 	return source || graph->clause
 		       ? SP_OK
 		       : sp_fail(diag, "flow needs a source card");
+}
+
+static const char *declared_binding_type(sp_graph *graph, yyjson_val *value)
+{
+	const char *type = sp_string(yyjson_obj_get(value, "type"));
+	if (type)
+		return type;
+	const char *var = sp_string(yyjson_obj_get(value, "var"));
+	if (graph->clause && var) {
+		for (size_t i = 0; i < graph->clause->variable_count; ++i) {
+			const sp_variable *variable =
+				graph->clause->variables + i;
+			if (!strcmp(variable->name, var))
+				return variable->type;
+		}
+	}
+	const char *id = sp_string(yyjson_obj_get(value, "node"));
+	node *source = find_node(graph, id);
+	const char *output = sp_string(yyjson_obj_get(value, "output"));
+	if (!source || !output)
+		return nullptr;
+	for (size_t i = 0; i < source->action->output_count; ++i)
+		if (!strcmp(source->action->outputs[i].name, output))
+			return source->types[i];
+	return nullptr;
+}
+
+static sp_status resolve_fixed_outputs(sp_graph *graph, sp_diagnostic *diag)
+{
+	if (!graph->project || !graph->project->fixed_lists)
+		return SP_OK;
+	for (size_t i = 0; i < graph->count; ++i) {
+		node *card = graph->nodes + i;
+		if (sp_vmf_field_batch(card->action)) {
+			char item[SP_TYPE_MAX_BYTES + 1];
+			size_t values, occurrences;
+			const char *value_type = declared_binding_type(graph,
+				yyjson_obj_get(card->inputs, "values"));
+			const char *paths_type = declared_binding_type(graph,
+				yyjson_obj_get(card->inputs, "occurrences"));
+			if (!sp_list_type(value_type, item, sizeof(item),
+					&values) ||
+				!sp_list_type(paths_type, item, sizeof(item),
+					&occurrences) ||
+				values >= SP_LIST_TAIL ||
+				values != occurrences ||
+				!sp_list_name(card->types[0], "field", values))
+				return sp_fail(diag, "%s: VMF values and "
+					"occurrences need matching lengths",
+					card->id);
+		}
+		for (size_t j = 0; j < card->action->output_count; ++j)
+			if (!sp_fixed_type(card->types[j]))
+				return sp_fail(diag, "%s.%s: output needs a "
+					"fixed type", card->id,
+					card->action->outputs[j].name);
+	}
+	return SP_OK;
 }
 
 static sp_status connect_binding(sp_graph *graph, binding *bind,
@@ -374,12 +521,15 @@ static sp_status connect_binding(sp_graph *graph, binding *bind,
 	yyjson_val *literal = yyjson_obj_get(value, "value");
 	if (literal && yyjson_obj_size(value) == 2) {
 		const char *type = sp_string(yyjson_obj_get(value, "type"));
-		if (!scope_type(graph, type) || !sp_matches(expected, type))
+		bool fixed = graph->project && graph->project->fixed_lists;
+		if (!scope_type(graph, type) ||
+			(fixed && !sp_fixed_type(type)) ||
+			!binding_type(graph, expected, type))
 			return sp_fail(diag, "%s.%s: invalid typed literal",
 				card_id, name);
 		sp_diagnostic detail = {};
-		bind->literal.value =
-			sp_from_json(graph->registry, type, literal, &detail);
+		bind->literal.value = sp_from_json(
+			graph->registry, type, literal, &detail, 0, fixed);
 		if (!bind->literal.value)
 			return sp_fail(diag, "%s.%s: invalid typed literal%s%s",
 				card_id, name, *detail.text ? ": " : "",
@@ -393,7 +543,7 @@ static sp_status connect_binding(sp_graph *graph, binding *bind,
 				graph->clause->variables + i;
 			if (strcmp(variable->name, var))
 				continue;
-			if (!sp_matches(expected, variable->type))
+			if (!binding_type(graph, expected, variable->type))
 				return sp_fail(diag,
 					"%s.%s: expected %s, got %s", card_id,
 					name, expected, variable->type);
@@ -413,7 +563,7 @@ static sp_status connect_binding(sp_graph *graph, binding *bind,
 		if (strcmp(output, producer->action->outputs[i].name))
 			continue;
 		const char *type = producer->types[i];
-		if (!sp_matches(expected, type))
+		if (!binding_type(graph, expected, type))
 			return sp_fail(diag, "%s.%s: expected %s, got %s",
 				card_id, name, expected, type);
 		if (startup && !(producer->action->flags & SP_STARTUP))
@@ -450,7 +600,7 @@ static sp_status bind_nodes(sp_graph *graph, sp_diagnostic *diag)
 		for (size_t j = 0; j < card->action->input_count; ++j) {
 			const sp_port *port = card->action->inputs + j;
 			char type[32];
-			if (!resolve_type(card, port->type, type) ||
+			if (!resolve_type(graph, card, port->type, type) ||
 				(strcmp(type, "any") &&
 					!scope_type(graph, type)))
 				return sp_fail(diag, "%s: invalid type setting",
@@ -478,7 +628,8 @@ static sp_status bind_nodes(sp_graph *graph, sp_diagnostic *diag)
 					    value, diag) != SP_OK)
 					return SP_ERROR;
 			}
-			if (!n && !(port->flags & SP_OPTIONAL))
+			if (!n && !(port->flags & SP_OPTIONAL) &&
+				card->action != sp_fixed_array_action())
 				return sp_fail(diag, "%s.%s: needs an input",
 					card->id, port->name);
 		}
@@ -519,6 +670,29 @@ static sp_status order_nodes(sp_graph *graph, sp_diagnostic *diag)
 	return SP_OK;
 }
 
+static sp_status assign_domains(sp_graph *graph, sp_diagnostic *diag)
+{
+	for (size_t i = 0; i < graph->count; ++i) {
+		node *card = graph->order[i];
+		bool linked = false;
+		for (size_t j = 0; j < card->input_count; ++j) {
+			const node *source = card->in[j].producer;
+			if (!source || (source->action->flags & SP_STARTUP))
+				continue;
+			const node *domain = source->domain;
+			if (source->producer &&
+				!(source->action->flags & SP_SOURCE))
+				domain = source;
+			if (linked && card->domain != domain)
+				return sp_fail(diag, "%s: mixed event domains",
+					card->id);
+			card->domain = domain;
+			linked = true;
+		}
+	}
+	return SP_OK;
+}
+
 static sp_status capture(void *context, size_t port, const sp_value *value)
 {
 	auto *card = static_cast<node *>(context);
@@ -538,8 +712,9 @@ static sp_status prepare_nodes(sp_graph *graph, sp_diagnostic *diag)
 		for (size_t j = 0; j < card->input_count; ++j) {
 			const binding *bind = card->in + j;
 			const node *producer = bind->producer;
-			card->event_dependent |=
-				producer && producer->event_dependent;
+			bool dependent = producer && (producer->producer ||
+				producer->event_dependent);
+			card->event_dependent |= dependent;
 			inputs[j] = bind->literal.value;
 			if (producer && (producer->action->flags & SP_STARTUP))
 				inputs[j] = bind->upstream->value;
@@ -640,8 +815,10 @@ static sp_status compile_cards(const sp_registry *registry, sp_graph *graph,
 			return sp_fail(diag, "could not allocate cards");
 	}
 	if (declare_nodes(registry, graph, nodes, diag) != SP_OK ||
+		resolve_fixed_outputs(graph, diag) != SP_OK ||
 		bind_nodes(graph, diag) != SP_OK ||
-		order_nodes(graph, diag) != SP_OK)
+		order_nodes(graph, diag) != SP_OK ||
+		assign_domains(graph, diag) != SP_OK)
 		return SP_ERROR;
 	return graph->clause ? compile_term(graph, diag) : SP_OK;
 }
@@ -675,7 +852,13 @@ static sp_status compile_project_graphs(
 					def->name, j + 1, detail.text);
 		}
 	}
-	for (size_t i = 0; i < project->pipeline_count; ++i) {
+	return SP_OK;
+}
+
+static sp_status prepare_graphs(sp_graph *graph, sp_diagnostic *diag)
+{
+	const sp_project *project = graph->project;
+	for (size_t i = 0; project && i < project->pipeline_count; ++i) {
 		const sp_pipeline *def = project->pipelines + i;
 		for (size_t j = 0; j < def->clause_count; ++j) {
 			sp_diagnostic detail = {};
@@ -686,6 +869,252 @@ static sp_status compile_project_graphs(
 		}
 	}
 	return prepare_nodes(graph, diag);
+}
+
+static bool add_memory(size_t *total, size_t bytes, size_t count = 1)
+{
+	if (bytes && count > (SIZE_MAX - *total) / bytes)
+		return false;
+	*total += bytes * count;
+	return true;
+}
+
+static bool memory_type_known(const sp_graph *graph, const char *type,
+	sp_diagnostic *diag)
+{
+	if (!graph->project || !graph->project->fixed_lists ||
+		sp_core_type(type) || sp_project_record(graph->project, type) ||
+		sp_registry_type_memory(graph->registry, type))
+		return true;
+	char item[SP_TYPE_MAX_BYTES + 1];
+	size_t length;
+	if (sp_list_type(type, item, sizeof(item), &length))
+		return memory_type_known(graph, item, diag);
+	sp_fail(diag, "type %s requires v4 memory bounds", type);
+	return false;
+}
+
+struct flow_budget {
+	size_t resident;
+	size_t scratch;
+	size_t queued;
+	size_t records[SP_PROJECT_LIMIT];
+	/* 0 = unchecked, 1 = no tuples, 2 = contains tuples. */
+	unsigned char record_tuples[SP_PROJECT_LIMIT];
+};
+
+static bool contains_tuple(const sp_project *project, const char *type,
+	flow_budget *budget)
+{
+	char item[SP_TYPE_MAX_BYTES + 1];
+	size_t length;
+	if (sp_list_type(type, item, sizeof(item), &length))
+		return length && contains_tuple(project, item, budget);
+	const sp_record *record = sp_project_record(project, type);
+	if (!record)
+		return !strcmp(type, "tuple");
+	unsigned char &checked =
+		budget->record_tuples[record - project->records];
+	if (!checked) {
+		checked = 1;
+		for (size_t i = 0; i < record->field_count; ++i) {
+			if (contains_tuple(project, record->fields[i].type,
+				    budget)) {
+				checked = 2;
+				break;
+			}
+		}
+	}
+	return checked == 2;
+}
+
+static bool reserve_shape(const sp_graph *graph, const char *type,
+	flow_budget *budget, size_t *total)
+{
+	const size_t header = sp_value_storage_size();
+	char item[SP_TYPE_MAX_BYTES + 1];
+	size_t length;
+	if (sp_list_type(type, item, sizeof(item), &length)) {
+		/* Legacy lists have a bounded pointer table and use a
+		 * conservative aggregate allowance for their elements.
+		 */
+		if (length == SP_LIST_DYNAMIC)
+			return sp_memory_reservation(
+				header + SP_VALUE_MAX_BYTES, 2, total);
+		if (length >= SP_LIST_TAIL)
+			return sp_memory_reservation(header, 1, total);
+		size_t children = 0;
+		return sp_memory_reservation(header +
+				length * sizeof(const sp_value *), 1, total) &&
+			(!length || (reserve_shape(
+					     graph, item, budget, &children) &&
+				add_memory(total, children, length)));
+	}
+	if (!strcmp(type, "text") || !strcmp(type, "octets") ||
+		!strcmp(type, "bits"))
+		return sp_memory_reservation(
+			header + SP_VALUE_MAX_BYTES + 1, 1, total);
+	if (!strcmp(type, "tuple"))
+		return sp_memory_reservation(
+			header + SP_VALUE_MAX_BYTES, 1, total);
+	const sp_record *record =
+		sp_project_record(graph->project, type);
+	if (!sp_memory_reservation(header, 1, total))
+		return false;
+	if (record) {
+		size_t &cached =
+			budget->records[record - graph->project->records];
+		if (cached)
+			return add_memory(total, cached);
+		if (!sp_memory_reservation(sizeof(size_t) +
+				record->field_count * sizeof(const sp_value *),
+			    1, &cached))
+			return false;
+		for (size_t i = 0; i < record->field_count; ++i)
+			if (!reserve_shape(graph,
+				    record->fields[i].type, budget, &cached))
+				return false;
+		return add_memory(total, cached);
+	}
+	if (sp_core_type(type))
+		return true;
+	const sp_type_memory *memory =
+		sp_registry_type_memory(graph->registry, type);
+	return !memory || !memory->size ||
+		sp_memory_reservation(memory->size, 1, total);
+}
+
+static sp_status budget_card(const sp_graph *graph, const node *card,
+	flow_budget *budget, sp_diagnostic *diag)
+{
+	const sp_action *action = card->action;
+	const bool strict = graph->project && graph->project->fixed_lists;
+	const sp_action_memory *memory =
+		sp_registry_action_memory(graph->registry, action);
+	const sp_action_memory fixed_array = {256, 0, 0};
+	const sp_action_memory legacy = {
+		action->prepare ? SP_VALUE_MAX_BYTES + 4096u : 0, 0, 0};
+	if (action == sp_fixed_array_action())
+		memory = &fixed_array;
+	if (!memory && strict && card->kind == NATIVE_CARD)
+		return sp_fail(diag, "%s: %s requires v4 memory bounds",
+			card->id, action->name);
+	if (!memory)
+		memory = &legacy;
+	size_t outputs = memory->output_bytes;
+	for (size_t i = 0; i < action->output_count; ++i) {
+		const char *type = card->types[i];
+		if (!memory_type_known(graph, type, diag))
+			return SP_ERROR;
+		bool joined =
+			action->name && !strcmp(action->name, "core.join");
+		if (!(joined ? sp_memory_reservation(sp_value_storage_size() +
+				card->input_count * sizeof(const sp_value *),
+				1, &outputs)
+			     : reserve_shape(graph, type, budget, &outputs)))
+			return sp_fail(diag, "%s: output memory exceeds limits",
+				card->id);
+	}
+	for (size_t i = 0; i < card->input_count; ++i) {
+		const sp_value *literal = card->in[i].literal.value;
+		if (literal &&
+			!memory_type_known(graph, sp_value_type(literal), diag))
+			return SP_ERROR;
+	}
+	if (!add_memory(&budget->resident, outputs) ||
+		!add_memory(&budget->resident, memory->persistent_bytes))
+		return sp_fail(
+			diag, "%s: flow memory exceeds limits", card->id);
+	if (memory->scratch_bytes > budget->scratch)
+		budget->scratch = memory->scratch_bytes;
+	if ((card->producer || (action->flags & SP_SOURCE)) &&
+		outputs > budget->queued)
+		budget->queued = outputs;
+	return SP_OK;
+}
+
+static sp_status budget_graph(const sp_graph *graph, flow_budget *budget,
+	sp_diagnostic *diag)
+{
+	/* Budget one active tuple per card. A suspended producer may keep
+	 * outputs from its ancestors until its descendants finish, so those
+	 * domains' active tuples are counted even while execution moves on.
+	 */
+	for (size_t i = 0; i < graph->count; ++i)
+		if (budget_card(graph, graph->nodes + i, budget, diag) != SP_OK)
+			return SP_ERROR;
+	if (!graph->clause)
+		return SP_OK;
+	for (size_t i = 0; i < graph->terminal_count; ++i) {
+		const sp_value *literal = graph->terminal[i].literal.value;
+		if (literal &&
+			!memory_type_known(graph, sp_value_type(literal), diag))
+			return SP_ERROR;
+	}
+	for (size_t i = 0; i < graph->clause->variable_count; ++i) {
+		const sp_variable *var = graph->clause->variables + i;
+		size_t bytes = sp_value_storage_size();
+		if (var->origin == SP_VARIABLE_DIAGNOSTIC)
+			bytes += sizeof(sp_diagnostic);
+		else if (var->origin != SP_VARIABLE_TAIL)
+			continue;
+		if (!sp_memory_reservation(bytes, 1, &budget->resident))
+			return sp_fail(diag, "clause memory exceeds limits");
+	}
+	return SP_OK;
+}
+
+static sp_status reserve_flow_memory(sp_graph *graph, sp_diagnostic *diag)
+{
+	flow_budget budget = {};
+	if (budget_graph(graph, &budget, diag) != SP_OK)
+		return SP_ERROR;
+	const sp_project *project = graph->project;
+	for (size_t i = 0; project && i < project->record_count; ++i) {
+		const sp_record *record = project->records + i;
+		for (size_t j = 0; j < record->field_count; ++j)
+			if (!memory_type_known(graph, record->fields[j].type,
+				    diag))
+				return SP_ERROR;
+	}
+	for (size_t i = 0; project && i < project->pipeline_count; ++i) {
+		const sp_pipeline *def = project->pipelines + i;
+		if (!memory_type_known(graph, def->result_type, diag))
+			return SP_ERROR;
+		bool recursive = false;
+		for (size_t j = 0; j < def->clause_count; ++j)
+			recursive |= def->clauses[j].tail != nullptr;
+		/* A callable's current and next tail arguments may hold values
+		 * after the card outputs that produced them have been cleared.
+		 */
+		for (size_t j = 0; j < def->input_count; ++j) {
+			const char *type = def->inputs[j].type;
+			size_t argument = 0;
+			if (!memory_type_known(graph, type, diag))
+				return SP_ERROR;
+			if (project->fixed_lists && recursive &&
+				contains_tuple(project, type, &budget))
+				return sp_fail(diag, "%s.%s: recursive "
+					"input has no bounded tuple shape",
+					def->name, def->inputs[j].name);
+			if (!reserve_shape(graph, type, &budget, &argument) ||
+				!add_memory(&budget.resident, argument, 2))
+				return sp_fail(diag, "%s: call frame memory "
+					"exceeds limits", def->name);
+		}
+		for (size_t j = 0; j < def->clause_count; ++j)
+			if (budget_graph(def->clauses[j].graph, &budget,
+				    diag) != SP_OK)
+				return SP_ERROR;
+	}
+	size_t bytes = budget.resident;
+	if (!add_memory(&bytes, budget.queued, graph->event_capacity) ||
+		!add_memory(&bytes, budget.scratch) ||
+		!sp_memory_reservation(1, 1, &bytes))
+		return sp_fail(diag, "flow memory exceeds limits");
+	graph->memory = sp_memory_pool_create(bytes);
+	return graph->memory ? SP_OK :
+		sp_fail(diag, "could not reserve flow memory");
 }
 
 sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
@@ -707,9 +1136,22 @@ sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
 	}
 	graph->document = doc;
 	yyjson_val *root = yyjson_doc_get_root(doc);
+	yyjson_val *capacity = yyjson_obj_get(root, "event_queue_capacity");
+	graph->event_capacity = 1;
+	if (capacity) {
+		uint64_t count = yyjson_get_uint(capacity);
+		if (!yyjson_is_uint(capacity) || !count ||
+			count > SIZE_MAX / sizeof(queued_event)) {
+			sp_graph_destroy(graph);
+			return sp_fail(diag, "invalid event_queue_capacity");
+		}
+		graph->event_capacity = static_cast<size_t>(count);
+	}
 	const char *format = sp_string(yyjson_obj_get(root, "format"));
+	sp_memory_pool *outer = sp_memory_use(nullptr);
 	sp_status status;
-	if (format && !strcmp(format, "stream-pipeline/2")) {
+	if (format && (!strcmp(format, "stream-pipeline/2") ||
+			      !strcmp(format, "stream-pipeline/3"))) {
 		status = sp_project_build(
 			registry, root, &graph->project, diag);
 		if (status == SP_OK)
@@ -718,20 +1160,28 @@ sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
 		yyjson_val *nodes = yyjson_obj_get(root, "nodes");
 		size_t count = yyjson_arr_size(nodes);
 		if (format && !strcmp(format, "stream-pipeline/1") &&
-			yyjson_obj_size(root) == 2 && count && count <= 256) {
+			yyjson_obj_size(root) == 2u + !!capacity &&
+			count && count <= 256) {
 			status = compile_cards(registry, graph, nodes, diag);
-			if (status == SP_OK)
-				status = prepare_nodes(graph, diag);
 		} else {
 			status = sp_fail(diag,
 				"expected stream-pipeline/1 with "
-				"1–256 cards or stream-pipeline/2");
+				"1–256 cards, stream-pipeline/2, or "
+				"stream-pipeline/3");
 		}
+	}
+	if (status == SP_OK)
+		status = reserve_flow_memory(graph, diag);
+	if (status == SP_OK) {
+		sp_memory_pool *previous = sp_memory_use(graph->memory);
+		status = prepare_graphs(graph, diag);
+		sp_memory_use(previous);
 	}
 	if (status == SP_OK)
 		*out = graph;
 	else
 		sp_graph_destroy(graph);
+	sp_memory_use(outer);
 	return status;
 }
 
@@ -741,20 +1191,35 @@ sp_status sp_graph_open(sp_graph *graph, sp_diagnostic *diag)
 		return sp_fail(diag, "flow already opened");
 	graph->state = GRAPH_FAILED;
 	size_t source_count = 0;
+	size_t producer_count = 0;
 	size_t depth = 0;
 	for (size_t i = 0; i < graph->count; ++i) {
 		const node *card = graph->nodes + i;
 		source_count += (card->action->flags & SP_SOURCE) != 0;
+		producer_count += card->producer ||
+			(card->action->flags & SP_SOURCE);
 		const sp_pipeline *target = card->target;
 		if (target && target->call_depth > depth)
 			depth = target->call_depth;
 	}
 	graph->sources = static_cast<node **>(
 		calloc(source_count, sizeof(node *)));
-	if (!graph->sources)
-		return sp_fail(diag, "could not allocate source list");
+	graph->producers = static_cast<producer_context *>(
+		calloc(producer_count, sizeof(producer_context)));
+	graph->events = static_cast<queued_event *>(
+		calloc(graph->event_capacity, sizeof(queued_event)));
+	if (!graph->sources || !graph->producers || !graph->events)
+		return sp_fail(diag, "could not allocate event scheduler");
+	for (size_t i = 1; i < graph->event_capacity; ++i)
+		graph->events[i - 1].next = i + 1;
+	graph->free_event = 1;
 	for (size_t i = 0; i < graph->count; ++i) {
 		node *card = graph->nodes + i;
+		if (card->producer || (card->action->flags & SP_SOURCE)) {
+			size_t index = graph->producer_count++;
+			card->production = graph->producers + index;
+			card->production->card = card;
+		}
 		if (card->action->flags & SP_SOURCE)
 			graph->sources[graph->source_count++] = card;
 	}
@@ -769,7 +1234,10 @@ sp_status sp_graph_open(sp_graph *graph, sp_diagnostic *diag)
 		if (!card->action->open)
 			continue;
 		sp_diagnostic detail = {};
-		if (card->action->open(card->state, &detail) != SP_OK)
+		sp_memory_pool *previous = sp_memory_use(graph->memory);
+		sp_status status = card->action->open(card->state, &detail);
+		sp_memory_use(previous);
+		if (status != SP_OK)
 			return sp_fail(diag, "%s: %s", card->id,
 				*detail.text ? detail.text
 					     : "could not open card");
@@ -784,8 +1252,20 @@ static void show(sp_report report, void *user, uint64_t id, const node *card,
 	if (report) {
 		sp_outcome outcome = {id, card->id, status, diagnostic,
 			card->label, graph->name, graph->clause_number};
+		sp_memory_pool *previous = sp_memory_use(nullptr);
 		report(user, &outcome);
+		sp_memory_use(previous);
 	}
+}
+
+static bool stop_requested(sp_stopping stop, void *user)
+{
+	if (!stop)
+		return false;
+	sp_memory_pool *previous = sp_memory_use(nullptr);
+	bool requested = stop(user);
+	sp_memory_use(previous);
+	return requested;
 }
 
 static void fail_outputs(node *card, const sp_diagnostic *diag)
@@ -803,7 +1283,24 @@ struct event_context {
 	sp_report report;
 	void *user;
 	call_frame *next_frame;
+	producer_context *origin;
 };
+
+static void activate_producer(
+	node *card, const sp_value *const *inputs, const event_context *event)
+{
+	producer_context *child = card->production;
+	producer_context *parent = event->origin;
+	child->parent = parent;
+	child->parent_event = event->id;
+	for (size_t i = 0; i < card->input_count; ++i)
+		child->inputs[i] = sp_value_retain(inputs[i]);
+	if (parent->last_child)
+		parent->last_child->sibling = child;
+	else
+		parent->children = child;
+	parent->last_child = child;
+}
 
 static const result *resolve_binding(const binding *bind, const call_frame *f)
 {
@@ -835,7 +1332,7 @@ static sp_status dispatch_card(const sp_graph *graph, node *card,
 	for (size_t j = 0; j < card->input_count; ++j) {
 		const node *producer = card->in[j].producer;
 		card->active |= producer && producer->active &&
-				producer->event_dependent;
+			(producer->event_dependent || producer->producer);
 	}
 	if (!card->active)
 		return SP_OK;
@@ -867,6 +1364,10 @@ static sp_status dispatch_card(const sp_graph *graph, node *card,
 	if (absent) {
 		show(event->report, event->user, event->id, card, "absent",
 			"required input absent", graph);
+		return SP_OK;
+	}
+	if (card->producer) {
+		activate_producer(card, inputs, event);
 		return SP_OK;
 	}
 
@@ -912,10 +1413,15 @@ static sp_status dispatch_card(const sp_graph *graph, node *card,
 static sp_status dispatch_cards(
 	const sp_graph *graph, call_frame *frame, const event_context *event)
 {
+	const node *origin = event->origin->card;
+	const node *domain =
+		origin->action->flags & SP_SOURCE ? nullptr : origin;
 	for (size_t i = 0; i < graph->count; ++i) {
 		node *card = graph->order[i];
+		bool needed = graph->clause ? card->needed
+					    : card->domain == domain;
 		if ((card->action->flags & (SP_STARTUP | SP_SOURCE)) ||
-			(graph->clause && !card->needed))
+			!needed)
 			continue;
 		if (dispatch_card(graph, card, frame, event) == SP_END)
 			return SP_END;
@@ -1137,7 +1643,7 @@ static sp_status evaluate_call(const sp_pipeline *def, const result *params,
 	sp_diagnostic pending = {};
 	sp_status status;
 	while (true) {
-		if (event->stop && event->stop(event->user)) {
+		if (stop_requested(event->stop, event->user)) {
 			status = SP_END;
 			break;
 		}
@@ -1173,68 +1679,330 @@ static sp_status evaluate_call(const sp_pipeline *def, const result *params,
 	return status;
 }
 
+static queued_event *event_slot(sp_graph *graph, size_t slot)
+{
+	return graph->events + slot - 1;
+}
+
+static size_t take_event_slot(sp_graph *graph)
+{
+	size_t slot = graph->free_event;
+	if (slot) {
+		queued_event *entry = event_slot(graph, slot);
+		graph->free_event = entry->next;
+		*entry = {};
+	}
+	return slot;
+}
+
+static void return_event_slot(sp_graph *graph, size_t slot)
+{
+	queued_event *entry = event_slot(graph, slot);
+	entry->next = graph->free_event;
+	graph->free_event = slot;
+}
+
+static void queue_event(
+	sp_graph *graph, producer_context *producer, size_t slot)
+{
+	if (producer->tail)
+		event_slot(graph, producer->tail)->next = slot;
+	else
+		producer->head = slot;
+	producer->tail = slot;
+}
+
+static size_t dequeue_event(sp_graph *graph, producer_context *producer)
+{
+	size_t slot = producer->head;
+	producer->head = event_slot(graph, slot)->next;
+	if (!producer->head)
+		producer->tail = 0;
+	return slot;
+}
+
+static void discard_events(sp_graph *graph, producer_context *producer)
+{
+	while (producer->head) {
+		size_t slot = dequeue_event(graph, producer);
+		queued_event *entry = event_slot(graph, slot);
+		size_t count = producer->card->action->output_count;
+		for (size_t i = 0; i < count; ++i)
+			sp_value_release(entry->values[i]);
+		return_event_slot(graph, slot);
+	}
+}
+
+static void reset_producer(producer_context *producer)
+{
+	node *card = producer->card;
+	if (producer->started && card->producer && card->producer->reset)
+		card->producer->reset(card->state);
+	for (size_t i = 0; i < card->input_count; ++i)
+		sp_value_release(producer->inputs[i]);
+	*producer = {};
+	producer->card = card;
+}
+
+static void clear_production(sp_graph *graph)
+{
+	for (size_t i = 0; i < graph->producer_count; ++i) {
+		producer_context *producer = graph->producers + i;
+		discard_events(graph, producer);
+		reset_producer(producer);
+	}
+	graph->active_producer = nullptr;
+}
+
+struct writer_state {
+	sp_graph *graph;
+	producer_context *producer;
+	size_t reserved;
+	bool rejected;
+};
+
+static uint64_t permit_serial;
+
+static uint64_t next_permit_serial()
+{
+	uint64_t previous = __atomic_load_n(&permit_serial, __ATOMIC_RELAXED);
+	while (previous != UINT64_MAX) {
+		uint64_t next = previous + 1;
+		if (__atomic_compare_exchange_n(&permit_serial, &previous, next,
+			    true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+			return next;
+	}
+	return 0;
+}
+
+static bool reserve_event(void *context, sp_event_permit *permit)
+{
+	auto *writer = static_cast<writer_state *>(context);
+	sp_graph *graph = writer->graph;
+	size_t slot = take_event_slot(graph);
+	if (!slot)
+		return false;
+	uint64_t serial = next_permit_serial();
+	if (!serial) {
+		writer->rejected = true;
+		return_event_slot(graph, slot);
+		return false;
+	}
+	queued_event *entry = event_slot(graph, slot);
+	entry->reserved_next = writer->reserved;
+	writer->reserved = slot;
+	entry->permit = serial;
+	*permit = {slot, serial};
+	return true;
+}
+
+static sp_status push_event(void *context, sp_event_permit permit,
+	const sp_value *const *values, size_t count)
+{
+	auto *writer = static_cast<writer_state *>(context);
+	sp_graph *graph = writer->graph;
+	const node *card = writer->producer->card;
+	if (!permit.slot || permit.slot > graph->event_capacity ||
+		!permit.serial || count != card->action->output_count ||
+		(!values && count)) {
+		writer->rejected = true;
+		return SP_ERROR;
+	}
+	queued_event *entry = event_slot(graph, permit.slot);
+	if (entry->permit != permit.serial) {
+		writer->rejected = true;
+		return SP_ERROR;
+	}
+	for (size_t i = 0; i < count; ++i) {
+		if (values[i] && !sp_matches(card->types[i],
+					      sp_value_type(values[i]))) {
+			writer->rejected = true;
+			return SP_ERROR;
+		}
+	}
+	for (size_t i = 0; i < count; ++i)
+		entry->values[i] = sp_value_retain(values[i]);
+	entry->permit = 0;
+	queue_event(graph, writer->producer, permit.slot);
+	return SP_OK;
+}
+
+static void release_permits(writer_state *writer)
+{
+	size_t slot = writer->reserved;
+	while (slot) {
+		queued_event *entry = event_slot(writer->graph, slot);
+		size_t next = entry->reserved_next;
+		if (entry->permit) {
+			entry->permit = 0;
+			return_event_slot(writer->graph, slot);
+		}
+		slot = next;
+	}
+}
+
+static sp_status poll_legacy(sp_graph *graph, node *card,
+	sp_event_writer *writer, sp_diagnostic *diag)
+{
+	sp_event_permit permit;
+	if (!sp_event_try_reserve(writer, &permit))
+		return SP_IDLE;
+	sp_status status = card->action->invoke(card->state,
+		graph->event_id + 1, nullptr, 0, capture, card, diag);
+	if (status == SP_OK) {
+		const sp_value *values[SP_PORT_LIMIT];
+		size_t count = card->action->output_count;
+		for (size_t i = 0; i < count; ++i)
+			values[i] = card->out[i].value;
+		status = sp_event_push(writer, permit, values, count);
+	}
+	clear_outputs(card);
+	return status;
+}
+
+static sp_status poll_producer(sp_graph *graph, producer_context *producer)
+{
+	node *card = producer->card;
+	sp_diagnostic detail = {};
+	writer_state state = {graph, producer, 0, false};
+	sp_event_writer writer = {&state, reserve_event, push_event};
+	sp_status status = card->producer ? card->producer->poll(card->state,
+		producer->parent_event, !producer->started, producer->inputs,
+		card->input_count, &writer, &detail) :
+		poll_legacy(graph, card, &writer, &detail);
+	producer->started = true;
+	release_permits(&state);
+	if (state.rejected || status < SP_OK || status > SP_END ||
+		(status == SP_OK && !producer->head) ||
+		(status == SP_IDLE && producer->head)) {
+		sp_fail(&detail, "invalid producer emission");
+		status = SP_ERROR;
+	}
+	if (status == SP_ERROR) {
+		discard_events(graph, producer);
+		size_t slot = take_event_slot(graph);
+		queued_event *entry = event_slot(graph, slot);
+		entry->failed = true;
+		entry->error = detail;
+		if (!*entry->error.text)
+			sp_fail(&entry->error, "producer failed");
+		queue_event(graph, producer, slot);
+	} else if (*detail.text) {
+		for (size_t slot = producer->head; slot;
+			slot = event_slot(graph, slot)->next)
+			event_slot(graph, slot)->error = detail;
+	}
+	producer->complete =
+		status == SP_END || (status == SP_ERROR && producer->parent);
+	return status;
+}
+
+static sp_pump_status dispatch_event(sp_graph *graph,
+	producer_context *producer, sp_stopping stop, sp_report report,
+	void *user, sp_pump_event *event)
+{
+	node *card = producer->card;
+	size_t slot = dequeue_event(graph, producer);
+	queued_event *entry = event_slot(graph, slot);
+	uint64_t id = ++graph->event_id;
+	card->active = true;
+	if (entry->failed) {
+		fail_outputs(card, &entry->error);
+		show(report, user, id, card, "error", card->error.text, graph);
+	} else {
+		for (size_t i = 0; i < card->action->output_count; ++i)
+			card->out[i].value = entry->values[i];
+		show(report, user, id, card, "ok", entry->error.text, graph);
+	}
+	/* The dispatched values now belong to the active graph. Return this
+	 * slot so that descendants can publish with an otherwise full queue. */
+	return_event_slot(graph, slot);
+	event_context context = {
+		id, stop, report, user, graph->call_frames, producer};
+	bool cancelled = dispatch_cards(graph, nullptr, &context) == SP_END;
+	bool failed = !cancelled && terminal_failure(graph);
+	for (size_t i = 0; i < graph->count; ++i)
+		graph->nodes[i].active = false;
+	clear_body(graph);
+	if (cancelled) {
+		clear_production(graph);
+		graph->state = GRAPH_CANCELLED;
+		return SP_PUMP_CANCELLED;
+	}
+	if (event)
+		*event = {id, failed};
+	return SP_PUMP_EVENT;
+}
+
+static bool select_root_producer(sp_graph *graph)
+{
+	for (size_t i = 0; i < graph->source_count; ++i) {
+		node *card = graph->sources[graph->source_cursor];
+		if (++graph->source_cursor == graph->source_count)
+			graph->source_cursor = 0;
+		if (card->exhausted)
+			continue;
+		producer_context *producer = card->production;
+		poll_producer(graph, producer);
+		if (producer->head) {
+			graph->active_producer = producer;
+			return true;
+		}
+		if (producer->complete) {
+			card->exhausted = true;
+			reset_producer(producer);
+		}
+	}
+	return false;
+}
+
 static sp_pump_status pump_turn(sp_graph *graph, sp_stopping stop,
 	sp_report report, void *user, sp_pump_event *event, sp_diagnostic *diag)
 {
-	if (stop && stop(user)) {
+	if (stop_requested(stop, user)) {
+		clear_production(graph);
 		graph->state = GRAPH_CANCELLED;
 		return SP_PUMP_CANCELLED;
 	}
 	if (graph->event_id == UINT64_MAX) {
+		clear_production(graph);
 		graph->state = GRAPH_FAILED;
 		sp_fail(diag, "event IDs exhausted");
 		return SP_PUMP_ERROR;
 	}
-	const uint64_t id = graph->event_id + 1;
-	size_t cursor = graph->source_cursor;
-	bool live = false;
-	for (size_t i = 0; i < graph->source_count; ++i) {
-		node *card = graph->sources[cursor];
-		if (++cursor == graph->source_count)
-			cursor = 0;
-		if (card->exhausted)
+	while (true) {
+		if (!graph->active_producer && !select_root_producer(graph)) {
+			for (size_t i = 0; i < graph->source_count; ++i)
+				if (!graph->sources[i]->exhausted)
+					return SP_PUMP_IDLE;
+			graph->state = GRAPH_END;
+			return SP_PUMP_END;
+		}
+		producer_context *producer = graph->active_producer;
+		/* Dispatch descendants before this event's queued siblings. */
+		if (producer->children) {
+			producer_context *child = producer->children;
+			producer->children = child->sibling;
+			if (!producer->children)
+				producer->last_child = nullptr;
+			graph->active_producer = child;
 			continue;
-		sp_diagnostic detail = {};
-		sp_status status = card->action->invoke(
-			card->state, id, nullptr, 0, capture, card, &detail);
-		if (status == SP_END || status == SP_IDLE) {
-			clear_outputs(card);
-			card->exhausted = status == SP_END;
-			live |= !card->exhausted;
+		}
+		if (producer->head)
+			return dispatch_event(
+				graph, producer, stop, report, user, event);
+		if (producer->parent && !producer->complete) {
+			if (poll_producer(graph, producer) == SP_IDLE)
+				return SP_PUMP_IDLE;
 			continue;
 		}
-		graph->event_id = id;
-		graph->source_cursor = cursor;
-		card->active = true;
-		if (status == SP_OK) {
-			show(report, user, id, card, "ok", detail.text, graph);
-		} else {
-			if (!*detail.text)
-				sp_fail(&detail, "source failed");
-			fail_outputs(card, &detail);
-			show(report, user, id, card, "error", detail.text,
-				graph);
+		graph->active_producer = producer->parent;
+		if (producer->complete) {
+			if (!producer->parent)
+				producer->card->exhausted = true;
+			reset_producer(producer);
 		}
-		event_context context = {
-			id, stop, report, user, graph->call_frames};
-		bool cancelled =
-			dispatch_cards(graph, nullptr, &context) == SP_END;
-		bool failed = !cancelled && terminal_failure(graph);
-		for (size_t j = 0; j < graph->count; ++j)
-			graph->nodes[j].active = false;
-		clear_body(graph);
-		if (cancelled) {
-			graph->state = GRAPH_CANCELLED;
-			return SP_PUMP_CANCELLED;
-		}
-		if (event)
-			*event = {id, failed};
-		return SP_PUMP_EVENT;
 	}
-	if (live)
-		return SP_PUMP_IDLE;
-	graph->state = GRAPH_END;
-	return SP_PUMP_END;
 }
 
 sp_pump_status sp_graph_pump(sp_graph *graph, sp_stopping stop,
@@ -1255,8 +2023,10 @@ sp_pump_status sp_graph_pump(sp_graph *graph, sp_stopping stop,
 		return SP_PUMP_ERROR;
 	}
 	graph->pumping = true;
+	sp_memory_pool *previous = sp_memory_use(graph->memory);
 	sp_pump_status status =
 		pump_turn(graph, stop, report, user, event, diag);
+	sp_memory_use(previous);
 	graph->pumping = false;
 	return status;
 }
@@ -1286,5 +2056,8 @@ sp_status sp_graph_run(sp_graph *graph, uint64_t maximum, sp_stopping stop,
 	}
 	if (graph->state == GRAPH_OPEN)
 		graph->state = GRAPH_END;
+	sp_memory_pool *previous = sp_memory_use(graph->memory);
+	clear_production(graph);
+	sp_memory_use(previous);
 	return success ? SP_OK : sp_fail(diag, "one or more cards failed");
 }

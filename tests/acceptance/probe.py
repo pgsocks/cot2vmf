@@ -15,7 +15,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "examples" / "synthetic.xml"
 SYNTHETIC = ROOT / "examples" / "synthetic.flow.json"
-SYNTHETIC_V2 = ROOT / "examples" / "synthetic-v2.flow.json"
+SYNTHETIC_V3 = ROOT / "examples" / "synthetic-v3.flow.json"
 TIMEOUT = 8
 HOST = "127.0.0.1"
 
@@ -33,9 +33,12 @@ def card(id_, action, settings=None, **inputs):
     return result
 
 
-def flow_file(root, nodes, name="flow.json"):
+def flow_file(root, nodes, name="flow.json", *, native=False):
     target = root / name
-    target.write_text(json.dumps({"format": "stream-pipeline/1", "nodes": nodes}))
+    flow = ({"format": "stream-pipeline/3", "entry": {"name": "main", "nodes": nodes},
+             "records": {}, "pipelines": {}} if native else
+            {"format": "stream-pipeline/1", "nodes": nodes})
+    target.write_text(json.dumps(flow))
     return target
 
 
@@ -169,7 +172,7 @@ def translate(runner, root, udp=False):
 
 
 def named_pipelines(runner, root):
-    project = json.loads(SYNTHETIC_V2.read_text())
+    project = json.loads(SYNTHETIC_V3.read_text())
     nodes = project["entry"]["nodes"]
     layout = next(node for node in nodes if node["id"] == "layout")
 
@@ -668,6 +671,44 @@ def plugins(runner, root, module):
         assert target.read_text() == "18446744073709551615"
 
 
+def json_child_events(runner, root):
+    source = root / "nested.json"
+    source.write_text('[ [10, null], [], [{"sample": 20}] ]')
+    path = root / "expand.json"
+    with bound_udp() as items, bound_udp() as document:
+        def sink(id_, socket_, input_):
+            return card(id_, "udp.send", {"address": HOST, "port": socket_.getsockname()[1]},
+                        data=input_)
+
+        cards = [
+            card("read", "file.read", {"path": str(source)}),
+            card("text", "core.cast", {"type": "text"}, value=output("read", "data")),
+            card("parse", "json.parse", text=output("text", "value")),
+            card("outer", "json.array-items", value=output("parse", "value")),
+            card("inner", "json.array-items", value=output("outer", "value")),
+            card("serialize", "json.serialize", value=output("inner", "value")),
+            card("octets", "core.cast", {"type": "octets"}, value=output("serialize", "text")),
+            sink("item", items, output("octets", "value")),
+            sink("document", document, output("read", "data")),
+        ]
+        for capacity in (1, 3):
+            path.write_text(json.dumps({
+                "format": "stream-pipeline/3", "event_queue_capacity": capacity,
+                "entry": {"name": "main", "nodes": cards}, "records": {}, "pipelines": {},
+            }))
+            rows = logged(run(runner, "run", path))
+            assert [row["event"] for row in rows if row["node"] == "item" and
+                    row["status"] == "ok"] == [3, 4, 7], rows
+            assert [row["event"] for row in rows if row["node"] == "document" and
+                    row["status"] == "ok"] == [1], rows
+            assert [json.loads(items.recv(256)) for _ in range(3)] == [10, None, {"sample": 20}]
+            assert document.recv(256) == source.read_bytes()
+
+        rows = logged(run(runner, "run", path, "--events", "3"))
+        assert [row["event"] for row in rows if row["node"] == "item" and
+                row["status"] == "ok"] == [3], rows
+
+
 def wait_fixture_file(path, proc):
     deadline = time.monotonic() + TIMEOUT
     while proc.poll() is None and time.monotonic() < deadline:
@@ -715,7 +756,8 @@ def lattice_json_nodes(snapshot=False, components=None):
         settings["components"] = components
     return [
         card("lattice", "lattice.entity.stream", settings or None),
-        card("serialize", "json.serialize", value=output("lattice", "event")),
+        card("event-json", "lattice.event.to-json", event=output("lattice", "event")),
+        card("serialize", "json.serialize", value=output("event-json", "value")),
         card("octets", "core.cast", {"type": "octets"}, value=output("serialize", "text")),
     ]
 
@@ -731,9 +773,16 @@ def lattice_event(kind, alias=None):
 def lattice_snapshot(runner, root, module, server):
     for mode in ("snapshot", "empty"):
         dest = root / f"{mode}.json"
+        position_path = root / f"{mode}-position"
         path = flow_file(root, lattice_json_nodes(snapshot=True) + [
             card("save", "file.write", {"path": str(dest)}, data=output("octets", "value")),
-        ])
+            card("position", "lattice.event.position", event=output("lattice", "event")),
+            card("latitude", "core.cast", {"type": "text"},
+                 value=output("position", "latitude_degrees")),
+            card("latitude-bytes", "core.cast", {"type": "octets"}, value=output("latitude", "value")),
+            card("save-latitude", "file.write", {"path": str(position_path)},
+                 data=output("latitude-bytes", "value")),
+        ], native=True)
         with lattice_server(server, root, mode) as (_state, environment, _fixture):
             with running(runner, "--module", module, "run", path, env=environment) as proc:
                 rows = complete(proc)
@@ -743,24 +792,52 @@ def lattice_snapshot(runner, root, module, server):
             assert [(row["event"], row["status"]) for row in rows
                     if row["node"] == "lattice"] == [(1, "ok")], rows
             assert json.loads(dest.read_text()) == lattice_event("PREEXISTING", "Training fixture")
+        assert not position_path.exists(), rows
 
 
 def lattice_components(runner, root, module, server):
     dest = root / "components.json"
-    path = flow_file(root, lattice_json_nodes(
-        snapshot=True, components=["aliases", "location", "geo_shape"]) + [
+    nodes = lattice_json_nodes(snapshot=True, components=["aliases", "location", "geo_shape"]) + [
         card("save", "file.write", {"path": str(dest)}, data=output("octets", "value")),
-    ])
+    ]
+    event = output("lattice", "event")
+    accessors = {
+        "entity-id": {"value": "sim-demo-1"},
+        "kind": {"value": "EVENT_TYPE_PREEXISTING"},
+        "timestamp": {"seconds": 1735689600, "nanoseconds": 250000000},
+        "name": {"value": "Training fixture"},
+        "position": {"latitude_degrees": 0, "longitude_degrees": 0, "altitude_hae_meters": 0},
+    }
+    fields = {}
+    for accessor, ports in accessors.items():
+        nodes.append(card(accessor, f"lattice.event.{accessor}", event=event))
+        for port, expected in ports.items():
+            source = output(accessor, port)
+            field = f"{accessor}-{port}"
+            if not isinstance(expected, str):
+                nodes.append(card(f"{field}-text", "core.cast", {"type": "text"}, value=source))
+                source = output(f"{field}-text", "value")
+            nodes.append(card(f"{field}-octets", "core.cast", {"type": "octets"}, value=source))
+            output_path = root / field
+            nodes.append(card(f"{field}-save", "file.write", {"path": str(output_path)},
+                              data=output(f"{field}-octets", "value")))
+            fields[output_path] = expected
+    path = flow_file(root, nodes, native=True)
     with lattice_server(server, root, "components") as (_state, environment, _fixture):
         with running(runner, "--module", module, "run", path, env=environment) as proc:
             rows = complete(proc)
     assert [(row["node"], row["status"]) for row in rows
             if row["node"] in ("lattice", "save")] == [
                 ("lattice", "ok"), ("save", "ok")], rows
-    assert json.loads(dest.read_text()) == lattice_event("PREEXISTING", "Training fixture")
+    expected = lattice_event("PREEXISTING", "Training fixture")
+    expected["entity"]["location"] = {"position": {"altitudeHaeMeters": 0}}
+    assert json.loads(dest.read_text()) == expected
+    for output_path, value in fields.items():
+        contents = output_path.read_text()
+        assert (contents if isinstance(value, str) else json.loads(contents)) == value
 
 
-def lattice_live(runner, root, module, server):
+def lattice_live(runner, root, module, server, expected_helpers):
     dest = root / "unrelated-message"
     with bound_udp() as sink, bound_udp() as sender:
         with bound_udp() as reservation:
@@ -770,12 +847,12 @@ def lattice_live(runner, root, module, server):
                  data=output("octets", "value")),
             card("unrelated", "udp.receive", {"address": HOST, "port": port}),
             card("save", "file.write", {"path": str(dest)}, data=output("unrelated", "data")),
-        ])
+        ], native=True)
         with lattice_server(server, root, "live") as (state, environment, fixture):
             with running(runner, "--module", module, "run", path, env=environment) as proc:
                 wait_fixture_file(state / "quiet", fixture)
                 children = Path(f"/proc/{proc.pid}/task/{proc.pid}/children").read_text().split()
-                assert len(children) == 1, children
+                assert len(children) == expected_helpers, children
                 wait_udp(proc, HOST, port)
                 udp_send(sender, b"ready while Lattice is quiet", port)
                 assert wait_fixture_file(dest, proc) == "ready while Lattice is quiet"
@@ -784,7 +861,8 @@ def lattice_live(runner, root, module, server):
                 proc.terminate()
                 rows = complete(proc)
             wait_fixture_file(state / "cancelled", fixture)
-            assert not Path(f"/proc/{children[0]}").exists(), "subscriber was not reaped"
+            for child in children:
+                assert not Path(f"/proc/{child}").exists(), "subscriber was not reaped"
 
     assert payloads == [lattice_event("PREEXISTING", "Training fixture"),
                         lattice_event("PREEXISTING", "Training fixture"),
@@ -797,7 +875,7 @@ def lattice_live(runner, root, module, server):
 
 
 def lattice_auth(runner, root, module, server):
-    path = flow_file(root, [card("lattice", "lattice.entity.stream")])
+    path = flow_file(root, [card("lattice", "lattice.entity.stream")], native=True)
     with lattice_server(server, root, "auth") as (_state, environment, _fixture):
         proc = subprocess.run([runner, "--module", module, "run", path], cwd=ROOT,
                               env=environment, capture_output=True, text=True, timeout=TIMEOUT)
@@ -810,8 +888,35 @@ def lattice_auth(runner, root, module, server):
     assert environment["SANDBOXES_TOKEN"] not in proc.stdout + proc.stderr, proc
 
 
-def main():
-    scenario, runner, module, encoder, consumer, lattice_events_module, server = sys.argv[1:]
+def lattice_oversize(runner, root, module, server):
+    path = flow_file(root, [
+        card("lattice", "lattice.entity.stream", {"snapshot": True}),
+        card("entity-id", "lattice.event.entity-id", event=output("lattice", "event")),
+    ], native=True)
+    with lattice_server(server, root, "oversize") as (state, environment, fixture):
+        proc = subprocess.run([runner, "--module", module, "run", path], cwd=ROOT,
+                              env=environment, capture_output=True, text=True, timeout=TIMEOUT)
+        wait_fixture_file(state / "oversize", fixture)
+    rows = logged(proc.stdout)
+    assert proc.returncode == 1, proc
+    assert [(row["event"], row["node"], row["status"]) for row in rows] == [
+        (1, "lattice", "error"), (1, "entity-id", "blocked"),
+    ], rows
+    # The transport can surface a receive-limit failure as CANCELLED.
+    assert rows[0]["diagnostic"] in (
+        "Lattice stream failed: RESOURCE_EXHAUSTED",
+        "Lattice stream failed (gRPC status 1)",
+    ), rows
+
+
+def lattice_lifecycle(executable, root, module, server):
+    with lattice_server(server, root, "lifecycle") as (state, environment, _fixture):
+        subprocess.run([executable, module, state], cwd=ROOT, env=environment,
+                       check=True, timeout=TIMEOUT)
+
+
+def run_scenario(scenario, runner, module, encoder, consumer, lattice_events_module,
+                 server, expected_helpers, lifecycle):
     with TemporaryDirectory(prefix="stream-acceptance-") as temp:
         root = Path(temp)
         cases = {
@@ -828,13 +933,29 @@ def main():
             "tak-named": lambda: tak(runner, root, encoder, protobuf=False, named=True),
             "tak-multiple": lambda: tak(runner, root, encoder, protobuf=False, multiple=True),
             "plugins": lambda: plugins(runner, root, module),
+            "json-child-events": lambda: json_child_events(runner, root),
             "runtime": lambda: run(consumer, module),
             "lattice-snapshot": lambda: lattice_snapshot(runner, root, lattice_events_module, server),
             "lattice-components": lambda: lattice_components(runner, root, lattice_events_module, server),
-            "lattice-live": lambda: lattice_live(runner, root, lattice_events_module, server),
+            "lattice-live": lambda: lattice_live(runner, root, lattice_events_module,
+                                                 server, expected_helpers),
             "lattice-auth": lambda: lattice_auth(runner, root, lattice_events_module, server),
+            "lattice-oversize": lambda: lattice_oversize(runner, root, lattice_events_module, server),
+            "lattice-lifecycle": lambda: lattice_lifecycle(lifecycle, root, lattice_events_module, server),
         }
         cases[scenario]()
+
+
+def main():
+    scenario, runner, module, encoder, consumer, lattice_events_module, server, *fixtures = sys.argv[1:]
+    lifecycle = fixtures[0] if fixtures else None
+    async_module = fixtures[1] if len(fixtures) > 1 else None
+    expected_helpers = int("_async_" not in Path(lattice_events_module).name)
+    run_scenario(scenario, runner, module, encoder, consumer, lattice_events_module,
+                 server, expected_helpers, lifecycle)
+    if async_module and scenario.startswith("lattice-"):
+        run_scenario(scenario, runner, module, encoder, consumer, async_module,
+                     server, 0, lifecycle)
 
 
 if __name__ == "__main__":

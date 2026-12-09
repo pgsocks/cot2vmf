@@ -4,16 +4,20 @@
 #include "protocol.h"
 #include <stream_pipeline/plugin.h>
 
+#define LATTICE_FRAME_READ_MAX_BYTES (64u * 1024u)
+
 struct lattice_frame_reader {
+	char *body;
+	size_t body_capacity;
 	uint8_t header[LATTICE_FRAME_HEADER_SIZE];
 	size_t header_used;
-	char *body;
 	uint32_t size;
 	size_t body_used;
 };
 
-/* Read one frame in bounded steps. Keep partial data on SP_IDLE. The caller
- * clears the frame before reading the next message or after a failure.
+/* Read a header and at most one body chunk into the caller's buffer. Keep
+ * partial data on SP_IDLE. Clear the reader before reading the next frame
+ * or after a failure. Clearing preserves the buffer for reuse.
  */
 sp_status lattice_frame_read(
 	int fd, lattice_frame_reader *frame, sp_diagnostic *diag);

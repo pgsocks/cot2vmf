@@ -59,7 +59,7 @@ enum sp_variable_origin {
 
 struct sp_variable {
 	const char *name;
-	char type[SP_TYPE_MAX_BYTES + 1];
+	char type[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
 	sp_variable_origin origin;
 	size_t argument;
 	size_t field;
@@ -93,6 +93,7 @@ struct sp_pipeline {
 
 struct sp_project {
 	const sp_registry *registry;
+	bool fixed_lists;
 	const char *entry_name;
 	yyjson_val *entry_nodes;
 	sp_record *records;
@@ -114,5 +115,6 @@ const sp_record *sp_project_record(const sp_project *project, const char *type);
 const sp_record_field *sp_record_find_field(
 	const sp_record *record, const char *name);
 bool sp_project_type(const sp_project *project, const char *type);
+bool sp_project_port_type(const sp_project *project, const char *type);
 
 #endif

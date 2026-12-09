@@ -577,6 +577,50 @@ test("open an empty saved flow as a blank project", async ({page}) => {
 	}
 });
 
+test("stream JSON array items through the saved event queue", async ({page}) => {
+	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-json-array-"));
+	const port = await freeHttp();
+	const source = path.join(dir, "array.json");
+	const flowFile = path.join(dir, "flow.json");
+	await fs.writeFile(source, '[3,null,{"sample":8}]');
+	await fs.writeFile(flowFile, JSON.stringify({format: "stream-pipeline/3",
+		event_queue_capacity: 2, records: {}, pipelines: {}, entry: {name: "main", nodes: [
+			{id: "file", action: "file.read", settings: {path: source}},
+			{id: "text", action: "core.cast", settings: {type: "text"}, inputs: {value: ref("file", "data")}},
+			{id: "parse", action: "json.parse", inputs: {text: ref("text", "value")}},
+		]}}));
+	const service = spawn(path.resolve(runner), ["serve", "--port", String(port)],
+		{cwd: dir, stdio: "ignore"});
+	try {
+		const url = `http://${host}:${port}`;
+		await waitHttp(url, service);
+		await page.goto(url);
+		const click = name => page.getByRole("button", {name, exact: true}).click();
+		const config = page.getByRole("complementary", {name: "Card configuration"});
+		const bind = (node, output) => config.getByLabel("value binding", {exact: true})
+			.selectOption(JSON.stringify(ref(node, output)));
+		await click("Event queue");
+		await expect(config.getByLabel("Event queue capacity")).toHaveValue("2");
+		await click("JSON Array Items");
+		await bind("parse", "value");
+		await click("Serialize JSON");
+		await bind("array-items-1", "value");
+		await click("Save flow");
+		await expect(page.getByRole("status")).toHaveText("Flow saved");
+		await click("Start saved flow");
+		const rows = page.locator("#outcomes tr").filter({
+			has: page.getByRole("cell", {name: "serialize-1 main", exact: true}),
+		});
+		await expect(rows).toHaveCount(3);
+		await expect(rows.locator("td:first-child")).toHaveText(["4", "3", "2"]);
+		await expect(rows.locator("[data-status]")).toHaveText(["ok", "ok", "ok"]);
+	} finally {
+		await stop(service);
+		await fs.rm(dir, {recursive: true, force: true});
+	}
+});
+
 test("author and run a typed project with a recursive pipeline", async ({page}, testInfo) => {
 	await page.setViewportSize({width: 1440, height: 1230});
 	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
@@ -649,6 +693,11 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		await click("Apply name");
 		await expect(page.getByRole("heading", {name: "Entry · demo"})).toBeVisible();
 		await expect(page.getByRole("button", {name: "Configure " + source})).toContainText("Receive synthetic CoT");
+		await click("Event queue");
+		await expect(config.getByLabel("Event queue capacity")).toHaveValue("1");
+		await fill("Event queue capacity", 0);
+		await expect(config.getByLabel("Event queue capacity")).toHaveAttribute("aria-invalid", "true");
+		await fill("Event queue capacity", 4);
 
 		await fill("New record name", "sample");
 		await expectInlineSubmit("New record name", "Add record", "+");
@@ -664,7 +713,8 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		await click("Add pipeline");
 		await fill("New parameter name", "items");
 		await click("Add parameter");
-		await choose("items type", "u64[]");
+		await fill("items type list shape", "u64[N]");
+		await click("Apply items type list type");
 		await fill("New parameter name", "current");
 		await click("Add parameter");
 		await choose("Decreasing parameter", "items");
@@ -724,6 +774,7 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		await fill("item.0 literal", 8);
 		await click("Add item input");
 		await connect("item.1", code, "value");
+		await expect(page.getByRole("button", {name: "Configure " + array})).toContainText("u64[2]");
 		const last = await add("Call last");
 		await connect("items", array, "array");
 		await choose("current binding", "literal");
@@ -762,11 +813,13 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		await expect(notice).toHaveText("Flow saved");
 		const savedText = await fs.readFile(target, "utf8");
 		const saved = JSON.parse(savedText);
-		expect(saved.format).toBe("stream-pipeline/2");
+		expect(saved.format).toBe("stream-pipeline/3");
+		expect(saved.event_queue_capacity).toBe(4);
 		expect(saved.entry.name).toBe("demo");
 		expect(saved.records.sample).toEqual({code: {type: "u64"}, note: {type: "text", optional: true}});
 		expect(saved.pipelines.last).toMatchObject({
 			decreases: "items",
+			inputs: {items: {type: "u64[N]"}},
 			clauses: [
 				{patterns: {items: {tag: "empty"}}, return: {var: "current"}},
 				{patterns: {items: {tag: "cons", head: "first", tail: "rest"}},
@@ -786,6 +839,8 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		expect(await fs.readFile(exported, "utf8")).toEqual(savedText);
 		await page.reload();
 		await expect(page.getByRole("button", {name: "Pipeline last", exact: true})).toBeVisible();
+		await click("Event queue");
+		await expect(config.getByLabel("Event queue capacity")).toHaveValue("4");
 		await page.locator("#file").setInputFiles(exported);
 		await expect(notice).toContainText("Imported flow");
 		await click("Pipeline last");

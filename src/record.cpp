@@ -13,7 +13,7 @@ static void destroy_record(void *data)
 	auto fields = reinterpret_cast<const sp_value *const *>(record + 1);
 	for (size_t i = 0; i < record->count; ++i)
 		sp_value_release(fields[i]);
-	free(data);
+	sp_deallocate(data);
 }
 
 sp_value *sp_make_record(const sp_record *schema, const sp_value *const *fields)
@@ -27,7 +27,7 @@ sp_value *sp_make_record(const sp_record *schema, const sp_value *const *fields)
 			return nullptr;
 	}
 	auto *record = static_cast<record_value *>(
-		malloc(sizeof(record_value) + count * sizeof(*fields)));
+		sp_allocate(sizeof(record_value) + count * sizeof(*fields)));
 	if (!record)
 		return nullptr;
 	record->count = count;

@@ -29,13 +29,14 @@ static void destroy_json(void *data)
 	auto *view = static_cast<json_view *>(data);
 	yyjson_doc_free(view->document);
 	sp_value_release(view->parent);
-	free(view);
+	sp_deallocate(view);
 }
 
 static sp_value *make_json(
 	yyjson_val *root, yyjson_doc *doc, const sp_value *parent)
 {
-	auto *view = root ? static_cast<json_view *>(malloc(sizeof(json_view)))
+	auto *view = root ?
+		static_cast<json_view *>(sp_allocate(sizeof(json_view)))
 			  : nullptr;
 	if (!view) {
 		yyjson_doc_free(doc);
@@ -78,6 +79,17 @@ sp_status sp_json_register_type(const sp_host_v3 *host)
 	if (!host || host->abi_version != SP_ABI_V3 || !host->add_type)
 		return SP_ERROR;
 	return host->add_type(host->context, &json_type);
+}
+
+sp_status sp_json_register_type_v4(const sp_host_v4 *host)
+{
+	if (!host || host->abi_version != SP_ABI_V4)
+		return SP_ERROR;
+	static const sp_type_memory memory = {
+		sizeof(json_view), alignof(json_view)};
+	return host->add_type(host->context, &json_type) == SP_OK
+		? host->add_type_memory(host->context, &json_type, &memory)
+		: SP_ERROR;
 }
 
 sp_json_scalar_kind sp_json_scalar_type(const char *type)

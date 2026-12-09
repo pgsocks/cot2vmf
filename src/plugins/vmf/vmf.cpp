@@ -157,7 +157,7 @@ static sp_status prepare_location(void **state, sp_settings settings,
 	const char *expected)
 {
 	auto *location = static_cast<field_location *>(
-		calloc(1, sizeof(field_location)));
+		sp_allocate_zeroed(1, sizeof(field_location)));
 	if (!location)
 		return SP_ERROR;
 	*state = location;
@@ -208,7 +208,7 @@ static void field_destroy(void *state)
 {
 	auto *location = static_cast<field_location *>(state);
 	clear_location(location);
-	free(location);
+	sp_deallocate(location);
 }
 
 static void assignment_destroy(void *object)
@@ -216,7 +216,7 @@ static void assignment_destroy(void *object)
 	auto *assignment = static_cast<field_assignment *>(object);
 	sp_value_release(assignment->value);
 	clear_location(&assignment->location);
-	free(assignment);
+	sp_deallocate(assignment);
 }
 
 static sp_value *make_assignment(const field_location *location,
@@ -224,7 +224,7 @@ static sp_value *make_assignment(const field_location *location,
 		&field_type_descriptor)
 {
 	auto *assignment = static_cast<field_assignment *>(
-		malloc(sizeof(field_assignment)));
+		sp_allocate(sizeof(field_assignment)));
 	if (!assignment)
 		return nullptr;
 	assignment->location = *location;
@@ -291,7 +291,7 @@ static sp_status field_batch(void *state, uint64_t,
 		return sp_fail(diag,
 			"VMF values and occurrence counts must match");
 	auto **items = count ? static_cast<const sp_value **>(
-		calloc(count, sizeof(sp_value *))) : nullptr;
+		sp_allocate_zeroed(count, sizeof(sp_value *))) : nullptr;
 	if (count && !items)
 		return sp_fail(diag, "could not allocate VMF field batch");
 	field_location location = *static_cast<const field_location *>(state);
@@ -307,11 +307,15 @@ static sp_status field_batch(void *state, uint64_t,
 		if (!items[i])
 			break;
 	}
+	const char *values = sp_value_type(in[0]);
+	char type[SP_TYPE_MAX_BYTES + 1] = "field[]";
+	if (values[strlen(values) - 2] != '[')
+		snprintf(type, sizeof(type), "field[%zu]", count);
 	sp_value *result = i == count ?
-		sp_make_sequence("field[]", items, count) : nullptr;
+		sp_make_sequence(type, items, count) : nullptr;
 	for (size_t j = 0; j < i; ++j)
 		sp_value_release(items[j]);
-	free(items);
+	sp_deallocate(items);
 	if (!result)
 		return sp_fail(diag, "invalid VMF field batch at entry %zu", i);
 	return sp_emit_owned(emit, context, 0, result);
@@ -379,7 +383,7 @@ static void destroy_codec(void *state)
 	auto *codec = static_cast<codec_state *>(state);
 	if (codec)
 		clear_codec(codec);
-	free(codec);
+	sp_deallocate(codec);
 }
 
 static sp_status bind_codec(codec_state *codec, const sp_value *layout,
@@ -419,7 +423,7 @@ static sp_status prepare_codec(void **state, sp_settings settings,
 	sp_diagnostic *diag)
 {
 	auto *codec = static_cast<codec_state *>(
-		calloc(1, sizeof(codec_state)));
+		sp_allocate_zeroed(1, sizeof(codec_state)));
 	if (!codec)
 		return SP_ERROR;
 	*state = codec;
@@ -514,9 +518,9 @@ struct assignments {
 
 static void clear_assignments(assignments *entries)
 {
-	free(entries->paths);
-	free(entries->fields);
-	free(entries->controls);
+	sp_deallocate(entries->paths);
+	sp_deallocate(entries->fields);
+	sp_deallocate(entries->controls);
 }
 
 static void pack_field(vmf_author_field *field, const sp_value *value)
@@ -680,13 +684,13 @@ static sp_status assign_payload(const sp_value *layout,
 		return sp_fail(diag, "VMF payload entry limit");
 	if (fields)
 		entries->fields = static_cast<vmf_author_field *>(
-			malloc(fields * sizeof(*entries->fields)));
+			sp_allocate(fields * sizeof(*entries->fields)));
 	if (count[2])
 		entries->controls = static_cast<vmf_author_control *>(
-			malloc(count[2] * sizeof(*entries->controls)));
+			sp_allocate(count[2] * sizeof(*entries->controls)));
 	if (paths)
 		entries->paths = static_cast<vmf_repeat_occurrence *>(
-			malloc(paths * sizeof(*entries->paths)));
+			sp_allocate(paths * sizeof(*entries->paths)));
 	if ((fields && !entries->fields) || (count[2] && !entries->controls) ||
 		(paths && !entries->paths))
 		return sp_fail(diag, "could not allocate VMF payload");
@@ -728,15 +732,15 @@ static void payload_destroy(void *object)
 	for (auto *source : payload->sources)
 		sp_value_release(source);
 	sp_value_release(payload->layout);
-	free(payload);
+	sp_deallocate(payload);
 }
 
 static sp_value *make_payload(
 	const sp_value *layout, const sp_value *const sources[3],
 	sp_diagnostic *diag)
 {
-	auto *payload =
-		static_cast<payload_value *>(calloc(1, sizeof(payload_value)));
+	auto *payload = static_cast<payload_value *>(
+		sp_allocate_zeroed(1, sizeof(payload_value)));
 	if (!payload)
 		return nullptr;
 	payload->layout = sp_value_retain(layout);
@@ -1242,6 +1246,11 @@ static const sp_action actions[] = {
 		encode_d_prepare, nullptr, encode, destroy_codec},
 	{"vmf.decode", "Decode VMF", decode_in, 2, json, 1, profile, 1, 0,
 		decode_prepare, nullptr, decode, destroy_codec}};
+
+bool sp_vmf_field_batch(const sp_action *action)
+{
+	return action->invoke == field_batch;
+}
 
 bool sp_vmf_requires_layout(const sp_action *action)
 {

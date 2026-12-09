@@ -49,7 +49,7 @@ std::string flow(const char *settings)
 	       settings + "}]}";
 }
 
-TEST(LatticeEvents, CatalogRegistersOneTypedSourceOnExplicitLoad)
+TEST(LatticeEvents, CatalogRegistersNativeSourceAndAccessorsOnExplicitLoad)
 {
 	registry_fixture fixture;
 	ASSERT_EQ(SP_OK, sp_registry_init(&fixture.registry, false,
@@ -61,14 +61,32 @@ TEST(LatticeEvents, CatalogRegistersOneTypedSourceOnExplicitLoad)
 		text.size(), &graph, &fixture.diag));
 	ASSERT_EQ(SP_OK, sp_registry_load(&fixture.registry,
 		LATTICE_EVENTS_MODULE, &fixture.diag)) << fixture.diag.text;
-	ASSERT_EQ(count + 1, fixture.registry.count);
-	const sp_action &card = *fixture.registry.actions[count];
+	ASSERT_EQ(count + 7, fixture.registry.count);
+	const sp_action *source = nullptr;
+	for (size_t i = count; i < fixture.registry.count; ++i) {
+		const sp_action *action = fixture.registry.actions[i];
+		if (action->flags & SP_SOURCE) {
+			ASSERT_EQ(nullptr, source);
+			source = action;
+		} else {
+			ASSERT_EQ(1u, action->input_count);
+			EXPECT_STREQ("event", action->inputs[0].name);
+			EXPECT_STREQ("lattice.entity_event",
+				action->inputs[0].type);
+		}
+	}
+	ASSERT_NE(nullptr, source);
+	const sp_action &card = *source;
 	EXPECT_STREQ("lattice.entity.stream", card.name);
 	EXPECT_EQ(SP_SOURCE, card.flags);
 	EXPECT_EQ(0u, card.input_count);
 	ASSERT_EQ(1u, card.output_count);
 	EXPECT_STREQ("event", card.outputs[0].name);
-	EXPECT_STREQ("json", card.outputs[0].type);
+	EXPECT_STREQ("lattice.entity_event", card.outputs[0].type);
+	const sp_type_descriptor *type = sp_registry_find_type(
+		&fixture.registry, "lattice.entity_event");
+	ASSERT_NE(nullptr, type);
+	EXPECT_EQ(SP_LITERAL_NONE, type->literal_form);
 	ASSERT_EQ(3u, card.setting_count);
 	EXPECT_STREQ("snapshot", card.settings[0].name);
 	EXPECT_STREQ("bool", card.settings[0].type);
@@ -152,7 +170,8 @@ TEST(LatticeEvents, ValidatesSettingsBeforeCheckingCredentialsAtOpen)
 class LatticeFrame : public ::testing::Test {
 protected:
 	int sockets[2] = {-1, -1};
-	lattice_frame_reader frame{};
+	char body[LATTICE_FRAME_READ_MAX_BYTES + 1] = {};
+	lattice_frame_reader frame = {body, sizeof(body), {}, 0, 0, 0};
 	sp_diagnostic diag{};
 
 	void SetUp() override
@@ -165,13 +184,13 @@ protected:
 		for (int fd : sockets)
 			if (fd >= 0)
 				close(fd);
-		lattice_frame_clear(&frame);
 	}
 
 	void send_bytes(const void *bytes, size_t size)
 	{
 		ASSERT_EQ(static_cast<ssize_t>(size),
-			send(sockets[1], bytes, size, MSG_NOSIGNAL));
+			send(sockets[1], bytes, size,
+				MSG_NOSIGNAL | MSG_DONTWAIT));
 	}
 
 	void send_header(uint8_t kind, uint32_t size)
@@ -191,7 +210,7 @@ protected:
 TEST_F(LatticeFrame, KeepsPartialHeaderAndBodyAndReadsOneFrameAtATime)
 {
 	EXPECT_EQ(SP_IDLE, poll());
-	const uint8_t partial[] = {LATTICE_EVENT_FRAME, 0, 0};
+	const uint8_t partial[] = {LATTICE_PROTO_EVENT_FRAME, 0, 0};
 	const uint8_t remaining[] = {0, 2, '{'};
 	send_bytes(partial, sizeof(partial));
 	EXPECT_EQ(SP_IDLE, poll());
@@ -202,21 +221,36 @@ TEST_F(LatticeFrame, KeepsPartialHeaderAndBodyAndReadsOneFrameAtATime)
 	ASSERT_EQ(SP_OK, poll());
 	EXPECT_EQ("{}", std::string(frame.body, frame.size));
 	lattice_frame_clear(&frame);
+	EXPECT_EQ(body, frame.body);
 	ASSERT_EQ(SP_OK, poll());
 	EXPECT_EQ(LATTICE_END_FRAME, frame.header[0]);
 	EXPECT_EQ(0u, frame.size);
 }
 
-TEST_F(LatticeFrame, RejectsAnOversizedEventWithoutAllocatingItsBody)
+TEST_F(LatticeFrame, RejectsAnOversizedEventBeforeReadingItsBody)
 {
-	send_header(LATTICE_EVENT_FRAME, SP_VALUE_MAX_BYTES + 1);
+	send_header(LATTICE_PROTO_EVENT_FRAME, SP_VALUE_MAX_BYTES + 1);
+	send_bytes("x", 1);
 	EXPECT_EQ(SP_ERROR, poll());
-	EXPECT_EQ(nullptr, frame.body);
+	EXPECT_EQ(0u, frame.body_used);
+	char unread = {};
+	ASSERT_EQ(1, recv(sockets[0], &unread, 1, MSG_DONTWAIT));
+	EXPECT_EQ('x', unread);
+}
+
+TEST_F(LatticeFrame, LimitsEachPollToOneBodyChunk)
+{
+	const std::string message(sizeof(body), 'x');
+	send_header(LATTICE_PROTO_EVENT_FRAME, message.size());
+	send_bytes(message.data(), message.size());
+	ASSERT_EQ(SP_IDLE, poll());
+	EXPECT_GT(frame.body_used, 0u);
+	EXPECT_LE(frame.body_used, LATTICE_FRAME_READ_MAX_BYTES);
 }
 
 TEST_F(LatticeFrame, ReportsAnUnexpectedCloseDuringAFrame)
 {
-	send_header(LATTICE_EVENT_FRAME, 2);
+	send_header(LATTICE_PROTO_EVENT_FRAME, 2);
 	send_bytes("{", 1);
 	ASSERT_EQ(0, shutdown(sockets[1], SHUT_WR));
 	EXPECT_EQ(SP_IDLE, poll());

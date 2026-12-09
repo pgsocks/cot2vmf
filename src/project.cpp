@@ -88,16 +88,22 @@ const sp_record_field *sp_record_find_field(
 	return nullptr;
 }
 
-bool sp_project_type(const sp_project *project, const char *type)
+bool sp_project_port_type(const sp_project *project, const char *type)
 {
 	if (!type || strlen(type) > SP_TYPE_MAX_BYTES)
 		return false;
 	char item[SP_TYPE_MAX_BYTES + 1];
 	if (sp_item_type(type, item, sizeof(item)))
-		return sp_project_type(project, item);
+		return sp_project_port_type(project, item);
 	if (!strncmp(type, "record<", 7))
 		return sp_project_record(project, type) != nullptr;
 	return sp_registry_type(project ? project->registry : nullptr, type);
+}
+
+bool sp_project_type(const sp_project *project, const char *type)
+{
+	return (project->fixed_lists ? sp_fixed_type(type) : sp_type(type)) &&
+		sp_project_port_type(project, type);
 }
 
 static void close_edges(bool *edges, size_t count)
@@ -247,7 +253,8 @@ static bool argument_mode(yyjson_val *spec, sp_argument_mode *mode)
 }
 
 static sp_status declare_inputs(const sp_project *project,
-	sp_pipeline *pipeline, yyjson_val *inputs, sp_diagnostic *diag)
+	sp_pipeline *pipeline, yyjson_val *inputs, const char *decreases,
+	sp_diagnostic *diag)
 {
 	if (!yyjson_is_obj(inputs) || yyjson_obj_size(inputs) > SP_PORT_LIMIT)
 		return sp_fail(
@@ -268,9 +275,16 @@ static sp_status declare_inputs(const sp_project *project,
 		const char *name = sp_string(key);
 		const char *type = text(spec, "type");
 		sp_parameter *param = &pipeline->inputs[i];
+		char item[SP_TYPE_MAX_BYTES + 1];
+		size_t length;
+		bool indexed = project->fixed_lists && name && decreases &&
+			!strcmp(name, decreases) &&
+			sp_list_type(type, item, sizeof(item), &length) &&
+			length == SP_LIST_VARIABLE &&
+			sp_project_type(project, item);
 		if (!name_ok(name) || find_input(pipeline, name) != SIZE_MAX ||
 			!properties(spec, keys, SP_COUNT(keys)) ||
-			!sp_project_type(project, type) ||
+			(!indexed && !sp_project_type(project, type)) ||
 			!argument_mode(spec, &param->mode))
 			return sp_fail(diag, "pipeline %s has invalid inputs",
 				pipeline->name);
@@ -306,8 +320,10 @@ static sp_status declare_pipelines(
 			return sp_fail(diag, "invalid or duplicate pipeline");
 		sp_pipeline *pipeline = &project->pipelines[i];
 		pipeline->name = name;
+		yyjson_val *decreases = yyjson_obj_get(spec, "decreases");
 		if (declare_inputs(project, pipeline,
-			    yyjson_obj_get(spec, "inputs"), diag) != SP_OK)
+			    yyjson_obj_get(spec, "inputs"),
+			    sp_string(decreases), diag) != SP_OK)
 			return SP_ERROR;
 		yyjson_val *result = yyjson_obj_get(spec, "result");
 		pipeline->result_type = text(result, "type");
@@ -317,7 +333,6 @@ static sp_status declare_pipelines(
 			return sp_fail(diag,
 				"pipeline %s has an invalid result", name);
 
-		yyjson_val *decreases = yyjson_obj_get(spec, "decreases");
 		pipeline->decreases =
 			find_input(pipeline, sp_string(decreases));
 		if (decreases) {
@@ -329,12 +344,16 @@ static sp_status declare_pipelines(
 					name);
 			const sp_parameter *input =
 				&pipeline->inputs[pipeline->decreases];
+			size_t length;
+			size_t required = project->fixed_lists ?
+				SP_LIST_VARIABLE : SP_LIST_DYNAMIC;
 			if (input->mode != SP_REQUIRED_ARGUMENT ||
-				!sp_item_type(input->type, item, sizeof(item)))
+				!sp_list_type(input->type, item, sizeof(item),
+					&length) || length != required)
 				return sp_fail(diag,
 					"pipeline %s must decrease a required "
-					"array",
-					name);
+					"%s", name, project->fixed_lists ?
+						"list of type T[N]" : "array");
 		}
 	}
 	return SP_OK;
@@ -442,19 +461,31 @@ static bool set_pattern(const sp_project *project, sp_clause *clause,
 		return properties(spec, tag_only, SP_COUNT(tag_only));
 	}
 	char item[SP_TYPE_MAX_BYTES + 1];
-	if (sp_item_type(param->type, item, sizeof(item))) {
+	size_t length;
+	if (sp_list_type(param->type, item, sizeof(item), &length)) {
 		if (!strcmp(tag, "empty")) {
 			pattern->tag = SP_MATCH_EMPTY;
+			if (length == SP_LIST_VARIABLE && !sp_list_name(
+				clause->variables[argument].type, item, 0))
+				return false;
 			return properties(spec, tag_only, SP_COUNT(tag_only));
 		}
 		if (!strcmp(tag, "cons")) {
+			if (!length)
+				return false;
+			size_t tail_count = length == SP_LIST_DYNAMIC ? length :
+				length == SP_LIST_VARIABLE ? SP_LIST_TAIL :
+				length - 1;
+			char tail[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
+			if (!sp_list_name(tail, item, tail_count, sizeof(tail)))
+				return false;
 			pattern->tag = SP_MATCH_CONS;
 			pattern->tail = text(spec, "tail");
 			return properties(
 				       spec, cons_keys, SP_COUNT(cons_keys)) &&
 			       alias(clause, spec, "head", item,
 				       SP_VARIABLE_HEAD, argument) &&
-			       alias(clause, spec, "tail", param->type,
+			       alias(clause, spec, "tail", tail,
 				       SP_VARIABLE_TAIL, argument);
 		}
 		return false;
@@ -550,8 +581,12 @@ static match_domain domain(const sp_project *project, const sp_parameter *arg)
 	if (!strcmp(arg->type, "bool"))
 		return {{SP_MATCH_TRUE, SP_MATCH_FALSE}, 2};
 	char item[SP_TYPE_MAX_BYTES + 1];
-	if (sp_item_type(arg->type, item, sizeof(item)))
+	size_t length;
+	if (sp_list_type(arg->type, item, sizeof(item), &length)) {
+		if (length < SP_LIST_TAIL)
+			return {{length ? SP_MATCH_CONS : SP_MATCH_EMPTY}, 1};
 		return {{SP_MATCH_EMPTY, SP_MATCH_CONS}, 2};
+	}
 	if (sp_project_record(project, arg->type))
 		return {{SP_MATCH_RECORD}, 1};
 	return {{SP_MATCH_WILDCARD}, 1};
@@ -922,14 +957,17 @@ void sp_project_destroy(sp_project *project)
 sp_status sp_project_build(const sp_registry *registry, yyjson_val *root,
 	sp_project **out, sp_diagnostic *diag)
 {
-	static const char *const keys[] = {
-		"format", "entry", "records", "pipelines"};
+	static const char *const keys[] = {"format", "entry", "records",
+		"pipelines", "event_queue_capacity"};
 	static const char *const entry_keys[] = {"name", "nodes"};
 	*out = nullptr;
+	yyjson_val *format = yyjson_obj_get(root, "format");
+	bool fixed_lists = yyjson_equals_str(format, "stream-pipeline/3");
 	if (!properties(root, keys, SP_COUNT(keys)) ||
-		!yyjson_equals_str(
-			yyjson_obj_get(root, "format"), "stream-pipeline/2"))
-		return sp_fail(diag, "expected a stream-pipeline/2 document");
+		(!fixed_lists &&
+			!yyjson_equals_str(format, "stream-pipeline/2")))
+		return sp_fail(diag,
+			"expected a stream-pipeline/2 or /3 document");
 	yyjson_val *entry = yyjson_obj_get(root, "entry");
 	const char *name = text(entry, "name");
 	yyjson_val *nodes = yyjson_obj_get(entry, "nodes");
@@ -943,6 +981,7 @@ sp_status sp_project_build(const sp_registry *registry, yyjson_val *root,
 	if (!project)
 		return sp_fail(diag, "could not allocate project");
 	project->registry = registry;
+	project->fixed_lists = fixed_lists;
 	project->entry_name = name;
 	project->entry_nodes = nodes;
 	yyjson_val *pipelines = yyjson_obj_get(root, "pipelines");

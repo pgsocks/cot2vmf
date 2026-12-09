@@ -31,14 +31,14 @@ static void destroy_cache(decode_cache *cache)
 		return;
 	vmf_decoder_destroy(cache->decoder);
 	sp_value_release(cache->layouts);
-	free(cache);
+	sp_deallocate(cache);
 }
 
 static void destroy_decoder(void *data)
 {
 	auto *state = static_cast<decode_state *>(data);
 	destroy_cache(state->cache);
-	free(state);
+	sp_deallocate(state);
 }
 
 static sp_status cache_decoder(decode_state *state, const sp_value *layouts,
@@ -62,7 +62,7 @@ static sp_status cache_decoder(decode_state *state, const sp_value *layouts,
 	options.limits = vmf_default_limits();
 	if (layouts && (!count || count > options.limits.max_schemas))
 		return sp_fail(diag, "invalid VMF layout registry size");
-	auto *cache = static_cast<decode_cache *>(calloc(1,
+	auto *cache = static_cast<decode_cache *>(sp_allocate_zeroed(1,
 		sizeof(decode_cache) + count * sizeof(vmf_message_schema)));
 	if (!cache)
 		return sp_fail(diag, "could not allocate VMF decoder registry");
@@ -75,7 +75,7 @@ static sp_status cache_decoder(decode_state *state, const sp_value *layouts,
 		if (!set || set->message_count != 1 ||
 			vmf_schema_message_id_for_profile(set, set->messages,
 				state->profile, &id) != VMF_OK) {
-			free(cache);
+			sp_deallocate(cache);
 			return sp_fail(diag, "VMF layout %zu rejects profile",
 				i + 1);
 		}
@@ -91,7 +91,7 @@ static sp_status cache_decoder(decode_state *state, const sp_value *layouts,
 	vmf_status result =
 		vmf_decoder_create(&options, &cache->decoder, &error);
 	if (result != VMF_OK) {
-		free(cache);
+		sp_deallocate(cache);
 		return sp_fail(diag, "VMF decoder registry: %s",
 			vmf_status_string(result));
 	}
@@ -115,7 +115,7 @@ static sp_status prepare_decoder(void **out, sp_settings settings,
 	if (index == SP_COUNT(names))
 		return sp_fail(diag, "expected a VMF profile of B, C, D or D1");
 	auto *state = static_cast<decode_state *>(
-		calloc(1, sizeof(decode_state)));
+		sp_allocate_zeroed(1, sizeof(decode_state)));
 	if (!state)
 		return sp_fail(diag, "could not allocate VMF decode state");
 	state->profile = static_cast<vmf_envelope_version>(index + 1);
@@ -179,7 +179,7 @@ static sp_status prepare_selector(void **out, sp_settings settings,
 	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
 	auto *selector = static_cast<field_selector *>(
-		calloc(1, sizeof(field_selector)));
+		sp_allocate_zeroed(1, sizeof(field_selector)));
 	if (!selector)
 		return sp_fail(diag, "could not allocate VMF selector");
 	*out = selector;
@@ -202,7 +202,7 @@ static void destroy_selector(void *data)
 {
 	auto *selector = static_cast<field_selector *>(data);
 	yyjson_doc_free(selector->settings);
-	free(selector);
+	sp_deallocate(selector);
 }
 
 static bool matches_field(const field_selector *selector,

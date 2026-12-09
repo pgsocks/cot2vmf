@@ -3,6 +3,6 @@
 
 #include <stream_pipeline/plugin.h>
 
-sp_status sp_tak_register(const sp_host_v3 *host);
+sp_status sp_tak_register(const sp_host_v4 *host);
 
 #endif

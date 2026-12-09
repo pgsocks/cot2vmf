@@ -51,6 +51,20 @@ sp_status count_open(void *, sp_diagnostic *)
 	return SP_OK;
 }
 
+sp_status fixed_source(void *, uint64_t, bool, const sp_value *const *, size_t,
+	sp_event_writer *writer, sp_diagnostic *)
+{
+	sp_event_permit permit = {};
+	if (!sp_event_try_reserve(writer, &permit))
+		return SP_IDLE;
+	const sp_value *value = sp_make_text("yes", 3);
+	if (!value)
+		return SP_ERROR;
+	sp_status status = sp_event_push(writer, permit, &value, 1);
+	sp_value_release(value);
+	return status == SP_OK ? SP_END : status;
+}
+
 const sp_port text_port[] = {{"text", "text", 0}};
 const sp_port probe_port[] = {{"in", "any", SP_OPTIONAL}};
 const sp_action source_action = {"project.source", "Synthetic source", nullptr,
@@ -60,6 +74,22 @@ const sp_action echo_action = {"project.echo", "Synthetic echo", text_port, 1,
 	text_port, 1, nullptr, 0, 0, nullptr, nullptr, echo, nullptr};
 const sp_action probe_action = {"project.probe", "Synthetic probe", probe_port,
 	1, nullptr, 0, nullptr, 0, 0, nullptr, nullptr, probe, nullptr};
+const sp_producer fixed_source_action = {
+	{"project.fixed-source", "Synthetic producer", nullptr, 0, text_port,
+		1, nullptr, 0, SP_SOURCE, nullptr, count_open, nullptr,
+		nullptr},
+	fixed_source, nullptr};
+
+sp_status register_fixed_project_actions(const sp_host_v4 *host)
+{
+	const sp_action_memory memory = {};
+	if (host->add_producer(host->context, &fixed_source_action) != SP_OK ||
+		host->add_action_memory(host->context,
+			&fixed_source_action.action, &memory) != SP_OK ||
+		host->add_action(host->context, &probe_action) != SP_OK)
+		return SP_ERROR;
+	return host->add_action_memory(host->context, &probe_action, &memory);
+}
 
 struct ProjectRun {
 	sp_registry registry = {};
@@ -71,7 +101,8 @@ struct ProjectRun {
 		EXPECT_EQ(SP_OK, sp_registry_init(&registry, true, &diag));
 		registry.actions[registry.count++] = &source_action;
 		registry.actions[registry.count++] = &echo_action;
-		registry.actions[registry.count++] = &probe_action;
+		EXPECT_EQ(SP_OK, sp_registry_register_v4(&registry,
+			register_fixed_project_actions, &diag));
 		opened = 0;
 	}
 
@@ -100,11 +131,14 @@ struct ProjectRun {
 };
 
 string project(const string &pipelines, const string &cards = "",
-	const string &records = "{}")
+	const string &records = "{}", bool fixed_lists = false)
 {
-	return R"({"format":"stream-pipeline/2",
+	const char *source = fixed_lists ? "project.fixed-source" :
+		"project.source";
+	return string(R"({"format":"stream-pipeline/)") +
+	       (fixed_lists ? "3" : "2") + R"(",
 		"entry":{"name":"main","nodes":[)"
-	       R"({"id":"source","action":"project.source"})" +
+	       R"({"id":"source","action":")" + source + R"("})" +
 	       cards + "]},\"records\":" + records +
 	       ",\"pipelines\":" + pipelines + "}";
 }
@@ -168,6 +202,122 @@ TEST(ProjectCompiler, RecursionRequiresDirectTailOfMatchedArray)
 		SP_ERROR, run.compile(project(recursive(repeat, "optional"))));
 	EXPECT_NE(string::npos, string(run.diag.text).find("required array"));
 	EXPECT_EQ(0u, opened);
+}
+
+TEST(ProjectCompiler, RejectsIncorrectAndVariableListTypesInVersionThree)
+{
+	ProjectRun run;
+	const char *wrong_length = R"(,
+		{"id":"data","action":"core.constant",
+		 "settings":{"type":"u64[2]"},
+		 "inputs":{"value":{"type":"u64[2]","value":[1]}}})";
+	EXPECT_EQ(SP_ERROR,
+		run.compile(project("{}", wrong_length, "{}", true)));
+	EXPECT_NE(string::npos, string(run.diag.text).find("exactly 2 items"));
+	const char *wrong_connection = R"(,
+		{"id":"data","action":"array.make","settings":{"type":"u64"},
+		 "inputs":{"item.0":{"type":"u64","value":5}}},
+		{"id":"record","action":"record.make",
+		 "settings":{"type":"record<sample>"},
+		 "inputs":{"items":{"node":"data","output":"array"}}})";
+	const char *records = R"({"sample":{"items":{"type":"u64[2]"}}})";
+	EXPECT_EQ(SP_ERROR,
+		run.compile(project("{}", wrong_connection, records, true)));
+	EXPECT_NE(string::npos,
+		string(run.diag.text).find("expected u64[2], got u64[1]"));
+	EXPECT_EQ(SP_ERROR, run.compile(project("{}", "",
+		R"({"sample":{"items":{"type":"u64[]"}}})", true)));
+	EXPECT_EQ(SP_ERROR, run.compile(project(R"({"f":{
+		"inputs":{"items":{"type":"u64[N]"}},"result":{"type":"u64"},
+		"clauses":[{"nodes":[],"return":{"type":"u64","value":0}}]}})",
+		"", "{}", true)));
+	EXPECT_EQ(0u, opened);
+}
+
+TEST(ProjectCompiler, AcceptsSymbolicTailsOfLongRecordTypes)
+{
+	ProjectRun run;
+	const char *records = R"({"abcdefghijklmnopqrst":{}})";
+	const char *definition = R"({"walk":{
+		"inputs":{"items":{"type":"record<abcdefghijklmnopqrst>[N]"}},
+		"decreases":"items","result":{"type":"u64"},"clauses":[
+		{"patterns":{"items":{"tag":"empty"}},"nodes":[],
+		 "return":{"type":"u64","value":0}},
+		{"patterns":{"items":{"tag":"cons","tail":"tail"}},"nodes":[],
+		 "tailcall":{"pipeline":"walk","inputs":{
+			"items":{"var":"tail"}}}}]}})";
+	EXPECT_EQ(SP_OK, run.compile(project(definition, "", records, true)))
+		<< run.diag.text;
+}
+
+TEST(ProjectRunner, TraversesExactListsUsingBoundRecursiveLength)
+{
+	ProjectRun run;
+	const char *definition = R"({"walk":{
+		"inputs":{"items":{"type":"u64[N]"},"last":{"type":"u64"}},
+		"decreases":"items","result":{"type":"u64"},"clauses":[
+		{"patterns":{"items":{"tag":"empty"}},"nodes":[],
+		 "return":{"var":"last"}},
+		{"patterns":{"items":{
+		 "tag":"cons","head":"head","tail":"tail"}},
+		 "nodes":[],"tailcall":{"pipeline":"walk","inputs":{
+			"items":{"var":"tail"},"last":{"var":"head"}}}}]}})";
+	const char *cards = R"(,
+		{"id":"two","action":"array.make","settings":{"type":"u64"},
+		 "inputs":{"item.0":{"type":"u64","value":5},
+			"item.1":{"type":"u64","value":17}}},
+		{"id":"zero","action":"array.make","settings":{"type":"u64"}},
+		{"id":"length","action":"array.length",
+		 "settings":{"type":"u64"},
+		 "inputs":{"array":{"node":"zero","output":"array"}}},
+		{"id":"call","call":"walk","inputs":{
+			"items":{"node":"two","output":"array"},
+			"last":{"node":"length","output":"length"}}},
+		{"id":"probe","action":"project.probe","inputs":{
+		 "in":{"node":"call","output":"value"}}})";
+	ASSERT_EQ(SP_OK, run.compile(project(definition, cards, "{}", true)))
+		<< run.diag.text;
+	ASSERT_EQ(SP_OK, run.run(1)) << run.diag.text;
+	ASSERT_EQ(1u, samples.size());
+	ASSERT_STREQ("u64", sp_value_type(samples[0].value));
+	EXPECT_EQ(17u, sp_get_u64(samples[0].value));
+}
+
+sp_status wrong_list(void *, uint64_t, const sp_value *const *, size_t,
+	sp_emit emit, void *context, sp_diagnostic *)
+{
+	const sp_value *item = sp_make_u64(7);
+	sp_value *list = sp_make_sequence("u64[1]", &item, 1);
+	sp_value_release(item);
+	EXPECT_NE(nullptr, list);
+	return sp_emit_owned(emit, context, 0, list);
+}
+
+sp_status register_wrong_list(const sp_host_v4 *host)
+{
+	static const sp_port outputs[] = {{"items", "u64[2]", 0}};
+	static const sp_action action = {"project.wrong-list", "Wrong list",
+		nullptr, 0, outputs, 1, nullptr, 0, 0, nullptr, nullptr,
+		wrong_list, nullptr};
+	const sp_action_memory memory = {};
+	if (host->add_action(host->context, &action) != SP_OK)
+		return SP_ERROR;
+	return host->add_action_memory(host->context, &action, &memory);
+}
+
+TEST(ProjectRunner, RejectsWrongExactLengthEmittedByNativeAction)
+{
+	ProjectRun run;
+	ASSERT_EQ(SP_OK,
+		sp_registry_register_v4(&run.registry, register_wrong_list,
+			&run.diag)) << run.diag.text;
+	const char *cards = R"(,{"id":"wrong","action":"project.wrong-list"},
+		{"id":"probe","action":"project.probe","inputs":{
+		 "in":{"node":"wrong","output":"items"}}})";
+	ASSERT_EQ(SP_OK, run.compile(project("{}", cards, "{}", true)))
+		<< run.diag.text;
+	EXPECT_EQ(SP_ERROR, run.run(1));
+	EXPECT_TRUE(samples.empty());
 }
 
 TEST(ProjectCompiler, RejectsTailCallOutsideRecursiveGroup)
@@ -274,6 +424,29 @@ TEST(ProjectRunner, MutuallyRecursivePipelinesConsumeALongArray)
 		sp_graph_run(run.graph, 1, stop, nullptr, &checks, &run.diag));
 	EXPECT_EQ(10u, checks);
 	EXPECT_EQ(2u, samples.size());
+}
+
+TEST(ProjectRunner, MutualRecursionConsumesAnExactList)
+{
+	ProjectRun run;
+	string definitions = mutual;
+	for (size_t pos = definitions.find("u64[]"); pos != string::npos;
+		pos = definitions.find("u64[]", pos + 1))
+		definitions.replace(pos, sizeof("u64[]") - 1, "u64[N]");
+	string items;
+	for (unsigned i = 0; i < 20000; ++i)
+		items += "1,";
+	items += "4242";
+	const string cards = R"(,{"id":"last","call":"first","inputs":{
+		"items":{"type":"u64[20001]","value":[)" +
+		items + R"(]},"acc":{"type":"u64","value":0}}},
+		{"id":"probe","action":"project.probe","inputs":{
+		 "in":{"node":"last","output":"value"}}})";
+	ASSERT_EQ(SP_OK, run.compile(project(definitions, cards, "{}", true)))
+		<< run.diag.text;
+	ASSERT_EQ(SP_OK, run.run(1)) << run.diag.text;
+	ASSERT_EQ(1u, samples.size());
+	EXPECT_EQ(4242u, sp_get_u64(samples[0].value));
 }
 
 TEST(ProjectRunner, PreservesCallerBindingsAcrossNestedRecursiveCalls)

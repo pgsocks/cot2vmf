@@ -1,5 +1,5 @@
 {
-  "format": "stream-pipeline/2",
+  "format": "stream-pipeline/3",
   "entry": {
     "name": "main",
     "nodes": [
@@ -95,7 +95,7 @@
     "sample": {
       "code": {"type": "u64"},
       "note": {"type": "text", "optional": true},
-      "samples": {"type": "u64[]"}
+      "samples": {"type": "u64[2]"}
     }
   },
   "pipelines": {
@@ -323,7 +323,7 @@
       ]
     },
     "last_sample": {
-      "inputs": {"items": {"type": "u64[]"}, "current": {"type": "u64"}},
+      "inputs": {"items": {"type": "u64[N]"}, "current": {"type": "u64"}},
       "result": {"type": "u64"},
       "decreases": "items",
       "clauses": [

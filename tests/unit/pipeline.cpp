@@ -836,6 +836,27 @@ TEST(Values, ReservedObjectTypeLeavesOwnershipWithCaller)
 	EXPECT_EQ(0u, calls);
 }
 
+TEST(Values, FixedListsRequireExactLengthsAndMemberTypes)
+{
+	const sp_value *value = sp_make_u64(27);
+	const sp_value *items[] = {value, value};
+	EXPECT_EQ(nullptr, sp_make_sequence("u64[1]", items, 2));
+	EXPECT_EQ(nullptr, sp_make_sequence("i64[2]", items, 2));
+	EXPECT_EQ(nullptr, sp_make_sequence("u64[02]", items, 2));
+	EXPECT_EQ(nullptr, sp_make_sequence("u64[N]", items, 2));
+	sp_value *list = sp_make_sequence("u64[2]", items, 2);
+	ASSERT_NE(nullptr, list);
+	EXPECT_STREQ("u64[2]", sp_value_type(list));
+	EXPECT_EQ(2u, sp_get_count(list));
+	const sp_value *nested_items[] = {list};
+	sp_value *nested = sp_make_sequence("u64[2][1]", nested_items, 1);
+	ASSERT_NE(nullptr, nested);
+	EXPECT_EQ(list, sp_get_item(nested, 0));
+	sp_value_release(nested);
+	sp_value_release(list);
+	sp_value_release(value);
+}
+
 TEST(Values, SequenceNestingStopsAtThePublicDepthLimit)
 {
 	sp_value *sequence = sp_make_sequence("tuple", nullptr, 0);
