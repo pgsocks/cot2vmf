@@ -289,6 +289,11 @@ bool sp_output_is_buffered(size_t port)
 		(current_account->buffered_outputs & (UINT64_C(1) << port));
 }
 
+size_t sp_internal_output_buffer_capacity(size_t port)
+{
+	return sp_output_is_buffered(port) ? current_pool->buffer_capacity : 0;
+}
+
 bool sp_memory_buffer_enabled()
 {
 	return current_pool && current_pool->buffer && current_account &&

@@ -11,6 +11,16 @@ sp_value *sp_json_from_doc_class(yyjson_doc *doc, size_t backing_class,
 sp_value *sp_json_from_mut(yyjson_mut_doc *doc);
 sp_value *sp_json_from_mut_class(yyjson_mut_doc *doc, size_t backing_class,
 	size_t value_class);
+/* Bounded builders borrow input strings until finish. Scratch holds the
+ * mutable nodes and any strings requested with sp_json_builder_string.
+ * yyjson_mut_doc_free cancels a builder. Finish consumes it on all paths.
+ */
+bool sp_json_builder_sizes(size_t limit, size_t *scratch, size_t *retained);
+yyjson_mut_doc *sp_json_builder_begin(size_t limit, size_t scratch_class);
+char *sp_json_builder_string(yyjson_mut_doc *doc, size_t bytes);
+sp_value *sp_json_builder_finish(yyjson_mut_doc *doc, size_t limit,
+	size_t document_class, size_t backing_class, size_t value_class,
+	sp_diagnostic *diag);
 yyjson_val *sp_get_json(const sp_value *value);
 sp_value *sp_json_child(const sp_value *parent, yyjson_val *child);
 sp_value *sp_json_child_class(const sp_value *parent, yyjson_val *child,

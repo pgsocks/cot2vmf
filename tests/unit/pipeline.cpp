@@ -3,6 +3,7 @@
 #include "memory.h"
 
 #include <gtest/gtest.h>
+#include <vmf/decode.h>
 
 #include <cstdlib>
 #include <cstring>
@@ -495,6 +496,30 @@ TEST(Compiler, RejectsIncompatibleVmfFieldBindingsAndSettings)
 	EXPECT_NE(string::npos,
 		string(run.diag.text).find("unknown or duplicate setting"));
 	EXPECT_EQ(0u, opened);
+}
+
+TEST(Compiler, PlansVmfFieldStateFromTheKeyAndOccurrenceDepth)
+{
+	auto measure = [](const string &key, const string &path,
+		size_t *bytes) {
+		Graph run;
+		string flow = R"({"format":"stream-pipeline/1","nodes":[
+			{"id":"source","action":"test.source"},
+			{"id":"field","action":"vmf.field.text",
+			 "inputs":{"value":{"node":"source","output":"out"}},
+			 "settings":{"key":")" + key + R"(","occurrence":)" +
+			path + "}}]}";
+		ASSERT_EQ(SP_OK, run.compile(flow.c_str())) << run.diag.text;
+		*bytes = sp_graph_memory_bytes(run.graph);
+		ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	};
+	size_t small = 0, wide = 0, long_key = 0;
+	ASSERT_NO_FATAL_FAILURE(measure("note", "[0,1]", &small));
+	ASSERT_NO_FATAL_FAILURE(measure("note",
+		"[18446744073709551615,18446744073709551614]", &wide));
+	EXPECT_EQ(small, wide);
+	ASSERT_NO_FATAL_FAILURE(measure(string(4096, 'k'), "[0,1]", &long_key));
+	EXPECT_GT(long_key, small);
 }
 
 TEST(Events, AssignsTypedVmfFieldsAndAcceptsAbsentValues)
@@ -1352,6 +1377,45 @@ TEST(Events, VmfPayloadLiteralAndMetadataResideInFlowPool)
 	EXPECT_FALSE(event.failed);
 	EXPECT_TRUE(literal_value_in_pool);
 	EXPECT_TRUE(literal_metadata_in_pool);
+}
+
+TEST(Events, RetainsPoolOwnedVmfPduAfterFlowDestruction)
+{
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"s","action":"test.source"},
+		{"id":"p","action":"vmf.inspect-envelope","settings":{
+		 "profile":"D","max_working_bytes":4096},"inputs":{"data":{
+		 "type":"octets","value":"ef00000015000000"}}},
+		{"id":"pool","action":"test.literal-pool","inputs":{
+		 "in":{"node":"p","output":"pdu"}}},
+		{"id":"keep","action":"test.probe","inputs":{
+		 "in":{"node":"p","output":"pdu"}}}]})";
+	const sp_value *retained = nullptr;
+	{
+		Graph run;
+		ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+		ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag));
+		for (unsigned i = 0; i < 2; ++i) {
+			sp_pump_event event = {};
+			ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph,
+				nullptr, nullptr, nullptr, &event, &run.diag));
+			ASSERT_FALSE(event.failed);
+		}
+		EXPECT_TRUE(literal_metadata_in_pool);
+		ASSERT_EQ(2u, samples.size());
+		retained = sp_internal_value_retain(samples[0].value);
+		EXPECT_NE(sp_unsafe_get_backing(retained, "vmf.pdu"),
+			sp_unsafe_get_backing(samples[1].value, "vmf.pdu"));
+	}
+	const auto *pdu = static_cast<const vmf_decoded_pdu *>(
+		sp_unsafe_get_backing(retained, "vmf.pdu"));
+	size_t count = 0;
+	const auto *events = vmf_decoded_pdu_events(pdu, &count);
+	EXPECT_EQ(1u, count);
+	if (count == 1)
+		EXPECT_EQ(VMF_EVENT_ENVELOPE, events[0].event.kind);
+	EXPECT_EQ(VMF_ENVELOPE_D, vmf_decoded_pdu_profile(pdu));
+	sp_value_release(retained);
 }
 
 TEST(Compiler, MaterializesExactBitsAndIntegerArraysAtStartup)

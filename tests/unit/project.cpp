@@ -372,14 +372,80 @@ TEST(ProjectCompiler, RejectsIncompatibleAndRecursiveOptionalCalls)
 	EXPECT_NE(string::npos, string(run.diag.text).find("recursive"));
 }
 
-string vmf_message(const char *mappings)
+string vmf_message(const char *mappings, size_t working = 65536)
 {
 	return R"({"id":"message","action":"vmf.message","settings":{
 		"message_number":"K01.1","message_standard":"MIL-STD-6017B",
-		"max_working_bytes":65536,"elements":[
+		"max_working_bytes":)" + std::to_string(working) + R"(,
+		"elements":[
 		{"key":"code","number_of_bits":5},
 		{"key":"note","type":"text","text_encoding":"ascii_8",
 		 "number_of_bits":24}]},"subcards":)" + string(mappings) + "}";
+}
+
+TEST(ProjectCompiler, BoundsVmfMessageStorageByItsMappings)
+{
+	ProjectRun run;
+	auto compile = [&](size_t working) {
+		string cards = "," + vmf_message(R"([{"id":"note",
+			"action":"vmf.field.text","settings":{"key":"note"},
+			"inputs":{"value":{
+			 "node":"source","output":"text"}}}])",
+			working);
+		cards += R"(,{"id":"probe","action":"project.probe","inputs":{
+			"in":{"node":"message","output":"payload"}}})";
+		return run.compile(project("{}", cards, "{}", true));
+	};
+	ASSERT_EQ(SP_OK, compile(16384)) << run.diag.text;
+	const size_t bytes = sp_graph_memory_bytes(run.graph);
+	ASSERT_EQ(SP_OK, compile(65536)) << run.diag.text;
+	EXPECT_EQ(bytes, sp_graph_memory_bytes(run.graph));
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(1u, samples.size());
+	EXPECT_STREQ("payload", sp_value_type(samples[0].value));
+}
+
+TEST(ProjectCompiler, PlansVmfFieldBatchesFromTheirFixedLength)
+{
+	ProjectRun run;
+	auto compile = [&](size_t max_items) {
+		string batch = R"(,{"id":"batch","action":"vmf.fields.u64",
+			"settings":{"key":"sample","max_items":)";
+		batch += std::to_string(max_items) + R"(},"inputs":{
+			"values":{"type":"u64[2]","value":[4,7]},
+			"occurrences":{"type":"u64[1][2]",
+			 "value":[[0],[1]]}}})";
+		return run.compile(project("{}", batch, "{}", true));
+	};
+	ASSERT_EQ(SP_OK, compile(2)) << run.diag.text;
+	const size_t bytes = sp_graph_memory_bytes(run.graph);
+	ASSERT_EQ(SP_OK, compile(9)) << run.diag.text;
+	EXPECT_EQ(bytes, sp_graph_memory_bytes(run.graph));
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	EXPECT_EQ(SP_ERROR, compile(1));
+	EXPECT_NE(string::npos, string(run.diag.text).find("max_items"));
+}
+
+TEST(ProjectRunner, EmitsEmptyVmfFieldBatches)
+{
+	for (bool fixed : {false, true}) {
+		ProjectRun run;
+		string length = fixed ? "[0]" : "[]";
+		string cards = R"(,{"id":"batch","action":"vmf.fields.u64",
+			"settings":{"key":"sample","max_items":0},
+			"inputs":{"values":{"type":"u64)" + length +
+			R"(","value":[]},"occurrences":{"type":"u64)" +
+			length + length + R"(","value":[]}}},
+			{"id":"probe","action":"project.probe","inputs":{
+			 "in":{"node":"batch","output":"fields"}}})";
+		ASSERT_EQ(SP_OK, run.compile(project("{}", cards, "{}", fixed)))
+			<< run.diag.text;
+		ASSERT_EQ(SP_OK, run.run(1)) << run.diag.text;
+		ASSERT_EQ(1u, samples.size());
+		ASSERT_NE(nullptr, samples[0].value);
+		EXPECT_EQ("field" + length, sp_value_type(samples[0].value));
+		EXPECT_EQ(0u, sp_get_count(samples[0].value));
+	}
 }
 
 TEST(ProjectCompiler, RejectsInvalidVmfMessageMappingsBeforeOpening)
@@ -447,7 +513,6 @@ TEST(ProjectCompiler, RejectsVmfMessageCyclesAndPrivateActions)
 
 TEST(ProjectRunner, EncodesPayloadFromNamedVmfMessagePipeline)
 {
-	ProjectRun run;
 	const string mapping = vmf_message(R"([{"id":"code",
 		"action":"vmf.field.u64","settings":{"key":"code"},
 		"inputs":{"value":{"type":"u64","value":3}}},
@@ -457,20 +522,67 @@ TEST(ProjectRunner, EncodesPayloadFromNamedVmfMessagePipeline)
 		"inputs":{"note":{"type":"text"}},"result":{"type":"payload"},
 		"clauses":[{"nodes":[)" + mapping + R"(],
 		"return":{"node":"message","output":"payload"}}]}})";
-	const char *cards = R"(,{"id":"compose","call":"compose",
-		"inputs":{"note":{"node":"source","output":"text"}}},
-		{"id":"encode","action":"vmf.encode-c","settings":{
-		"max_encoded_bytes":1024,"max_json_bytes":4096,
-		"max_working_bytes":2097152},"inputs":{"payload":{
-		"node":"compose","output":"value"}}},
-		{"id":"probe","action":"project.probe","inputs":{"in":{
-		"node":"encode","output":"data"}}})";
-	ASSERT_EQ(SP_OK, run.compile(project(definitions, cards, "{}", true)))
-		<< run.diag.text;
-	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
-	ASSERT_EQ(1u, samples.size());
-	EXPECT_STREQ("octets", sp_value_type(samples[0].value));
-	EXPECT_GT(sp_get_span(samples[0].value).size, 4u);
+	const string compose = R"(,{"id":"compose","call":"compose",
+		"inputs":{"note":{"node":"source","output":"text"}}})";
+	auto encoder = [](const char *id, const char *limits) {
+		return R"(,{"action":"vmf.encode-c","id":")" + string(id) +
+			R"(","settings":{"max_working_bytes":2097152,)" +
+			limits + R"(},"inputs":{"payload":{
+			 "node":"compose","output":"value"}}})";
+	};
+	const char *probe = R"(,{"id":"probe","action":"project.probe",
+		"inputs":{"in":{"node":"encode","output":"data"}}})";
+	auto flow = [&](size_t pool, const string &nodes) {
+		string json = project(definitions, compose + nodes, "{}", true);
+		json.insert(1, "\"buffer_pool_bytes\":" +
+			std::to_string(pool) + ",");
+		return json;
+	};
+	string implicit = encoder("encode", R"("max_json_bytes":4096)");
+	string capped = encoder("encode",
+		R"("max_encoded_bytes":1024,"max_json_bytes":4096)");
+	vector<uint8_t> bytes;
+	for (const string &card : {capped, implicit}) {
+		ProjectRun run;
+		size_t pool = bytes.empty() ? 1024 : bytes.size();
+		ASSERT_EQ(SP_OK, run.compile(flow(pool, card + probe)))
+			<< run.diag.text;
+		ASSERT_EQ(SP_OK, run.run(1)) << run.diag.text;
+		ASSERT_EQ(1u, samples.size());
+		ASSERT_TRUE(sp_value_is_buffered(samples[0].value));
+		sp_span packet = sp_get_span(samples[0].value);
+		ASSERT_GT(packet.size, 4u);
+		vector<uint8_t> actual(packet.data, packet.data + packet.size);
+		if (bytes.empty())
+			bytes = actual;
+		else
+			EXPECT_EQ(bytes, actual);
+	}
+	{
+		ProjectRun short_pool;
+		ASSERT_EQ(SP_OK, short_pool.compile(
+			flow(bytes.size() - 1, implicit + probe)))
+			<< short_pool.diag.text;
+		EXPECT_EQ(SP_ERROR, short_pool.run(1));
+	}
+	{
+		ProjectRun invalid_report;
+		string rejected = encoder("reject", R"("max_json_bytes":1)");
+		ASSERT_EQ(SP_OK, invalid_report.compile(flow(bytes.size(),
+			rejected + implicit + probe)))
+			<< invalid_report.diag.text;
+		EXPECT_EQ(SP_ERROR, invalid_report.run(1));
+		ASSERT_EQ(1u, samples.size());
+		EXPECT_EQ(bytes.size(), sp_get_span(samples[0].value).size);
+	}
+	ProjectRun live;
+	const char *join = R"(,{"id":"pair","action":"tuple.pack2","inputs":{
+		"first":{"node":"encode","output":"data"},
+		"second":{"node":"other","output":"data"}}})";
+	string second = encoder("other", R"("max_json_bytes":4096)");
+	ASSERT_EQ(SP_OK, live.compile(flow(2 * bytes.size() - 1,
+		implicit + second + join))) << live.diag.text;
+	EXPECT_EQ(SP_ERROR, live.run(1));
 }
 
 TEST(ProjectCompiler, ChecksCoverageOfMultiArgumentPatterns)

@@ -113,6 +113,7 @@ struct node {
 	bool inline_output[SP_PORT_LIMIT];
 	size_t inline_size[SP_PORT_LIMIT];
 	sp_action_memory planned_memory;
+	size_t class_sizes[SP_ALLOCATION_CLASS_LIMIT];
 	sp_allocation_class builtin_classes[2];
 	sp_memory_account *account;
 	size_t account_index;
@@ -2159,8 +2160,10 @@ static sp_status plan_graph_memory(sp_graph *graph, size_t buffer_capacity,
 		sp_buffer_plan buffer_plan = {};
 		buffer_plan.capacity = buffer_capacity;
 		buffer_plan.input_count = card->input_count;
-		sp_registry_allocation_classes(graph->registry, card->action,
-		                               &buffer_plan.class_count);
+		buffer_plan.classes = sp_registry_allocation_classes(
+			graph->registry, card->action,
+			&buffer_plan.class_count);
+		buffer_plan.class_sizes = card->class_sizes;
 		buffer_plan.output_count = card->action->output_count;
 		for (size_t j = 0; j < card->input_count; ++j) {
 			const binding *input = card->in + j;
@@ -2423,9 +2426,13 @@ static bool deferred_legacy_action(const sp_action *action)
 		!strcmp(name, "tak.datagram"));
 }
 
-static bool class_allocation_size(const node *card,
+static bool class_allocation_size(const node *card, size_t index,
 	const sp_allocation_class *class_info, size_t *size)
 {
+	if (class_info->size == SP_ALLOCATION_CLASS_PLANNED) {
+		*size = card->class_sizes[index];
+		return *size != 0;
+	}
 	if (class_info->size == SP_ALLOCATION_CLASS_PERSISTENT) {
 		*size = card->planned_memory.persistent_bytes;
 		return *size != 0;
@@ -2523,7 +2530,7 @@ static bool plan_class_layout(const node *card, size_t index,
 	                       local_output_class(card, index)))
 		event_slots = 1;
 	return class_event_count(card, info, &per_event) &&
-	       class_allocation_size(card, info, &layout->size) &&
+	       class_allocation_size(card, index, info, &layout->size) &&
 	       add_memory(&layout->count, per_event, event_slots);
 }
 

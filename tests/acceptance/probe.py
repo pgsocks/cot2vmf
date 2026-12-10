@@ -382,6 +382,41 @@ def vmf_message(runner, root):
     assert failed.returncode and "VMF" in (failed.stdout + failed.stderr), failed
 
 
+def vmf_shared_buffer(runner, root):
+    readings = [3, 7]
+    settings = {"message_number": "K01.1", "message_standard": "MIL-STD-6017B",
+                "elements": [{"key": "sample", "number_of_bits": 5}]}
+    message = card("message", "vmf.message", {**settings, "max_working_bytes": 65536})
+    message["subcards"] = [card("sample", "vmf.field.u64", {"key": "sample"},
+                                value=output("item", "second"))]
+    with bound_udp() as sink:
+        path = flow_file(root, [
+            card("trigger", "file.read", {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}),
+            card("items", "array.each", array={"type": "u64[2]", "value": readings}),
+            card("item", "tuple.unpack2", tuple=output("items", "value")), message,
+            card("encode", "vmf.encode-c", {"max_json_bytes": 4096, "max_working_bytes": 2097152},
+                 payload=output("message", "payload")),
+            card("send", "udp.send", {"address": HOST, "port": sink.getsockname()[1]},
+                 data=output("encode", "data")),
+        ], native=True)
+        project = json.loads(path.read_text())
+
+        def send(budget):
+            project["buffer_pool_bytes"] = budget
+            path.write_text(json.dumps(project))
+            rows = logged(run(runner, "run", path))
+            assert sum(row["node"] == "send" and row["status"] == "ok" for row in rows) == 2, rows
+            return [sink.recv(1024) for _ in readings]
+
+        packets = send(1024)
+        assert len(packets[0]) == len(packets[1])
+        assert send(len(packets[0])) == packets
+        schema = card("layout", "vmf.layout", settings)
+        for packet, reading in zip(packets, readings):
+            fields = decoded(runner, root, schema, "C", packet)["fields"]
+            assert fields == [{"key": "sample", "occurrence": [], "type": "u64", "value": reading}]
+
+
 def vmf_controls(runner, root):
     def literal(type_, value):
         return {"type": type_, "value": value}
@@ -1336,6 +1371,7 @@ def run_scenario(scenario, runner, module, encoder, consumer, lattice_events_mod
             "named-pipelines": lambda: named_pipelines(runner, root),
             "vmf-layouts": lambda: vmf_layouts(runner, root),
             "vmf-message": lambda: vmf_message(runner, root),
+            "vmf-shared-buffer": lambda: vmf_shared_buffer(runner, root),
             "vmf-controls": lambda: vmf_controls(runner, root),
             "vmf-typed-decode": lambda: vmf_typed_decode(runner, root),
             "vmf-precedence": lambda: vmf_precedence(runner, root),

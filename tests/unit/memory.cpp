@@ -1,6 +1,7 @@
 #include "internal.h"
 #include "file.h"
 #include "memory.h"
+#include "buffer_plan.h"
 
 #include <gtest/gtest.h>
 
@@ -1371,6 +1372,60 @@ TEST(FlowMemory, DatagramSourcesReserveProtocolSizedClasses)
 		sp_graph_destroy(graph);
 	}
 	sp_registry_destroy(&registry);
+}
+
+TEST(FlowMemory, VmfDecoderCacheUsesTheDeclaredLayoutCount)
+{
+	program_scope program;
+	ASSERT_EQ(SP_OK, sp_registry_init(&program.registry, true,
+		&program.diag));
+	size_t last_cache = 0;
+	for (const char *layout : {"", "layout[1]", "layout[]"}) {
+		const char *name = *layout ? "vmf.decode-pdu" :
+			"vmf.inspect-envelope";
+		const sp_action *action = nullptr;
+		for (size_t i = 0; i < program.registry.count; ++i)
+			if (!strcmp(name, program.registry.actions[i]->name))
+				action = program.registry.actions[i];
+		ASSERT_NE(nullptr, action);
+		auto plan = sp_registry_memory_plan(&program.registry, action);
+		ASSERT_NE(nullptr, plan);
+		const char *types[] = {layout, "octets"};
+		size_t cache = 0;
+		for (size_t limit : {1048576u, 8388608u}) {
+			std::string settings = R"({"profile":"C",)"
+				R"("max_working_bytes":)" +
+				std::to_string(limit) + "}";
+			size_t sizes[SP_ALLOCATION_CLASS_LIMIT] = {};
+			sp_buffer_plan context = {};
+			context.output_count = 1;
+			context.input_count = action->input_count;
+			context.classes = sp_registry_allocation_classes(
+				&program.registry, action,
+				&context.class_count);
+			ASSERT_LE(context.class_count, SP_COUNT(sizes));
+			context.class_sizes = sizes;
+			sp_action_memory memory = {};
+			sp_value_bound output = {}, inputs[2] = {};
+			auto *old = sp_use_buffer_plan(&context);
+			auto status = plan({settings.data(), settings.size()},
+				*layout ? types : types + 1, inputs,
+				context.input_count, nullptr, &output, 1,
+				&memory, &program.diag);
+			sp_use_buffer_plan(old);
+			ASSERT_EQ(SP_OK, status) << program.diag.text;
+			EXPECT_FALSE(context.invalid);
+			if (cache)
+				EXPECT_EQ(cache, sizes[3]);
+			cache = sizes[3];
+			if (*layout)
+				EXPECT_EQ(limit, sizes[4]);
+			else
+				EXPECT_LT(sizes[4], limit);
+		}
+		EXPECT_GT(cache, last_cache);
+		last_cache = cache;
+	}
 }
 
 TEST(FlowMemory, IoSinksReserveBoundedClasses)

@@ -14,6 +14,9 @@ Feature: Run a typed stream pipeline
   Scenario: Encode a VMF Message from its own field and control mappings
     Then the "vmf-message" pipeline check succeeds
 
+  Scenario: Two VMF messages reuse a shared buffer sized for one packet
+    Then the "vmf-shared-buffer" pipeline check succeeds
+
   Scenario: Resolve routine and explicit precedence on VMF C and D wire headers
     Then the "vmf-precedence" pipeline check succeeds
 

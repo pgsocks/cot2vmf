@@ -2,7 +2,7 @@ add_executable(unit_tests main.cpp pipeline.cpp project.cpp c_header.c
 	lattice_events.cpp lattice_fields.cpp producers.cpp memory.cpp planner.cpp
 	../../src/plugins/lattice_events/field_event.cpp)
 target_link_libraries(unit_tests PRIVATE GTest::gtest sp_runner sp_files
-	sp_lattice_frame sp_lattice_proto)
+	sp_lattice_frame sp_lattice_proto vmf::vmf)
 foreach(module type_module conflict_module legacy_module)
 	add_library(${module} MODULE type_module.c)
 	target_link_libraries(${module} PRIVATE sp_values)

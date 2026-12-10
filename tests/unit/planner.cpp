@@ -1,5 +1,7 @@
 #include "internal.h"
 #include "memory.h"
+#include "plugins/json/json_value.h"
+#include "buffer_plan.h"
 
 #include <gtest/gtest.h>
 
@@ -11,6 +13,32 @@
 
 namespace
 {
+
+TEST(MemoryPlanner, ResolvesIndependentClassCapacities)
+{
+	const sp_allocation_class classes[] = {
+		{SP_ALLOCATION_CLASS_PLANNED, 0, 1},
+		{SP_ALLOCATION_CLASS_PLANNED, 1, 0}, {64, 1, 0}};
+	size_t sizes[3] = {};
+	sp_buffer_plan plan = {};
+	plan.classes = classes;
+	plan.class_count = 3;
+	plan.class_sizes = sizes;
+	auto *previous = sp_use_buffer_plan(&plan);
+	EXPECT_TRUE(sp_plan_class_size(0, 48));
+	EXPECT_TRUE(sp_plan_class_size(1, 1024));
+	EXPECT_TRUE(sp_plan_class_size(1, 1024));
+	EXPECT_EQ(48u, sizes[0]);
+	EXPECT_EQ(1024u, sizes[1]);
+	EXPECT_FALSE(plan.invalid);
+	EXPECT_FALSE(sp_plan_class_size(1, 512));
+	EXPECT_TRUE(plan.invalid);
+	EXPECT_FALSE(sp_plan_class_size(0, 0));
+	EXPECT_FALSE(sp_plan_class_size(2, 64));
+	EXPECT_FALSE(sp_plan_class_size(3, 1));
+	sp_use_buffer_plan(previous);
+	EXPECT_FALSE(sp_plan_class_size(0, 32));
+}
 
 TEST(MemoryPlanner, PoolReservationIncludesControlHeader)
 {
@@ -54,6 +82,107 @@ TEST(MemoryPlanner, ReservesOneSharedByteBudgetAcrossPortsAndQueueSlots)
 		sp_graph_destroy(graph);
 	}
 	sp_registry_destroy(&registry);
+}
+
+TEST(MemoryPlanner, SharesVmfReportScratchAndReservesRetainedDocuments)
+{
+	sp_registry registry = {};
+	sp_diagnostic diag = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, true, &diag));
+	auto measure = [&](size_t report, size_t decode, size_t *total) {
+		std::string project = R"({"format":"stream-pipeline/3",
+			"records":{},"pipelines":{},
+			"entry":{"name":"main","nodes":[
+			{"id":"read","action":"file.read","settings":{
+			 "path":"input","max_bytes":128}},
+			{"id":"inspect","action":"vmf.inspect-envelope",
+			 "settings":{"profile":"C","max_working_bytes":4096},
+			 "inputs":{"data":{"node":"read","output":"data"}}},
+			{"id":"report","action":"vmf.report",
+			 "settings":{"max_json_bytes":)" +
+			std::to_string(report) + R"(},"inputs":{
+			 "pdu":{"node":"inspect","output":"pdu"}}},
+			{"id":"layout","action":"vmf.layout","settings":{
+			 "message_number":"K01.1","elements":[],
+			 "message_standard":"MIL-STD-6017B"}},
+			{"id":"decode","action":"vmf.decode",
+			 "settings":{"profile":"C",
+			 "max_working_bytes":4096,"max_json_bytes":)" +
+			std::to_string(decode) + R"(},"inputs":{
+			 "layout":{"node":"layout","output":"layout"},
+			 "data":{"node":"read","output":"data"}}}]}})";
+		sp_graph *graph = nullptr;
+		ASSERT_EQ(SP_OK, sp_compile(&registry, project.data(),
+			project.size(), &graph, &diag)) << diag.text;
+		*total = sp_graph_memory_bytes(graph);
+		sp_graph_destroy(graph);
+	};
+	size_t both = 0, report = 0, decode = 0, small = 0;
+	ASSERT_NO_FATAL_FAILURE(measure(16384, 16384, &small));
+	ASSERT_NO_FATAL_FAILURE(measure(32768, 32768, &both));
+	ASSERT_NO_FATAL_FAILURE(measure(32768, 16384, &report));
+	ASSERT_NO_FATAL_FAILURE(measure(16384, 32768, &decode));
+	EXPECT_GT(both, report);
+	EXPECT_GT(both, decode);
+	EXPECT_LT(both - small, report - small + decode - small);
+	sp_registry_destroy(&registry);
+}
+
+TEST(MemoryPlanner, BoundedJsonCopiesStringsAndReleasesFailedBuilders)
+{
+	const char input[] = {'\n', '\0', '"', 'x'};
+	const std::string serialized = R"(["\n\u0000\"x"])";
+	size_t scratch = 0, retained = 0;
+	ASSERT_TRUE(sp_json_builder_sizes(serialized.size(), &scratch,
+		&retained));
+	const sp_memory_class_layout slots[] = {
+		{0, 0, scratch, 1}, {0, 1, retained, 1},
+		{0, 2, sp_backing_allocation_size(), 1},
+		{0, 3, sp_json_view_allocation_size(), 2}};
+	sp_registry registry = {};
+	sp_diagnostic diag = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, true, &diag));
+	sp_memory_pool *pool = sp_memory_pool_create_classes(4096, 1, slots,
+		SP_COUNT(slots));
+	ASSERT_NE(nullptr, pool);
+	auto *account = sp_memory_account_at(pool, 0, 4096);
+	sp_memory_account_bind_backing_leases(account, registry.backing_leases,
+		registry.backing_lease_count);
+	auto *old_pool = sp_memory_use(pool);
+	auto *old_account = sp_memory_use_account(account);
+	sp_memory_account_require_classes(account);
+	auto build = [&](size_t limit, const char *data, size_t len) {
+		yyjson_mut_doc *doc = sp_json_builder_begin(limit, 0);
+		EXPECT_NE(nullptr, doc);
+		if (!doc)
+			return static_cast<sp_value *>(nullptr);
+		auto *root = yyjson_mut_arr(doc);
+		yyjson_mut_doc_set_root(doc, root);
+		EXPECT_TRUE(yyjson_mut_arr_add_strn(doc, root, data, len));
+		return sp_json_builder_finish(doc, limit, 1, 2, 3, &diag);
+	};
+	EXPECT_EQ(nullptr, build(serialized.size() - 1, input, sizeof(input)));
+	const char invalid[] = {static_cast<char>(0xff)};
+	EXPECT_EQ(nullptr, build(serialized.size(), invalid, sizeof(invalid)));
+	EXPECT_EQ(0u, sp_memory_live_allocations(pool));
+	char bytes[sizeof(input)];
+	memcpy(bytes, input, sizeof(input));
+	sp_value *array = build(serialized.size(), bytes, sizeof(bytes));
+	memset(bytes, 'z', sizeof(bytes));
+	EXPECT_NE(nullptr, array) << diag.text;
+	EXPECT_EQ(nullptr, build(serialized.size(), input, sizeof(input)));
+	EXPECT_STREQ("could not allocate JSON report storage", diag.text);
+	auto *str = yyjson_arr_get(sp_get_json(array), 0);
+	sp_value *child = sp_json_child_class(array, str, 3);
+	sp_value_release(array);
+	sp_memory_use_account(old_account);
+	sp_memory_use(old_pool);
+	sp_memory_pool_release(pool);
+	sp_registry_destroy(&registry);
+	ASSERT_NE(nullptr, child);
+	str = sp_get_json(child);
+	EXPECT_TRUE(yyjson_equals_strn(str, input, sizeof(input)));
+	sp_value_release(child);
 }
 
 TEST(MemoryPlanner, AllocationAccountTracksLiveBlocksAcrossCallbacks)

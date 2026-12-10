@@ -23,6 +23,8 @@ struct sp_buffer_plan {
 	size_t input_count;
 	size_t output_count;
 	size_t class_count;
+	const sp_allocation_class *classes;
+	size_t *class_sizes;
 	uint64_t inputs;
 	uint64_t outputs;
 	sp_class_lifetimes lifetimes;

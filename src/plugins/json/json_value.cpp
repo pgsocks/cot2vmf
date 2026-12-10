@@ -1,6 +1,7 @@
 #include "json_value.h"
 #include "plugin_support.h"
 
+#include <new>
 #include <stdlib.h>
 #include <string.h>
 
@@ -98,6 +99,183 @@ sp_value *sp_json_from_mut_class(yyjson_mut_doc *doc, size_t backing_class,
 	        doc ? yyjson_mut_doc_imut_copy(doc, nullptr) : nullptr;
 	yyjson_mut_doc_free(doc);
 	return sp_json_from_doc_class(copy, backing_class, value_class);
+}
+
+struct alignas(max_align_t) json_storage {
+	size_t capacity;
+	size_t used;
+	size_t end;
+	bool owns_document;
+};
+
+static void *json_alloc(void *context, size_t size)
+{
+	auto *store = static_cast<json_storage *>(context);
+	size_t pad = -store->used % alignof(max_align_t);
+	size_t free = store->end - store->used;
+	if (pad > free || size > free - pad)
+		return nullptr;
+	store->used += pad;
+	auto *result = reinterpret_cast<char *>(store + 1) + store->used;
+	store->used += size;
+	return result;
+}
+
+static void *json_resize(void *context, void *ptr, size_t old, size_t size)
+{
+	auto *store = static_cast<json_storage *>(context);
+	auto *base = reinterpret_cast<char *>(store + 1);
+	if (old > store->used || ptr != base + (store->used - old) ||
+		size > store->end - (store->used - old))
+		return nullptr;
+	store->used = store->used - old + size;
+	return ptr;
+}
+
+static void json_free(void *context, void *ptr)
+{
+	auto *store = static_cast<json_storage *>(context);
+	/* yyjson releases the document (the first allocation) last. */
+	if (store->owns_document && ptr == store + 1)
+		sp_deallocate(store);
+}
+
+static yyjson_alc json_allocator(json_storage *store)
+{
+	return {json_alloc, json_resize, json_free, store};
+}
+
+bool sp_json_builder_sizes(size_t limit, size_t *scratch, size_t *retained)
+{
+	/* A compact document needs at least two bytes per node after the
+	 * first. All string bytes and their terminators fit the wire limit.
+	 */
+	size_t nodes = limit / 2 + 1;
+	const size_t header = sizeof(json_storage) + sizeof(yyjson_mut_doc) +
+		sizeof(yyjson_mut_val) + 3 * alignof(max_align_t);
+	if (limit > SIZE_MAX - header ||
+		nodes > (SIZE_MAX - header - limit) / sizeof(yyjson_mut_val))
+		return false;
+	*scratch = header + nodes * sizeof(yyjson_mut_val) + limit;
+	/* yyjson's scalar writer can reserve six escaped bytes per byte.
+	 * It reuses the construction slot after the immutable copy.
+	 */
+	if (limit > (SIZE_MAX - sizeof(json_storage) - 128) / 6)
+		return false;
+	size_t writer = sizeof(json_storage) + limit * 6 + 128;
+	if (*scratch < writer)
+		*scratch = writer;
+	const size_t prefix = sizeof(json_storage) + sizeof(yyjson_doc) +
+		sizeof(yyjson_val) + alignof(max_align_t);
+	if (limit > SIZE_MAX - prefix ||
+		nodes > (SIZE_MAX - prefix - limit) / sizeof(yyjson_val))
+		return false;
+	*retained = prefix + nodes * sizeof(yyjson_val) + limit;
+	return true;
+}
+
+static json_storage *json_block(size_t size, size_t slot)
+{
+	auto *store = static_cast<json_storage *>(
+		sp_allocate_class(slot, size));
+	if (store) {
+		size_t bytes = size - sizeof(*store);
+		new (store) json_storage{bytes, 0, bytes, false};
+	}
+	return store;
+}
+
+yyjson_mut_doc *sp_json_builder_begin(size_t limit, size_t scratch_class)
+{
+	size_t scratch, retained;
+	if (!sp_json_builder_sizes(limit, &scratch, &retained))
+		return nullptr;
+	json_storage *store = json_block(scratch, scratch_class);
+	if (!store)
+		return nullptr;
+	yyjson_alc alc = json_allocator(store);
+	yyjson_mut_doc *doc = yyjson_mut_doc_new(&alc);
+	if (!doc || !yyjson_mut_doc_set_val_pool_size(doc, limit / 2 + 1)) {
+		yyjson_mut_doc_free(doc);
+		sp_deallocate(store);
+		return nullptr;
+	}
+	store->owns_document = true;
+	return doc;
+}
+
+char *sp_json_builder_string(yyjson_mut_doc *doc, size_t bytes)
+{
+	auto *store = static_cast<json_storage *>(doc->alc.ctx);
+	if (bytes >= store->end - store->used)
+		return nullptr;
+	store->end -= bytes + 1;
+	char *text = reinterpret_cast<char *>(store + 1) + store->end;
+	text[bytes] = '\0';
+	return text;
+}
+
+static bool json_fits(yyjson_doc *doc, size_t limit, json_storage *scratch)
+{
+	yyjson_alc alc = json_allocator(scratch);
+	yyjson_val *val = yyjson_doc_get_root(doc);
+	for (size_t i = 0; i < yyjson_doc_get_val_count(doc); ++i, ++val) {
+		size_t bytes = 0;
+		if (yyjson_is_ctn(val)) {
+			size_t count = yyjson_get_len(val);
+			/* Brackets, commas and the colon after each key. */
+			bytes = count ? count + 1 : 2;
+			if (yyjson_is_obj(val))
+				bytes += count;
+		} else {
+			scratch->used = 0;
+			if (!yyjson_val_write_opts(val, 0, &alc, &bytes,
+				nullptr))
+				return false;
+		}
+		if (bytes > limit)
+			return false;
+		limit -= bytes;
+	}
+	return true;
+}
+
+sp_value *sp_json_builder_finish(yyjson_mut_doc *doc, size_t limit,
+	size_t document_class, size_t backing_class, size_t value_class,
+	sp_diagnostic *diag)
+{
+	size_t scratch_bytes, retained;
+	if (!doc || !sp_json_builder_sizes(limit, &scratch_bytes, &retained)) {
+		yyjson_mut_doc_free(doc);
+		sp_fail(diag, "invalid JSON report builder");
+		return nullptr;
+	}
+	json_storage *store = json_block(retained, document_class);
+	if (!store) {
+		yyjson_mut_doc_free(doc);
+		sp_fail(diag, "could not allocate JSON report storage");
+		return nullptr;
+	}
+	auto *scratch = static_cast<json_storage *>(doc->alc.ctx);
+	yyjson_alc alc = json_allocator(store);
+	yyjson_doc *copy = yyjson_mut_doc_imut_copy(doc, &alc);
+	scratch->owns_document = false;
+	yyjson_mut_doc_free(doc);
+	scratch->end = scratch->capacity;
+	bool fits = copy && json_fits(copy, limit, scratch);
+	sp_deallocate(scratch);
+	if (!fits) {
+		yyjson_doc_free(copy);
+		sp_deallocate(store);
+		sp_fail(diag, "JSON report exceeds max_json_bytes");
+		return nullptr;
+	}
+	store->owns_document = true;
+	sp_value *value =
+		sp_json_from_doc_class(copy, backing_class, value_class);
+	if (!value)
+		sp_fail(diag, "could not allocate JSON report value");
+	return value;
 }
 
 yyjson_val *sp_get_json(const sp_value *value)

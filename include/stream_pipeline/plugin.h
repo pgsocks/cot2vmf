@@ -641,6 +641,12 @@ typedef sp_status (*sp_plan_memory)(sp_settings settings,
 #define SP_ALLOCATION_CLASS_OUTPUT_MEMORY (SIZE_MAX - 66)
 /* Use the action's planned scratch byte bound as the class capacity. */
 #define SP_ALLOCATION_CLASS_SCRATCH (SIZE_MAX - 67)
+/* Supply this class's raw byte capacity in the action's memory plan.
+ * Each planned class requires one positive size. Repeating the same
+ * declaration succeeds. Conflicting or invalid declarations fail the plan.
+ */
+#define SP_ALLOCATION_CLASS_PLANNED (SIZE_MAX - 68)
+bool sp_plan_class_size(size_t class_index, size_t bytes);
 /* Derive per_event_count from a bounded pointer-array output. */
 #define SP_ALLOCATION_COUNT_OUTPUT_ITEMS SIZE_MAX
 

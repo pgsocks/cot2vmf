@@ -47,6 +47,18 @@ static bool valid_plan_class(size_t index)
 		index < SP_ALLOCATION_CLASS_LIMIT;
 }
 
+bool sp_plan_class_size(size_t index, size_t bytes)
+{
+	if (!valid_plan_class(index) || !bytes ||
+		active_plan->classes[index].size != SP_ALLOCATION_CLASS_PLANNED)
+		return reject_lifetime();
+	size_t *slot = active_plan->class_sizes + index;
+	if (*slot && *slot != bytes)
+		return reject_lifetime();
+	*slot = bytes;
+	return true;
+}
+
 bool sp_plan_callback_scratch(size_t class_index)
 {
 	if (!valid_plan_class(class_index) ||

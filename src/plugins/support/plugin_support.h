@@ -14,6 +14,7 @@ sp_value *sp_internal_make_sequence(const char *type,
 	const sp_value *const *items, size_t count);
 sp_value *sp_internal_make_sequence_class(const char *type,
 	const sp_value *const *items, size_t count, size_t class_index);
+size_t sp_internal_output_buffer_capacity(size_t port);
 sp_value *sp_internal_octets_buffer_class(size_t capacity, size_t class_index,
 	void **data);
 bool sp_internal_octets_buffer_finish(sp_value *value, size_t size);
