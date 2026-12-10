@@ -1044,7 +1044,10 @@ def lattice_dual(runner, root, module, server):
 
 def lattice_lifecycle(executable, root, module, server):
     with lattice_server(server, root, "lifecycle") as (state, environment, _fixture):
-        subprocess.run([executable, module, state], cwd=ROOT, env=environment,
+        command = [executable, module, state]
+        if "_async_" in Path(module).name:
+            command.append(Path(module).parent / "libstream_lattice_provider_fixture.so")
+        subprocess.run(command, cwd=ROOT, env=environment,
                        check=True, timeout=TIMEOUT)
 
 

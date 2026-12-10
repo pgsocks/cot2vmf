@@ -1,7 +1,7 @@
 #ifndef STREAM_PIPELINE_LATTICE_FIELD_EVENT_H
 #define STREAM_PIPELINE_LATTICE_FIELD_EVENT_H
 
-#include <stream_pipeline/plugin.h>
+#include "provider.h"
 
 #include <anduril/entitymanager/v1/entity_manager_api.pub.pb.h>
 
@@ -49,7 +49,5 @@ sp_status lattice_field_walk_abort(lattice_field_walk *walk, sp_value **output,
 	sp_diagnostic *diag);
 void lattice_field_walk_destroy(lattice_field_walk *walk);
 
-size_t lattice_field_event_size();
-sp_status lattice_field_register(const sp_host_v5 *host);
 
 #endif

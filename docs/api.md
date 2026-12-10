@@ -221,8 +221,9 @@ directly affects when other producers and the host's event loop can run.
   state, such as a compiled XPath expression, once at startup.
 - Use nonblocking operations in `invoke` where the underlying operation
   allows it. A synchronous action returns `SP_OK` or `SP_ERROR`.
-- Leave thread creation to the host. Keep SDKs that require their own
-  threads or blocking receive loops in a separate helper process.
+- Leave thread creation to the host where possible. If an SDK requires
+  threads, document their ownership, resource use, and shutdown, and use
+  a bounded handoff to the pipeline.
 - Compute startup state in `prepare` using the settings JSON and available
   startup inputs. This phase performs no external I/O. Acquire resources in
   `open` after validation. For example, `file.read` stages the file at open,
@@ -256,8 +257,9 @@ directly affects when other producers and the host's event loop can run.
   storage when producing subviews.
 - For an SDK that exposes only a blocking or coarse operation, document
   the operation, which resource bound the SDK prevents, and how the
-  adapter limits its impact. Prefer an isolated helper with bounded
-  handoff when the SDK must wait or manage threads.
+  adapter limits its impact. Consider a bounded handoff for SDK work that
+  would otherwise stall the runner. Keep the SDK code loaded while its
+  threads can run.
 - Keep producer-owned heap allocations and other external resources within
   the producer's own lifecycle. They are outside the framework's pool
   estimate, so their size and allocation time can vary at runtime. Bound
@@ -306,7 +308,7 @@ libraries own their heaps.
 | `udp.receive`, `multicast.receive` | Receive one datagram without waiting, using a 65,507-byte buffer. |
 | `json.array-items` | Advance one cursor by up to 16 items. Each child contains a view of the existing document and a `u64` index. |
 | `tak.server` | Reserve one slot, call Gateway's zero-wait receiver once, and publish at most one CoT XML message of up to 8 MiB. |
-| `lattice.entity.stream` | Read up to one 5-byte header and one 64 KiB body chunk, or advance field traversal by up to 16 steps. |
+| `lattice.entity.stream` | Poll for at most one gRPC completion with zero wait and advance field traversal by up to 16 steps. |
 
 - **TAK Gateway.** The receiver exposes a zero-wait poll for the session
   as a whole. Its c-ares resolver can drain ready DNS responses or refresh
@@ -315,16 +317,17 @@ libraries own their heaps.
   size. The SDK controls how much resolver and TLS work each call does.
   A numeric `host` bypasses DNS. Set `server_name` when needed to match
   the server certificate. [TAK runtime details](design.md#runtime)
-- **Lattice.** The synchronous gRPC subscription uses blocking reads and
-  SDK-managed threads in a separate subscriber process. The subscriber
-  checks each event's encoded size and sends a binary Protobuf frame.
-  A bounded socket hands frames to the runner. When it fills, the helper
-  waits before reading the next response. The runner decodes one complete
-  frame into a heap-backed Protobuf object and publishes bounded field
-  events that share its immutable backing. Protobuf decoding processes the
-  complete frame in one call, so that step can take longer for a larger
-  message. The SDK controls its temporary allocations.
-  [Lattice subscriber](../src/plugins/lattice_events/subscriber.cpp)
+- **Lattice.** The runner polls gRPC with zero wait. A ready read completion
+  decodes a whole response using the generated Protobuf parser in the same
+  poll. The configured `max_message_bytes` bounds the received response
+  size. Decoding and freeing the complete message can take longer for larger
+  responses. Each source has one response slot and consumes it before
+  starting the next read. Field events share the immutable decoded message.
+  Closing a source cancels the stream and drains its completion queue, which
+  can block. The private provider remains resident until process exit so
+  that gRPC's own threads can finish safely after the Lattice plug-in unloads.
+  SDK heap allocations and thread stacks are outside the pipeline pool
+  estimate.
 
 These limits apply to producer polls. A single event can still invoke
 several downstream cards, and the runner dispatches descendants before
@@ -332,10 +335,11 @@ resuming the parent queue. [Runtime scheduling](design.md#runtime)
 
 ### Lattice transport benchmark
 
-The in-process async client is available in the test fixture. It keeps one
-response slot per source and advances one gRPC completion or publication per
-poll. The production plug-in uses the helper because the pinned SDK's
-detached workers can still be exiting when the module unloads.
+The production client receives responses in process. The benchmark compares
+it against the earlier helper transport, which is built only as a test fixture.
+The `track-udp` and `route-udp` workloads mix location and route updates with
+UDP traffic and report the serialized Lattice response size. The `near-limit`
+workload is a synthetic size stress test.
 
 ```sh
 cmake --preset lattice-benchmark

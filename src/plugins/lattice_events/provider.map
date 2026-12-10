@@ -1,0 +1,11 @@
+{
+	global:
+		lattice_async_state_size;
+		lattice_async_open;
+		lattice_async_poll;
+		lattice_async_cancel;
+		lattice_async_destroy;
+		lattice_field_event_size;
+		lattice_field_register;
+	local: *;
+};

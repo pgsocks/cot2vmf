@@ -14,8 +14,10 @@ import time
 from probe import ROOT, lattice_server, wait_fixture_file
 
 
-WORKLOADS = ("quiet-udp", "burst", "near-limit", "paused", "reconnect", "cancel")
-LIVE = {"quiet-udp", "reconnect", "cancel"}
+UDP_WORKLOADS = {"quiet-udp", "track-udp", "route-udp"}
+WORKLOADS = ("quiet-udp", "track-udp", "route-udp", "burst", "near-limit",
+             "paused", "reconnect", "cancel")
+LIVE = UDP_WORKLOADS | {"reconnect", "cancel"}
 TRIALS = 3
 SAMPLE_SECONDS = 0.025
 
@@ -82,6 +84,9 @@ def sample_run(consumer, module, workload, root, server):
         result = json.loads(stdout)
         if workload in LIVE:
             wait_fixture_file(state / "cancelled", fixture)
+        if workload in {"track-udp", "route-udp"}:
+            result["first_response_bytes"] = int(
+                wait_fixture_file(state / "response-size", fixture))
         result["peak_combined_pss_kib"] = peak
         result["observed_child_processes"] = len(children)
         result["orphan_processes"] = [
@@ -95,7 +100,10 @@ def sample_run(consumer, module, workload, root, server):
 def sample_lifecycle(consumer, module, root, server):
     with lattice_server(server, root, "lifecycle") as (state, env, _fixture):
         env.pop("GRPC_TRACE", None)
-        run = subprocess.run([consumer, module, state], cwd=ROOT, env=env,
+        command = [consumer, module, state]
+        if "_async_" in module.name:
+            command.append(module.parent / "libstream_lattice_provider_fixture.so")
+        run = subprocess.run(command, cwd=ROOT, env=env,
                              capture_output=True, text=True, timeout=22)
         return {"returncode": run.returncode, "diagnostic": run.stderr.strip()}
 
@@ -113,9 +121,10 @@ def gate(workload, trials):
             continue
         if candidate["poll_p99_ms"] > 5:
             failures.append(f"{label}: async poll p99 exceeds 5 ms")
-        if workload == "quiet-udp":
+        if workload in UDP_WORKLOADS:
             if candidate["udp_p99_ms"] > helper["udp_p99_ms"] + 2:
                 failures.append(f"{label}: async UDP p99 exceeds helper by 2 ms")
+        if workload == "quiet-udp":
             if not helper["observed_child_processes"]:
                 failures.append(f"{label}: helper process was not observed")
         if workload == "paused":
@@ -144,12 +153,14 @@ def print_trial(workload, index, pair):
         if "error" in result:
             columns.append(f"{name} failed: {result['error']}")
             continue
+        wire = (f" wire={result['first_response_bytes']} B"
+                if "first_response_bytes" in result else "")
         columns.append(
             f"{name} p99={result['poll_p99_ms']:.3f} ms "
             f"max={result['poll_max_ms']:.3f} ms "
             f"UDP p99={result['udp_p99_ms']:.3f} ms "
             f"rate={result['lattice_events_per_second']:.1f}/s "
-            f"PSS={result['peak_combined_pss_kib'] / 1024:.1f} MiB"
+            f"PSS={result['peak_combined_pss_kib'] / 1024:.1f} MiB{wire}"
         )
     print(f"{workload} #{index} | {' | '.join(columns)}", flush=True)
 

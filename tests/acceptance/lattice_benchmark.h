@@ -12,10 +12,13 @@ struct lattice_benchmark_case {
 	size_t messages;
 	size_t alias_bytes;
 	size_t udp_messages;
+	size_t positions = 0;
 };
 
 static constexpr lattice_benchmark_case lattice_benchmark_cases[] = {
 	{"quiet-udp", false, 0, 0, 250},
+	{"track-udp", false, 256, 24, 250, 1},
+	{"route-udp", false, 64, 24, 250, 1024},
 	{"burst", true, 1024, 4096, 0},
 	{"near-limit", true, 8, SP_VALUE_MAX_BYTES - 65536u, 0},
 	{"paused", true, 512, 65536, 0},

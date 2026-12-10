@@ -64,11 +64,32 @@ static bool send_event(
 	return writer.Write(make_event(type, alias, position));
 }
 
+static void set_position(em::Position *point, size_t index)
+{
+	point->set_latitude_degrees(35.0 + index * 0.0001);
+	point->set_longitude_degrees(-100.0 + index * 0.0001);
+	point->mutable_altitude_hae_meters()->set_value(200.0);
+}
+
 class fixture_service final : public em::EntityManagerAPI::Service {
 public:
 	fixture_service(const char *mode, const char *directory)
 		: mode_(mode), directory_(directory)
 	{
+	}
+
+	grpc::Status GetEntity(grpc::ServerContext *context,
+		const em::GetEntityRequest *request,
+		em::GetEntityResponse *response) override
+	{
+		if (!has_token(*context, "authorization",
+				"Bearer fixture-environment-token") ||
+			!has_token(*context, "anduril-sandbox-authorization",
+				"Bearer fixture-sandbox-token"))
+			return {grpc::StatusCode::UNAUTHENTICATED,
+				"invalid fixture credentials"};
+		response->mutable_entity()->set_entity_id(request->entity_id());
+		return grpc::Status::OK;
 	}
 
 	grpc::Status StreamEntityComponents(grpc::ServerContext *context,
@@ -86,13 +107,17 @@ public:
 		const auto remaining = context->deadline() -
 			std::chrono::system_clock::now();
 		const bool custom_components = mode_ == "components";
+		const size_t positions = benchmark ? benchmark->positions : 0;
+		const bool want_location = custom_components || positions;
+		const bool want_shape = custom_components || positions > 1;
 		const bool expected_components =
 			request->components_to_include_size() ==
-				(custom_components ? 3 : 1) &&
+				1 + want_location + want_shape &&
 			request->components_to_include(0) == "aliases" &&
-			(custom_components ?
-				request->components_to_include(1) == "location" &&
-				request->components_to_include(2) == "geo_shape" : true);
+			(!want_location ||
+				request->components_to_include(1) == "location") &&
+			(!want_shape ||
+				request->components_to_include(2) == "geo_shape");
 		if (request->preexisting_only() != snapshot ||
 			!expected_components || request->include_all_components() ||
 			request->has_filter() ||
@@ -162,7 +187,7 @@ private:
 		const unsigned attempt = ++attempts_;
 		const bool reconnect = mode_ == "reconnect";
 		const bool lifecycle = mode_ == "lifecycle";
-		const unsigned limit = lifecycle ? 5u : reconnect ? 2u : 1u;
+		const unsigned limit = lifecycle ? 8u : reconnect ? 2u : 1u;
 		if (attempt > limit)
 			return {grpc::StatusCode::INTERNAL,
 				"unexpected benchmark retry"};
@@ -170,6 +195,10 @@ private:
 			? "-" + std::to_string(attempt) : "";
 		std::ofstream(directory_ / ("ready" + suffix))
 			<< attempt << '\n';
+		if (lifecycle && attempt == 8 &&
+			!writer.Write(make_event(em::EVENT_TYPE_UPDATE,
+				"retained-event")))
+			return grpc::Status::CANCELLED;
 		const size_t group = workload.messages / (reconnect ? 2u : 1u);
 		const size_t offset = group * (attempt - 1);
 		em::StreamEntityComponentsResponse response;
@@ -185,9 +214,24 @@ private:
 			alias.resize(workload.alias_bytes, 'A');
 			entity->mutable_aliases()->set_name(alias);
 		}
+		if (workload.positions > 1) {
+			auto *line = entity->mutable_geo_shape()->mutable_line();
+			for (size_t i = 0; i < workload.positions; ++i)
+				set_position(line->add_positions(), i);
+		}
+		const auto start = std::chrono::steady_clock::now() + 10ms;
+		const auto period = workload.positions > 1 ? 8ms : 2ms;
 		for (size_t i = 0; i < group; ++i) {
 			entity->set_entity_id(
 				"bench-" + std::to_string(offset + i));
+			if (workload.positions) {
+				set_position(entity->mutable_location()
+						     ->mutable_position(), i);
+				if (!i)
+					std::ofstream(directory_ / "response-size")
+						<< response.ByteSizeLong() << '\n';
+				std::this_thread::sleep_until(start + i * period);
+			}
 			if (!writer.Write(response))
 				return grpc::Status::CANCELLED;
 		}

@@ -56,7 +56,6 @@ struct lattice_async_source {
 	bool failed;
 	bool cancelled;
 	bool pending_abort_error;
-	int max_message_bytes;
 	sp_diagnostic abort_error;
 };
 
@@ -195,7 +194,6 @@ sp_status lattice_async_open(bool snapshot, bool all_components,
 	source->authorization.assign("Bearer ").append(environment_token);
 	source->sandbox_authorization.assign("Bearer ").append(sandboxes_token);
 	source->snapshot = snapshot;
-	source->max_message_bytes = max_message_bytes;
 	source->retry_ms = 1000;
 	gpr_timespec now = gpr_now(GPR_CLOCK_MONOTONIC);
 	source->jitter = static_cast<unsigned>(now.tv_nsec) ^
@@ -272,6 +270,9 @@ static sp_status poll_completion(lattice_async_source *source,
 {
 	void *tag = nullptr;
 	bool ok;
+	/* The deadline only limits waiting. A ready read is decoded by
+	 * gRPC on this thread before AsyncNext returns.
+	 */
 	auto status = source->queue.AsyncNext(&tag, &ok,
 		gpr_inf_past(GPR_CLOCK_MONOTONIC));
 	if (status == grpc::CompletionQueue::TIMEOUT)
@@ -311,13 +312,6 @@ static sp_status publish_event(lattice_async_source *source,
 	sp_event_writer *writer, sp_event_permit permit, sp_diagnostic *diag)
 {
 	if (!source->walk) {
-		if (source->response.ByteSizeLong() >
-			static_cast<size_t>(source->max_message_bytes)) {
-			source->failed = true;
-			source->rpc->TryCancel();
-			source->phase = FINISH_READY;
-			return sp_fail(diag, "Lattice response exceeds max_message_bytes");
-		}
 		auto *message = source->response.release_entity_event();
 		source->walk = lattice_field_walk_create(message, true, diag);
 		if (!source->walk) {
@@ -328,7 +322,6 @@ static sp_status publish_event(lattice_async_source *source,
 			return SP_ERROR;
 		}
 		source->phase = WALK_READY;
-		return SP_IDLE;
 	}
 	sp_value *event = nullptr;
 	sp_status next = SP_IDLE;
@@ -346,7 +339,8 @@ static sp_status publish_event(lattice_async_source *source,
 	if (next == SP_END) {
 		lattice_field_walk_destroy(source->walk);
 		source->walk = nullptr;
-		source->phase = READ_READY;
+		source->reader->Read(&source->response, source);
+		source->phase = READ_PENDING;
 		return SP_IDLE;
 	}
 	if (next == SP_ERROR) {
@@ -403,10 +397,12 @@ sp_status lattice_async_poll(lattice_async_source *source,
 		if (source->phase == READ_READY) {
 			source->reader->Read(&source->response, source);
 			source->phase = READ_PENDING;
-			return SP_IDLE;
 		}
-		if (source->phase == READ_PENDING)
-			return poll_completion(source, diag);
+		if (source->phase == READ_PENDING) {
+			sp_status status = poll_completion(source, diag);
+			if (status != SP_IDLE || source->phase != EVENT_READY)
+				return status;
+		}
 		return publish_event(source, writer, permit, diag);
 	case FINISH_READY:
 		queue_finish(source);

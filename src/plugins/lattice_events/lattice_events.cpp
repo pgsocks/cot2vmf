@@ -1,12 +1,12 @@
-#include "entity_event.h"
-#include "field_event.h"
 #include "json_value.h"
 #include "plugin_support.h"
 #include "protocol.h"
 
 #ifdef SP_LATTICE_ASYNC
-#include "async_source.h"
+#include "provider.h"
 #else
+#include "entity_event.h"
+#include "field_event.h"
 #include "event_frame.h"
 #include <dlfcn.h>
 #include <errno.h>
@@ -488,7 +488,7 @@ extern "C" __attribute__((visibility("default"))) sp_status sp_register_v5(
 		return SP_ERROR;
 	static const sp_allocation_class classes[] = {
 		{sp_backing_allocation_size(), 0, 1},
-		{sp_backed_object_allocation_size(sizeof(lattice_field_value)),
+		{sp_backed_object_allocation_size(lattice_field_event_size()),
 			0, 1},
 		{sizeof(lattice_source), 1, 0},
 		{SP_ALLOCATION_CLASS_PERSISTENT, 1, 0},

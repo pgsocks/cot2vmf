@@ -67,7 +67,17 @@ static sp_status udp_sink(void *, uint64_t, const sp_value *const *in, size_t,
 	return result->ordered ? SP_OK : SP_ERROR;
 }
 
-static sp_status register_sinks(const sp_host_v4 *host)
+static sp_status plan_sink(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *, sp_value_bound *,
+	size_t output_count, sp_action_memory *memory, sp_diagnostic *)
+{
+	if (output_count)
+		return SP_ERROR;
+	*memory = {};
+	return SP_OK;
+}
+
+static sp_status register_sinks(const sp_host_v5 *host)
 {
 	static const sp_port identifier[] = {{"value", "octets", 0}};
 	static const sp_port packet[] = {{"data", "octets", 0}};
@@ -81,6 +91,10 @@ static sp_status register_sinks(const sp_host_v4 *host)
 	for (const auto &action : actions)
 		if (host->add_action(host->context, &action) != SP_OK ||
 			host->add_action_memory(host->context, &action, &memory)
+				!= SP_OK ||
+			host->add_memory_plan(host->context, &action, plan_sink)
+				!= SP_OK ||
+			host->require_class_allocations(host->context, &action)
 				!= SP_OK)
 			return SP_ERROR;
 	return SP_OK;
@@ -140,6 +154,10 @@ static std::string flow_document(const lattice_benchmark_case &workload,
 		std::to_string(workload.alias_bytes + 65536u);
 	if (workload.snapshot)
 		nodes += R"(,"snapshot":true)";
+	if (workload.positions > 1)
+		nodes += R"(,"components":["aliases","location","geo_shape"])";
+	else if (workload.positions)
+		nodes += R"(,"components":["aliases","location"])";
 	nodes += "}";
 	nodes += R"(},{"id":"identity","action":"lattice.field.path",
 		"settings":{"path":"entity.entity_id"},
@@ -200,13 +218,15 @@ static bool drive(sp_flow *flow, const lattice_benchmark_case &workload,
 					workload.udp_messages,
 					std::ref(send_failed));
 		}
-		if (!workload.snapshot && ready_at && (cancel
-				? now_ns() - ready_at >= 125000000ULL
-				: measure.udp.size() == workload.udp_messages))
-			measure.stop = true;
-		if (!workload.snapshot && workload.messages &&
-			measure.lattice_messages == workload.messages)
-			measure.stop = true;
+		if (!workload.snapshot) {
+			if (cancel)
+				measure.stop = ready_at &&
+					now_ns() - ready_at >= 125000000ULL;
+			else
+				measure.stop =
+					measure.udp.size() == workload.udp_messages &&
+					measure.lattice_messages == workload.messages;
+		}
 		sp_pump_event event = {};
 		const uint64_t before = now_ns();
 		status = sp_flow_pump(flow, should_stop, report_error, &measure,
@@ -276,7 +296,7 @@ int main(int argc, char **argv)
 	ready = ready &&
 		sp_runtime_load_module(runtime, argv[1], &diagnostic) == SP_OK;
 	bool opened = ready &&
-		sp_runtime_register_v4(runtime, register_sinks, &diagnostic) ==
+		sp_runtime_register_v5(runtime, register_sinks, &diagnostic) ==
 			SP_OK &&
 		sp_flow_compile(runtime, document.data(), document.size(),
 			&flow, &diagnostic) == SP_OK &&
