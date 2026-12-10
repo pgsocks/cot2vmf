@@ -63,10 +63,21 @@ aside { background: var(--panel); padding: 16px; overflow: auto; }
 #count, p, small, #run-diagnostic { color: var(--faint); }
 #board {
 	flex: 1;
-	overflow: auto;
+	overflow: scroll;
+	scrollbar-color: var(--faint) var(--raised);
+	scrollbar-gutter: stable both-edges;
+	scrollbar-width: thin;
 	background-image: radial-gradient(#374448 1px, transparent 1px);
 	background-size: 18px 18px;
 }
+#board::-webkit-scrollbar { width: 12px; height: 12px; }
+#board::-webkit-scrollbar-track { background: var(--raised); }
+#board::-webkit-scrollbar-thumb {
+	background: var(--faint);
+	border: 3px solid var(--raised);
+	border-radius: 999px;
+}
+#board::-webkit-scrollbar-corner { background: var(--raised); }
 #surface { min-width: 100%; min-height: 100%; position: relative; width: max-content; }
 #wires { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
 #cards { position: relative; display: flex; gap: 46px; padding: 22px; min-height: 100%; }
