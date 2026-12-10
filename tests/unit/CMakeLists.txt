@@ -4,7 +4,7 @@ add_executable(unit_tests main.cpp pipeline.cpp project.cpp c_header.c
 	../../src/plugins/lattice_events/message.cpp
 	../../src/plugins/lattice_events/iterator.cpp)
 target_link_libraries(unit_tests PRIVATE GTest::gtest sp_runner sp_files
-	sp_lattice_frame sp_lattice_proto vmf::vmf)
+	sp_lattice_frame sp_lattice_messages vmf::vmf)
 foreach(module type_module conflict_module legacy_module)
 	add_library(${module} MODULE type_module.c)
 	target_link_libraries(${module} PRIVATE sp_values)

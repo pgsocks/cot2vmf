@@ -67,6 +67,9 @@ add_custom_command(OUTPUT ${message_sources} ${message_headers}
 	WORKING_DIRECTORY "${LatticeSchema_SOURCE_DIR}"
 	VERBATIM)
 
-add_library(sp_lattice_proto STATIC ${message_sources} "${service_source}")
-target_include_directories(sp_lattice_proto SYSTEM PUBLIC "${generated}")
-target_link_libraries(sp_lattice_proto PUBLIC grpc++ protobuf::libprotobuf)
+add_library(sp_lattice_messages STATIC ${message_sources})
+target_include_directories(sp_lattice_messages SYSTEM PUBLIC "${generated}")
+target_link_libraries(sp_lattice_messages PUBLIC protobuf::libprotobuf)
+
+add_library(sp_lattice_proto STATIC "${service_source}")
+target_link_libraries(sp_lattice_proto PUBLIC sp_lattice_messages grpc++)

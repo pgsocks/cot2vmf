@@ -5,7 +5,7 @@ set(symbols
 	_ZTHN9grpc_core7ExecCtx9exec_ctx_E
 	_ZTHN9grpc_core8Activity19g_current_activity_E)
 file(GLOB_RECURSE archives LIST_DIRECTORIES false "${GRPC_DIR}/*.a")
-list(APPEND archives "${PROTO_ARCHIVE}")
+list(APPEND archives "${PROTO_ARCHIVE}" "${MESSAGES_ARCHIVE}")
 find_program(grep_program grep REQUIRED)
 set(patterns)
 foreach(symbol IN LISTS symbols)

@@ -42,6 +42,7 @@ function(add_lattice_async module provider directory)
 		COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
 			"-DGRPC_DIR=$<TARGET_FILE_DIR:grpc>"
 			"-DPROTO_ARCHIVE=$<TARGET_FILE:sp_lattice_proto>"
+			"-DMESSAGES_ARCHIVE=$<TARGET_FILE:sp_lattice_messages>"
 			-P "${CMAKE_CURRENT_SOURCE_DIR}/check_provider_tls.cmake"
 		VERBATIM)
 	target_link_options(${provider} PRIVATE "LINKER:-z,nodelete"
