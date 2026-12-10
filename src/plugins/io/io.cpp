@@ -17,8 +17,15 @@ struct endpoint {
 	int fd;
 	sockaddr_in address;
 	ip_mreqn membership;
+	in_addr output_interface;
 	char interface_name[IF_NAMESIZE];
 	bool multicast;
+};
+
+enum endpoint_kind {
+	UDP_RECEIVER,
+	MULTICAST_RECEIVER,
+	UDP_SENDER,
 };
 
 struct file_state {
@@ -244,7 +251,8 @@ static bool parse_multicast_interface(endpoint *ep, yyjson_val *value)
 }
 
 static sp_status make_endpoint(
-	void **state, sp_settings settings, sp_diagnostic *diag, bool multicast)
+	void **state, sp_settings settings, sp_diagnostic *diag,
+	endpoint_kind kind)
 {
 	auto *ep = static_cast<endpoint *>(
 		sp_allocate_class(0, sizeof(endpoint)));
@@ -254,47 +262,80 @@ static sp_status make_endpoint(
 	*state = ep;
 	ep->fd = -1;
 	ep->address.sin_family = AF_INET;
-	ep->multicast = multicast;
+	ep->multicast = kind == MULTICAST_RECEIVER;
 	yyjson_doc *doc = sp_parse(settings);
 	yyjson_val *root = yyjson_doc_get_root(doc);
 	uint64_t port = yyjson_get_uint(yyjson_obj_get(root, "port"));
 	const char *host = sp_string(
-		yyjson_obj_get(root, multicast ? "group" : "address"));
+		yyjson_obj_get(root, ep->multicast ? "group" : "address"));
 	ep->address.sin_port = htons(port);
 	const char *error = nullptr;
 	if (!port || port > 65535 || !host ||
 		inet_pton(AF_INET, host, &ep->address.sin_addr) != 1 ||
-		(multicast &&
+		(ep->multicast &&
 			!IN_MULTICAST(ntohl(ep->address.sin_addr.s_addr)))) {
 		error = "invalid IPv4 address or port";
-	} else if (multicast) {
+	} else if (ep->multicast) {
 		yyjson_val *interface = yyjson_obj_get(root, "interface");
 		ep->membership.imr_multiaddr = ep->address.sin_addr;
 		if (!parse_multicast_interface(ep, interface))
 			error = "invalid IPv4 multicast interface";
+	} else if (kind == UDP_SENDER) {
+		yyjson_val *interface = yyjson_obj_get(root, "interface");
+		const char *ip = interface ? sp_string(interface) : "";
+		if (!ip || (*ip && inet_pton(AF_INET, ip,
+			&ep->output_interface) != 1)) {
+			error = "invalid IPv4 multicast output interface";
+		} else if (*ip &&
+			   !IN_MULTICAST(ntohl(ep->address.sin_addr.s_addr))) {
+			error = "interface requires an IPv4 "
+				"multicast destination";
+		}
 	}
 	yyjson_doc_free(doc);
 	return error ? sp_fail(diag, "%s", error) : SP_OK;
 }
 
-static sp_status udp_prepare(void **state, sp_settings settings,
+static sp_status udp_receive_prepare(void **state, sp_settings settings,
 	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
-	return make_endpoint(state, settings, diag, false);
+	return make_endpoint(state, settings, diag, UDP_RECEIVER);
 }
 
 static sp_status multicast_prepare(void **state, sp_settings settings,
 	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
-	return make_endpoint(state, settings, diag, true);
+	return make_endpoint(state, settings, diag, MULTICAST_RECEIVER);
+}
+
+static sp_status udp_send_prepare(void **state, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
+{
+	return make_endpoint(state, settings, diag, UDP_SENDER);
+}
+
+static sp_status udp_open(endpoint *ep, sp_diagnostic *diag)
+{
+	ep->fd = sp_udp_socket();
+	return ep->fd >= 0 ? SP_OK
+			   : sp_fail(diag, "UDP socket: %s", strerror(errno));
 }
 
 static sp_status udp_send_open(void *state, sp_diagnostic *diag)
 {
 	auto *ep = static_cast<endpoint *>(state);
-	ep->fd = sp_udp_socket();
-	return ep->fd >= 0 ? SP_OK
-			   : sp_fail(diag, "UDP socket: %s", strerror(errno));
+	if (udp_open(ep, diag) != SP_OK)
+		return SP_ERROR;
+	if (ep->output_interface.s_addr != htonl(INADDR_ANY) &&
+	    setsockopt(ep->fd, IPPROTO_IP, IP_MULTICAST_IF,
+		    &ep->output_interface, sizeof(ep->output_interface))) {
+		int error = errno;
+		close(ep->fd);
+		ep->fd = -1;
+		return sp_fail(diag, "UDP multicast output interface: %s",
+			strerror(error));
+	}
+	return SP_OK;
 }
 
 static sp_status udp_receive_open(void *state, sp_diagnostic *diag)
@@ -307,7 +348,7 @@ static sp_status udp_receive_open(void *state, sp_diagnostic *diag)
 				ep->interface_name, strerror(errno));
 		ep->membership.imr_ifindex = index;
 	}
-	if (udp_send_open(state, diag) != SP_OK)
+	if (udp_open(ep, diag) != SP_OK)
 		return SP_ERROR;
 	if (ep->multicast) {
 		int enabled = 1;
@@ -374,6 +415,8 @@ static const sp_setting path[] = {{"path", "text", 1}};
 static const sp_setting read_settings[] = {
 	{"path", "text", 1}, {"max_bytes", "u64", 0}};
 static const sp_setting udp[] = {{"address", "text", 1}, {"port", "u64", 1}};
+static const sp_setting udp_output[] = {
+	{"address", "text", 1}, {"port", "u64", 1}, {"interface", "text", 0}};
 static const sp_setting multicast[] = {
 	{"group", "text", 1}, {"port", "u64", 1}, {"interface", "text", 0}};
 
@@ -397,7 +440,8 @@ static const sp_producer producers[] = {
 		 file_read_destroy},
 		produce_file, file_read_reset},
 	{{"udp.receive", "Receive UDP", nullptr, 0, data, 1, udp, 2, SP_SOURCE,
-		 udp_prepare, udp_receive_open, nullptr, endpoint_destroy},
+		 udp_receive_prepare, udp_receive_open, nullptr,
+		 endpoint_destroy},
 		produce_datagram, nullptr},
 	{{"multicast.receive", "Receive IPv4 multicast", nullptr, 0, data, 1,
 		 multicast, 3, SP_SOURCE, multicast_prepare, udp_receive_open,
@@ -407,8 +451,9 @@ static const sp_producer producers[] = {
 static const sp_action actions[] = {
 	{"file.write", "Write message file", data, 1, nullptr, 0, path, 1, 0,
 		file_prepare, nullptr, file_write, file_destroy},
-	{"udp.send", "Send UDP", data, 1, nullptr, 0, udp, 2, 0, udp_prepare,
-		udp_send_open, udp_send, endpoint_destroy}};
+	{"udp.send", "Send UDP", data, 1, nullptr, 0, udp_output,
+		SP_COUNT(udp_output), 0, udp_send_prepare, udp_send_open,
+		udp_send, endpoint_destroy}};
 
 static sp_status plan_datagram(sp_settings, const char *const *,
 	const sp_value_bound *, size_t input_count, const char *const *,

@@ -1105,6 +1105,8 @@ function addSetting(form, card, setting, owner) {
 	const input = field(form, key, draft, setting.type, value, change);
 	if (card.action === "multicast.receive" && key === "interface")
 		input.placeholder = "Automatic, IPv4 address, or name";
+	if (card.action === "udp.send" && key === "interface")
+		input.placeholder = "Local IPv4 address (multicast)";
 }
 
 function defaultLiteral(type) {

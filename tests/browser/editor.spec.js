@@ -561,6 +561,45 @@ test("save an IPv4 multicast card with an automatic, IPv4, or named interface", 
 	}
 });
 
+test("save and reload the UDP multicast output interface", async ({page}) => {
+	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-multicast-output-"));
+	const target = path.join(dir, "saved.json");
+	await fs.writeFile(target, JSON.stringify({format: "stream-pipeline/1", nodes: [
+		{id: "receive", action: "udp.receive", settings: {address: host, port: 6968}},
+		{id: "send", action: "udp.send", settings: {address: "239.2.3.1", port: 6969},
+			inputs: {data: ref("receive", "data")}},
+	]}));
+	const httpPort = await freeHttp();
+	const service = spawn(runner, ["serve", target, "--port", String(httpPort)],
+		{stdio: ["ignore", "ignore", "inherit"]});
+	try {
+		const url = `http://${host}:${httpPort}`;
+		await waitHttp(url, service);
+		await page.goto(url);
+		const send = page.getByRole("button", {name: "Configure send", exact: true});
+		const config = page.getByRole("complementary", {name: "Card configuration"});
+		const iface = config.getByLabel("interface", {exact: true});
+		const save = page.getByRole("button", {name: "Save flow", exact: true});
+		await send.click();
+		await expect(iface).toHaveValue("");
+		await iface.fill(host);
+		await save.click();
+		await expect(page.getByRole("status")).toHaveText("Flow saved");
+		const saved = JSON.parse(await fs.readFile(target, "utf8"));
+		expect(saved.nodes.find(card => card.id === "send").settings.interface).toBe(host);
+		await page.reload();
+		await send.click();
+		await expect(iface).toHaveValue(host);
+		await iface.clear();
+		await save.click();
+		await expect(page.getByRole("status")).toHaveText("Flow saved");
+	} finally {
+		await stop(service);
+		await fs.rm(dir, {recursive: true, force: true});
+	}
+});
+
 test("open an empty saved flow as a blank project", async ({page}) => {
 	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-empty-"));

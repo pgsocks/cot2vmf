@@ -29,6 +29,9 @@ Feature: Run a typed stream pipeline
   Scenario: Join an IPv4 multicast group and deliver a single message
     Then the "multicast" pipeline check succeeds
 
+  Scenario: Send an IPv4 multicast datagram through a selected local interface
+    Then the "multicast-output" pipeline check succeeds
+
   Scenario: Ingest XML through the embedded Gateway TLS client
     Then the "tak-xml" pipeline check succeeds
 

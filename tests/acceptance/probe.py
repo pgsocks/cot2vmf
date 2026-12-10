@@ -768,6 +768,40 @@ def multicast(runner, root):
             assert destination.read_bytes() == payload, interface
 
 
+def multicast_output(runner, root):
+    group = "239.255.76.82"
+    payload = b"multicast output"
+    message = root / "message.bin"
+    message.write_bytes(payload)
+    source = card("read", "file.read", {"path": str(message), "max_bytes": len(payload)})
+
+    def flow(address, port, interface):
+        return flow_file(root, [
+            source,
+            card("send", "udp.send", {"address": address, "port": port,
+                 "interface": interface}, data=output("read", "data")),
+        ])
+
+    with bound_udp(group) as listener:
+        listener.settimeout(TIMEOUT)
+        listener.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                            socket.inet_aton(group) + socket.inet_aton(HOST))
+        port = listener.getsockname()[1]
+        run(runner, "run", flow(group, port, HOST))
+        data, (source_address, _) = listener.recvfrom(1024)
+        assert data == payload and source_address == HOST, (data, source_address)
+
+        for address, interface, diagnostic in (
+            (group, "lo", "invalid IPv4 multicast output interface"),
+            (group, "192.0.2.1", "UDP multicast output interface"),
+            (HOST, HOST, "interface requires an IPv4 multicast destination"),
+        ):
+            result = subprocess.run([runner, "run", flow(address, port, interface)],
+                                    cwd=ROOT, text=True, capture_output=True,
+                                    timeout=TIMEOUT)
+            assert result.returncode and diagnostic in result.stderr, result
+
+
 def varint(number):
     result = bytearray()
     while number >= 128:
@@ -1477,6 +1511,7 @@ def run_scenario(scenario, runner, module, encoder, consumer, lattice_events_mod
             "vmf-typed-decode": lambda: vmf_typed_decode(runner, root),
             "vmf-precedence": lambda: vmf_precedence(runner, root),
             "multicast": lambda: multicast(runner, root),
+            "multicast-output": lambda: multicast_output(runner, root),
             "tak-xml": lambda: tak(runner, root, encoder, protobuf=False),
             "tak-protobuf": lambda: tak(runner, root, encoder, protobuf=True),
             "tak-named": lambda: tak(runner, root, encoder, protobuf=False, named=True),
