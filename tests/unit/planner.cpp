@@ -20,6 +20,41 @@ TEST(MemoryPlanner, PoolReservationIncludesControlHeader)
 	sp_memory_pool_release(pool);
 }
 
+TEST(MemoryPlanner, ReservesOneSharedByteBudgetAcrossPortsAndQueueSlots)
+{
+	const char *body = R"("event_queue_capacity":8,
+		"records":{},"pipelines":{},"entry":{"name":"main","nodes":[
+		{"id":"source","action":"file.read","settings":{"path":"input"}},
+		{"id":"text","action":"core.cast","settings":{"type":"text"},
+		 "inputs":{"value":{"node":"source","output":"data"}}},
+		{"id":"json","action":"json.parse",
+		 "inputs":{"text":{"node":"text","output":"value"}}},
+		{"id":"out","action":"json.serialize",
+		 "inputs":{"value":{"node":"json","output":"value"}}}
+		]}})";
+	sp_registry registry = {};
+	sp_diagnostic diag = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, true, &diag));
+	size_t fixed_bytes = 0;
+	for (size_t capacity : {4096u, 65536u, 8u * 1024u * 1024u}) {
+		std::string project = R"({"format":"stream-pipeline/3",)";
+		if (capacity != 8u * 1024u * 1024u)
+			project += "\"buffer_pool_bytes\":" +
+				std::to_string(capacity) + ",";
+		project += body;
+		sp_graph *graph = nullptr;
+		ASSERT_EQ(SP_OK, sp_compile(&registry, project.data(),
+			project.size(), &graph, &diag)) << diag.text;
+		size_t total = sp_graph_memory_bytes(graph);
+		EXPECT_EQ(capacity, sp_graph_buffer_pool_bytes(graph));
+		if (!fixed_bytes)
+			fixed_bytes = total - capacity;
+		EXPECT_EQ(capacity + fixed_bytes, total);
+		sp_graph_destroy(graph);
+	}
+	sp_registry_destroy(&registry);
+}
+
 TEST(MemoryPlanner, AllocationAccountTracksLiveBlocksAcrossCallbacks)
 {
 	size_t limit = 0;

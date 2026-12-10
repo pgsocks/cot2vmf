@@ -5,10 +5,12 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 struct endpoint {
@@ -22,10 +24,12 @@ struct endpoint {
 struct file_state {
 	char *path;
 	sp_value *contents;
-	size_t size;
+	size_t remaining;
 	sp_diagnostic error;
 	bool delivered;
 	size_t max_bytes;
+	int fd;
+	sp_buffer_builder *builder;
 };
 
 static bool file_read_settings(sp_settings settings, const char **path,
@@ -35,10 +39,11 @@ static bool file_read_settings(sp_settings settings, const char **path,
 	yyjson_val *root = yyjson_doc_get_root(*document);
 	*path = sp_string(yyjson_obj_get(root, "path"));
 	yyjson_val *limit = yyjson_obj_get(root, "max_bytes");
-	if (!*path || !**path || !yyjson_is_uint(limit) ||
-		yyjson_get_uint(limit) > SIZE_MAX - 1)
+	if (!*path || !**path || (limit && (!yyjson_is_uint(limit) ||
+		yyjson_get_uint(limit) > SIZE_MAX - 1)))
 		return false;
-	*max_bytes = static_cast<size_t>(yyjson_get_uint(limit));
+	*max_bytes = limit ? static_cast<size_t>(yyjson_get_uint(limit)) :
+		SIZE_MAX;
 	return true;
 }
 
@@ -51,7 +56,7 @@ static sp_status file_read_prepare(void **state, sp_settings settings,
 	if (!file_read_settings(settings, &path, &max_bytes, &doc)) {
 		yyjson_doc_free(doc);
 		return sp_fail(
-		        diag, "file.read requires a path and finite max_bytes");
+		        diag, "file.read requires a path and valid max_bytes");
 	}
 	size_t length = strlen(path);
 	auto *file = static_cast<file_state *>(
@@ -61,19 +66,32 @@ static sp_status file_read_prepare(void **state, sp_settings settings,
 		file->path = reinterpret_cast<char *>(file + 1);
 		memcpy(file->path, path, length + 1);
 		file->max_bytes = max_bytes;
+		file->fd = -1;
 	}
 	yyjson_doc_free(doc);
 	*state = file;
 	return file ? SP_OK : sp_fail(diag, "could not allocate file state");
 }
 
+static void file_read_reset(void *state)
+{
+	auto *file = static_cast<file_state *>(state);
+	if (file->fd >= 0) {
+		close(file->fd);
+		file->fd = -1;
+	}
+	sp_buffer_abort(file->builder);
+	file->builder = nullptr;
+}
+
 static void file_read_destroy(void *state)
 {
 	auto *file = static_cast<file_state *>(state);
-	if (file) {
-		sp_value_release(file->contents);
-		sp_deallocate(file);
-	}
+	if (!file)
+		return;
+	file_read_reset(file);
+	sp_value_release(file->contents);
+	sp_deallocate(file);
 }
 
 static sp_status file_prepare(void **state, sp_settings settings,
@@ -106,19 +124,72 @@ static void file_destroy(void *state)
 static sp_status file_open(void *state, sp_diagnostic *)
 {
 	auto *file = static_cast<file_state *>(state);
+	if (file->max_bytes == SIZE_MAX) {
+		file->fd = open(file->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		struct stat info = {};
+		if (file->fd < 0 || fstat(file->fd, &info) ||
+			!S_ISREG(info.st_mode) || info.st_size < 0 ||
+			static_cast<uintmax_t>(info.st_size) >= SIZE_MAX) {
+			sp_fail(&file->error, "%s: could not open regular file",
+				file->path);
+			file_read_reset(file);
+		} else {
+			file->remaining = static_cast<size_t>(info.st_size);
+		}
+		return SP_OK;
+	}
 	void *data = nullptr;
+	size_t size = 0;
 	file->contents =
 	        sp_internal_octets_buffer_class(file->max_bytes, 0, &data);
 	if (!file->contents) {
 		sp_fail(&file->error, "could not allocate file staging space");
 	} else if (!sp_read_file_into(file->path, static_cast<char *>(data),
-		file->max_bytes, &file->size, &file->error) ||
-		!sp_internal_octets_buffer_finish(file->contents, file->size)) {
+		file->max_bytes, &size, &file->error) ||
+		!sp_internal_octets_buffer_finish(file->contents, size)) {
 		sp_value_release(file->contents);
 		file->contents = nullptr;
 	}
 	/* A read failure belongs to the first event. */
 	return SP_OK;
+}
+
+static sp_status read_buffered_file(file_state *file, sp_diagnostic *diag)
+{
+	if (!file->builder) {
+		sp_status status = sp_buffer_begin("octets", 0, &file->builder,
+			diag);
+		if (status != SP_OK)
+			return status;
+	}
+	if (file->remaining) {
+		const size_t slice = 64u * 1024u;
+		const size_t size = file->remaining < slice ?
+			file->remaining : slice;
+		uint8_t *bytes = nullptr;
+		sp_status status = sp_buffer_reserve(file->builder, size,
+			&bytes, diag);
+		if (status != SP_OK)
+			return status;
+		ssize_t count = read(file->fd, bytes, size);
+		if (count < 0 && (errno == EAGAIN || errno == EINTR)) {
+			return sp_buffer_commit(file->builder, 0, diag) ==
+				SP_OK ? SP_IDLE : SP_ERROR;
+		}
+		if (count <= 0)
+			return sp_fail(diag, "%s: incomplete file read",
+				file->path);
+		if (sp_buffer_commit(file->builder, count, diag) != SP_OK)
+			return SP_ERROR;
+		file->remaining -= static_cast<size_t>(count);
+		if (file->remaining)
+			return SP_IDLE;
+	}
+	sp_status status = sp_buffer_finish(file->builder, &file->contents,
+		diag);
+	if (status == SP_OK)
+		file->builder = nullptr;
+	return status;
 }
 
 static sp_status file_read(void *state, uint64_t, const sp_value *const *,
@@ -127,6 +198,12 @@ static sp_status file_read(void *state, uint64_t, const sp_value *const *,
 	auto *file = static_cast<file_state *>(state);
 	if (file->delivered)
 		return SP_END;
+	if (file->max_bytes == SIZE_MAX && !file->error.text[0]) {
+		sp_status status = read_buffered_file(file, &file->error);
+		if (status == SP_IDLE)
+			return status;
+		file_read_reset(file);
+	}
 	file->delivered = true;
 	if (!file->contents) {
 		if (diag)
@@ -295,7 +372,7 @@ static sp_status udp_send(void *state, uint64_t, const sp_value *const *in,
 static const sp_port data[] = {{"data", "octets", 0}};
 static const sp_setting path[] = {{"path", "text", 1}};
 static const sp_setting read_settings[] = {
-	{"path", "text", 1}, {"max_bytes", "u64", 1}};
+	{"path", "text", 1}, {"max_bytes", "u64", 0}};
 static const sp_setting udp[] = {{"address", "text", 1}, {"port", "u64", 1}};
 static const sp_setting multicast[] = {
 	{"group", "text", 1}, {"port", "u64", 1}, {"interface", "text", 0}};
@@ -318,7 +395,7 @@ static const sp_producer producers[] = {
 	{{"file.read", "Read message file", nullptr, 0, data, 1, read_settings,
 		 2, SP_SOURCE, file_read_prepare, file_open, nullptr,
 		 file_read_destroy},
-		produce_file, nullptr},
+		produce_file, file_read_reset},
 	{{"udp.receive", "Receive UDP", nullptr, 0, data, 1, udp, 2, SP_SOURCE,
 		 udp_prepare, udp_receive_open, nullptr, endpoint_destroy},
 		produce_datagram, nullptr},
@@ -370,11 +447,17 @@ static sp_status plan_file_read(sp_settings settings, const char *const *,
 	yyjson_doc_free(doc);
 	if (!valid || settings.size > SIZE_MAX - sizeof(file_state) - 1)
 		return sp_fail(
-		        diag, "file.read requires a path and finite max_bytes");
+		        diag, "file.read requires a path and valid max_bytes");
 	*memory = {};
 	if (!sp_memory_required(sizeof(file_state) + settings.size + 1, 1,
 		&memory->persistent_bytes))
 		return sp_fail(diag, "file read memory plan exceeds limits");
+	if (max_bytes == SIZE_MAX) {
+		max_bytes = sp_plan_buffered_output(0);
+		if (!max_bytes)
+			return sp_fail(diag, "file.read requires finite "
+				"max_bytes before project version 3");
+	}
 	outputs[0] = {true, max_bytes};
 	return SP_OK;
 }

@@ -2,10 +2,22 @@
 #define STREAM_PIPELINE_MEMORY_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 struct sp_memory_pool;
 struct sp_memory_account;
 struct sp_backing_lease;
+struct sp_buffer_builder;
+
+/* A published region stays in address order until its value is released. */
+struct sp_buffer_region {
+	sp_memory_pool *pool;
+	sp_memory_account *account;
+	sp_buffer_region *previous;
+	sp_buffer_region *next;
+	uint8_t *data;
+	size_t size;
+};
 
 struct sp_memory_linear {
 	sp_memory_pool *pool;
@@ -34,7 +46,26 @@ struct sp_memory_class_layout {
 sp_memory_pool *sp_memory_pool_create(size_t bytes);
 sp_memory_pool *sp_memory_pool_create_accounts(size_t bytes, size_t count);
 sp_memory_pool *sp_memory_pool_create_classes(size_t bytes, size_t accounts,
-	const sp_memory_class_layout *classes, size_t count);
+	const sp_memory_class_layout *classes, size_t count,
+	size_t buffer_bytes = 0);
+void sp_memory_account_allow_buffer(sp_memory_account *account,
+	uint64_t buffered_byte_outputs);
+sp_memory_account *sp_memory_buffer_writer(sp_memory_pool *pool);
+sp_memory_account *sp_memory_buffer_callback(sp_memory_account *account);
+void sp_memory_buffer_end_root(sp_memory_pool *pool);
+bool sp_memory_buffer_draining(sp_memory_pool *pool);
+void sp_memory_abort_writer(sp_memory_pool *pool, sp_memory_account *account);
+sp_buffer_region *sp_memory_unfinished_buffer(sp_memory_pool *pool);
+size_t sp_memory_buffer_capacity(const sp_buffer_region *region);
+bool sp_memory_buffer_enabled();
+bool sp_memory_previous_root_owns_buffer();
+sp_buffer_region *sp_memory_current_writer();
+bool sp_memory_buffer_active(const sp_buffer_region *region);
+bool sp_memory_buffer_begin(sp_buffer_region *region);
+size_t sp_memory_buffer_room(const sp_buffer_region *region);
+void sp_memory_buffer_commit(sp_buffer_region *region, size_t used);
+void sp_memory_buffer_finish(sp_buffer_region *region);
+void sp_memory_buffer_release(sp_buffer_region *region);
 size_t sp_memory_pool_reserved(const sp_memory_pool *pool);
 void sp_memory_pool_release(sp_memory_pool *pool);
 sp_memory_pool *sp_memory_use(sp_memory_pool *pool);

@@ -106,6 +106,152 @@ TEST(FlowMemory, CopiesBytesIntoCallerOwnedStorage)
 	sp_value_release(number);
 }
 
+class BufferedValues : public ::testing::Test
+{
+protected:
+	void SetUp() override
+	{
+		sp_memory_class_layout slot = {
+			0, 0, sp_buffer_value_allocation_size(), 5};
+		pool = sp_memory_pool_create_classes(4096, 2, &slot, 1, 8);
+		ASSERT_NE(nullptr, pool);
+		previous = sp_memory_use(pool);
+		account = sp_memory_account_at(pool, 0, 4096);
+		sp_memory_account_allow_buffer(account, 1);
+		old = sp_memory_use_account(account);
+		old_callback = sp_memory_buffer_callback(account);
+	}
+
+	void TearDown() override
+	{
+		sp_memory_buffer_callback(old_callback);
+		sp_memory_use_account(old);
+		sp_memory_use(previous);
+		sp_memory_pool_release(pool);
+	}
+
+	sp_memory_pool *pool = nullptr;
+	sp_memory_pool *previous = nullptr;
+	sp_memory_account *account = nullptr;
+	sp_memory_account *old = nullptr;
+	sp_memory_account *old_callback = nullptr;
+	sp_diagnostic diag = {};
+};
+
+TEST_F(BufferedValues, ChargesLiveBytesAndRetainsAliasedSpans)
+{
+	sp_value *a = sp_buffer_copy_bytes("octets", "abcdef", 6, 0, &diag);
+	ASSERT_NE(nullptr, a) << diag.text;
+	sp_value *alias = sp_buffer_cast_class(a, "text", 0, &diag);
+	ASSERT_NE(nullptr, alias) << diag.text;
+	EXPECT_EQ(sp_get_span(a).data, sp_get_span(alias).data);
+	sp_value_release(a);
+	EXPECT_EQ(nullptr,
+		sp_buffer_copy_bytes("text", "xyz", 3, 0, &diag));
+	sp_value *b = sp_buffer_copy_bytes("text", "xy", 2, 0, &diag);
+	ASSERT_NE(nullptr, b) << diag.text;
+	EXPECT_STREQ("abcdef",
+		reinterpret_cast<const char *>(sp_get_span(alias).data));
+	EXPECT_EQ(0, sp_get_span(b).data[2]);
+	sp_value *empty = sp_buffer_copy_bytes("text", nullptr, 0, 0, &diag);
+	ASSERT_NE(nullptr, empty) << diag.text;
+	EXPECT_NE(nullptr, sp_get_span(empty).data);
+	sp_value_release(empty);
+	sp_value_release(alias);
+	sp_value_release(b);
+
+	sp_value *full = sp_buffer_copy_bytes("octets", "12345678", 8, 0,
+		&diag);
+	ASSERT_NE(nullptr, full) << diag.text;
+	sp_value *copy = sp_value_copy(full);
+	ASSERT_NE(nullptr, copy);
+	sp_value_release(full);
+	EXPECT_EQ(0, memcmp(sp_get_span(copy).data, "12345678", 8));
+	sp_value_release(copy);
+}
+
+TEST_F(BufferedValues, ValidatesSplitUtf8AndDetachesCancelledBuilders)
+{
+	sp_buffer_builder *builder = nullptr;
+	uint8_t *bytes = nullptr;
+	sp_value *value = nullptr;
+	ASSERT_EQ(SP_OK, sp_buffer_begin("text", 0, &builder, &diag));
+	ASSERT_EQ(SP_OK, sp_buffer_reserve(builder, 1, &bytes, &diag));
+	bytes[0] = 0xc3;
+	ASSERT_EQ(SP_OK, sp_buffer_commit(builder, 1, &diag));
+	EXPECT_EQ(SP_ERROR, sp_buffer_finish(builder, &value, &diag));
+	ASSERT_EQ(SP_OK, sp_buffer_reserve(builder, 2, &bytes, &diag));
+	bytes[0] = 0xa9;
+	bytes[1] = 0;
+	ASSERT_EQ(SP_OK, sp_buffer_commit(builder, 2, &diag));
+	ASSERT_EQ(SP_OK, sp_buffer_finish(builder, &value, &diag));
+	EXPECT_EQ(3u, sp_get_span(value).size);
+	EXPECT_EQ(0, memcmp(sp_get_span(value).data, "\xc3\xa9\0", 3));
+	sp_value_release(value);
+	ASSERT_EQ(SP_OK, sp_buffer_begin("text", 0, &builder, &diag));
+	ASSERT_EQ(SP_OK, sp_buffer_reserve(builder, 2, &bytes, &diag));
+	bytes[0] = 0xc0;
+	EXPECT_EQ(SP_ERROR, sp_buffer_commit(builder, 1, &diag));
+	sp_memory_abort_writer(pool, account);
+	EXPECT_EQ(nullptr, sp_memory_buffer_writer(pool));
+	EXPECT_EQ(SP_ERROR, sp_buffer_finish(builder, &value, &diag));
+	sp_buffer_abort(builder);
+	EXPECT_EQ(0u, sp_memory_live_allocations(pool));
+}
+
+TEST_F(BufferedValues, WaitsForThePreviousRootsLastReference)
+{
+	sp_value *value = sp_buffer_copy_bytes("octets", "ab", 2, 0, &diag);
+	ASSERT_NE(nullptr, value) << diag.text;
+	sp_memory_buffer_end_root(pool);
+	EXPECT_TRUE(sp_memory_buffer_draining(pool));
+	sp_buffer_builder *builder = nullptr;
+	EXPECT_EQ(SP_IDLE, sp_buffer_begin("octets", 0, &builder, &diag));
+	EXPECT_EQ(nullptr, builder);
+	std::thread release(sp_value_release, value);
+	release.join();
+	EXPECT_FALSE(sp_memory_buffer_draining(pool));
+	ASSERT_EQ(SP_OK, sp_buffer_begin("octets", 0, &builder, &diag));
+	sp_buffer_abort(builder);
+}
+
+TEST_F(BufferedValues, UnknownLengthReadCanFinishAtTheBudget)
+{
+	sp_buffer_builder *builder = nullptr;
+	ASSERT_EQ(SP_OK, sp_buffer_begin("octets", 0, &builder, &diag));
+	uint8_t *bytes = nullptr;
+	size_t capacity = 0;
+	ASSERT_EQ(SP_OK, sp_buffer_reserve_up_to(builder, 64,
+		&bytes, &capacity, &diag));
+	ASSERT_EQ(8u, capacity);
+	memcpy(bytes, "abcdefgh", 8);
+	ASSERT_EQ(SP_OK, sp_buffer_commit(builder, 8, &diag));
+	ASSERT_EQ(SP_OK, sp_buffer_reserve_up_to(builder, 64,
+		&bytes, &capacity, &diag));
+	EXPECT_EQ(0u, capacity);
+	ASSERT_EQ(SP_OK, sp_buffer_commit(builder, 0, &diag));
+	sp_value *value = nullptr;
+	ASSERT_EQ(SP_OK, sp_buffer_finish(builder, &value, &diag));
+	EXPECT_EQ(8u, sp_get_span(value).size);
+	EXPECT_EQ(0, memcmp(sp_get_span(value).data, "abcdefgh", 8));
+	sp_value_release(value);
+}
+
+TEST_F(BufferedValues, OnlyTheProducingCallbackCanBuild)
+{
+	sp_memory_buffer_callback(nullptr);
+	sp_buffer_builder *builder = nullptr;
+	EXPECT_TRUE(sp_output_is_buffered(0));
+	EXPECT_EQ(SP_ERROR, sp_buffer_begin("text", 0, &builder, &diag));
+	sp_memory_buffer_callback(account);
+	ASSERT_EQ(SP_OK, sp_buffer_begin("text", 0, &builder, &diag));
+	sp_memory_buffer_callback(nullptr);
+	uint8_t *bytes = nullptr;
+	EXPECT_EQ(SP_ERROR, sp_buffer_reserve(builder, 1, &bytes, &diag));
+	sp_buffer_abort(builder);
+	EXPECT_EQ(0u, sp_memory_live_allocations(pool));
+}
+
 TEST(FlowMemory, CopiesSequenceOutOfThePool)
 {
 	size_t capacity = 0;

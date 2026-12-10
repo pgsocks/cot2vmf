@@ -16,6 +16,7 @@ enum representation {
 	TEXT,
 	OCTETS,
 	BITS,
+	BUFFERED_BYTES,
 	SEQUENCE,
 	OBJECT,
 	INLINE_OBJECT,
@@ -53,6 +54,11 @@ struct alignas(max_align_t) sp_value {
 			size_t bits;
 		} bytes;
 		struct {
+			const sp_value *base;
+			const uint8_t *data;
+			size_t size;
+		} buffered;
+		struct {
 			size_t count;
 			const sp_value *base;
 			size_t offset;
@@ -68,6 +74,24 @@ struct alignas(max_align_t) sp_value {
 		} backed;
 	} as;
 };
+
+struct utf8_state {
+	uint8_t remaining;
+	uint8_t lower;
+	uint8_t upper;
+};
+
+struct sp_buffer_builder {
+	sp_buffer_region region;
+	size_t reserved;
+	bool pending;
+	utf8_state utf8;
+};
+
+size_t sp_buffer_value_allocation_size(void)
+{
+	return sizeof(sp_value) + sizeof(sp_buffer_builder);
+}
 
 static sp_value *make_object(const char *type, void *data, sp_destroy destroy,
 	void *(*copy)(const void *data));
@@ -437,6 +461,15 @@ void sp_value_release(const sp_value *value)
 		value->as.object.destroy(value->as.object.data);
 	if (value->form == BACKED_OBJECT)
 		sp_backing_release(value->as.backed.backing);
+	if (value->form == BUFFERED_BYTES) {
+		if (value->as.buffered.base)
+			sp_value_release(value->as.buffered.base);
+		else {
+			auto *builder = reinterpret_cast<sp_buffer_builder *>(
+				const_cast<sp_value *>(value + 1));
+			sp_memory_buffer_release(&builder->region);
+		}
+	}
 	sp_deallocate(const_cast<sp_value *>(value));
 }
 
@@ -533,25 +566,234 @@ double sp_get_f64(const sp_value *value)
 	return has_form(value, REAL) ? value->as.real : 0;
 }
 
-static bool utf8_valid(const uint8_t *data, size_t size)
+static bool utf8_feed(utf8_state *state, const uint8_t *data, size_t size)
 {
-	for (size_t i = 0; i < size;) {
-		uint8_t byte = data[i++];
+	for (size_t i = 0; i < size; ++i) {
+		uint8_t byte = data[i];
+		if (state->remaining) {
+			if (byte < state->lower || byte > state->upper)
+				return false;
+			--state->remaining;
+			state->lower = 0x80;
+			state->upper = 0xbf;
+			continue;
+		}
 		if (byte < 0x80)
 			continue;
 		if (byte < 0xc2 || byte > 0xf4)
 			return false;
-		unsigned rest = byte < 0xe0 ? 1 : byte < 0xf0 ? 2 : 3;
-		uint8_t low = byte == 0xe0 ? 0xa0 : byte == 0xf0 ? 0x90 : 0x80;
-		uint8_t high = byte == 0xed ? 0x9f : byte == 0xf4 ? 0x8f : 0xbf;
-		if (rest > size - i || data[i] < low || data[i] > high)
-			return false;
-		++i;
-		for (unsigned j = 1; j < rest; ++j)
-			if ((data[i++] & 0xc0) != 0x80)
-				return false;
+		state->remaining = byte < 0xe0 ? 1 : byte < 0xf0 ? 2 : 3;
+		state->lower = byte == 0xe0 ? 0xa0 : byte == 0xf0 ? 0x90 : 0x80;
+		state->upper = byte == 0xed ? 0x9f : byte == 0xf4 ? 0x8f : 0xbf;
 	}
 	return true;
+}
+
+static bool utf8_valid(const uint8_t *data, size_t size)
+{
+	utf8_state state = {};
+	return utf8_feed(&state, data, size) && !state.remaining;
+}
+
+static bool buffer_type(const char *type)
+{
+	return type && (!strcmp(type, "text") || !strcmp(type, "octets"));
+}
+
+static sp_value *buffer_value(sp_buffer_builder *builder)
+{
+	return reinterpret_cast<sp_value *>(builder) - 1;
+}
+
+sp_status sp_buffer_begin(const char *type, size_t class_index,
+	sp_buffer_builder **out, sp_diagnostic *diag)
+{
+	if (out)
+		*out = nullptr;
+	if (!out || !buffer_type(type) || !sp_memory_buffer_enabled())
+		return sp_fail(diag, "buffer requires a planned text or octets "
+			"output");
+	if (sp_memory_previous_root_owns_buffer())
+		return SP_IDLE;
+	if (sp_buffer_region *writer = sp_memory_current_writer()) {
+		if (sp_memory_buffer_active(writer))
+			return sp_fail(diag, "action already has a buffer builder");
+		return SP_IDLE;
+	}
+	sp_value *value = allocate_class(type, BUFFERED_BYTES,
+		sizeof(sp_buffer_builder), class_index);
+	if (!value)
+		return sp_fail(diag, "could not allocate buffer builder slot");
+	auto *builder = reinterpret_cast<sp_buffer_builder *>(value + 1);
+	*builder = {};
+	if (!sp_memory_buffer_begin(&builder->region)) {
+		sp_deallocate(value);
+		return sp_fail(diag, "could not acquire shared byte buffer");
+	}
+	*out = builder;
+	return SP_OK;
+}
+
+static sp_status reserve_buffer(sp_buffer_builder *builder, size_t bytes,
+	uint8_t **out, size_t *capacity, sp_diagnostic *diag)
+{
+	if (out)
+		*out = nullptr;
+	if (capacity)
+		*capacity = 0;
+	if (!out || !builder || !sp_memory_buffer_active(&builder->region) ||
+		builder->pending)
+		return sp_fail(diag, "invalid buffer reservation");
+	size_t available = sp_memory_buffer_room(&builder->region);
+	if (bytes > available) {
+		if (!capacity)
+			return sp_fail(diag, "buffer_pool_bytes (%zu bytes) "
+				"cannot fit %zu additional bytes",
+				sp_memory_buffer_capacity(&builder->region),
+				bytes);
+		bytes = available;
+	}
+	builder->pending = true;
+	builder->reserved = bytes;
+	*out = builder->region.data + builder->region.size;
+	if (capacity)
+		*capacity = bytes;
+	return SP_OK;
+}
+
+sp_status sp_buffer_reserve(sp_buffer_builder *builder, size_t bytes,
+	uint8_t **out, sp_diagnostic *diag)
+{
+	return reserve_buffer(builder, bytes, out, nullptr, diag);
+}
+
+sp_status sp_buffer_reserve_up_to(sp_buffer_builder *builder, size_t maximum,
+	uint8_t **out, size_t *capacity, sp_diagnostic *diag)
+{
+	if (!capacity) {
+		if (out)
+			*out = nullptr;
+		return sp_fail(diag, "missing buffer reservation capacity");
+	}
+	return reserve_buffer(builder, maximum, out, capacity, diag);
+}
+
+sp_status sp_buffer_commit(sp_buffer_builder *builder, size_t used,
+	sp_diagnostic *diag)
+{
+	if (!builder || !sp_memory_buffer_active(&builder->region) ||
+		!builder->pending || used > builder->reserved)
+		return sp_fail(diag, "invalid buffer commit");
+	utf8_state state = builder->utf8;
+	const uint8_t *start = builder->region.data + builder->region.size;
+	if (!strcmp(buffer_value(builder)->type, "text") &&
+		!utf8_feed(&state, start, used))
+		return sp_fail(diag, "invalid UTF-8 in buffered text");
+	builder->utf8 = state;
+	sp_memory_buffer_commit(&builder->region, used);
+	builder->pending = false;
+	return SP_OK;
+}
+
+sp_status sp_buffer_finish(sp_buffer_builder *builder, sp_value **out,
+	sp_diagnostic *diag)
+{
+	if (out)
+		*out = nullptr;
+	if (!out || !builder || !sp_memory_buffer_active(&builder->region) ||
+		builder->pending)
+		return sp_fail(diag, "invalid buffer completion");
+	if (builder->utf8.remaining)
+		return sp_fail(diag, "incomplete UTF-8 in buffered text");
+	sp_memory_buffer_finish(&builder->region);
+	sp_value *value = buffer_value(builder);
+	value->as.buffered = {nullptr, builder->region.data,
+		builder->region.size};
+	*out = value;
+	return SP_OK;
+}
+
+static void detach_buffer(sp_buffer_builder *builder)
+{
+	sp_memory_buffer_finish(&builder->region);
+	sp_memory_buffer_release(&builder->region);
+	builder->region = {};
+}
+
+void sp_buffer_abort(sp_buffer_builder *builder)
+{
+	if (!builder)
+		return;
+	if (builder->region.pool)
+		detach_buffer(builder);
+	sp_deallocate(buffer_value(builder));
+}
+
+void sp_memory_abort_writer(sp_memory_pool *pool, sp_memory_account *account)
+{
+	sp_buffer_region *region = sp_memory_unfinished_buffer(pool);
+	if (region && region->account == account)
+		detach_buffer(reinterpret_cast<sp_buffer_builder *>(region));
+}
+
+bool sp_value_is_buffered(const sp_value *value)
+{
+	return has_form(value, BUFFERED_BYTES);
+}
+
+sp_value *sp_buffer_copy_bytes(const char *type, const void *data, size_t size,
+	size_t class_index, sp_diagnostic *diag)
+{
+	if (!data && size) {
+		sp_fail(diag, "missing bytes for buffered value");
+		return nullptr;
+	}
+	sp_buffer_builder *builder = nullptr;
+	sp_status start = sp_buffer_begin(type, class_index, &builder, diag);
+	if (start != SP_OK) {
+		if (start == SP_IDLE)
+			sp_fail(diag, "shared byte buffer is busy");
+		return nullptr;
+	}
+	uint8_t *destination = nullptr;
+	sp_value *value = nullptr;
+	if (sp_buffer_reserve(builder, size, &destination, diag) == SP_OK) {
+		if (size)
+			memcpy(destination, data, size);
+		if (sp_buffer_commit(builder, size, diag) == SP_OK &&
+			sp_buffer_finish(builder, &value, diag) == SP_OK)
+			return value;
+	}
+	sp_buffer_abort(builder);
+	return nullptr;
+}
+
+sp_value *sp_buffer_cast_class(const sp_value *input, const char *type,
+	size_t class_index, sp_diagnostic *diag)
+{
+	if (!input || !buffer_type(input->type) || !buffer_type(type) ||
+		!sp_memory_buffer_enabled()) {
+		sp_fail(diag, "invalid buffered byte cast");
+		return nullptr;
+	}
+	sp_span bytes = sp_get_span(input);
+	if (!sp_value_is_buffered(input) || !sp_memory_owns_current(input))
+		return sp_buffer_copy_bytes(type, bytes.data, bytes.size,
+			class_index, diag);
+	if (!strcmp(type, "text") && strcmp(input->type, type) &&
+		!utf8_valid(bytes.data, bytes.size)) {
+		sp_fail(diag, "invalid UTF-8 in buffered text");
+		return nullptr;
+	}
+	sp_value *alias = allocate_class(type, BUFFERED_BYTES, 0, class_index);
+	if (!alias) {
+		sp_fail(diag, "could not allocate buffered value slot");
+		return nullptr;
+	}
+	const sp_value *base = input->as.buffered.base;
+	alias->as.buffered = {sp_internal_value_retain(base ? base : input),
+		bytes.data, bytes.size};
+	return alias;
 }
 
 static sp_value *make_bytes(const char *type, representation form,
@@ -661,6 +903,8 @@ sp_value *sp_make_bits_class(const void *data, size_t count,
 
 sp_span sp_get_span(const sp_value *value)
 {
+	if (sp_value_is_buffered(value))
+		return {value->as.buffered.data, value->as.buffered.size};
 	if (!value || (value->form != TEXT && value->form != OCTETS &&
 			      value->form != BITS))
 		return {};
@@ -779,6 +1023,12 @@ static sp_value *copy_value(const sp_value *value)
 		return sp_make_u64(value->as.unsigned_number);
 	case REAL:
 		return sp_make_f64(value->as.real);
+	case BUFFERED_BYTES: {
+		sp_span bytes = sp_get_span(value);
+		return !strcmp(value->type, "text") ?
+			sp_make_text(reinterpret_cast<const char *>(bytes.data),
+				bytes.size) : sp_make_octets(bytes.data, bytes.size);
+	}
 	case TEXT:
 		return sp_make_text(reinterpret_cast<const char *>(value + 1),
 			value->as.bytes.size);
@@ -895,6 +1145,14 @@ static sp_value *copy_value_class(const sp_value *value, size_t sequence_class,
 		                         value_class);
 	case REAL:
 		return sp_make_f64_class(value->as.real, value_class);
+	case BUFFERED_BYTES: {
+		sp_span bytes = sp_get_span(value);
+		return !strcmp(value->type, "text") ?
+			sp_make_text_class(
+				reinterpret_cast<const char *>(bytes.data),
+				bytes.size, value_class) :
+			sp_make_octets_class(bytes.data, bytes.size, value_class);
+	}
 	case TEXT:
 		return sp_make_text_class(
 		        reinterpret_cast<const char *>(value + 1),
@@ -994,10 +1252,11 @@ bool sp_literal_memory_required(const sp_value *value, size_t *total)
 		return !strcmp(value->type, "xml"); /* Deferred legacy XML. */
 	size_t extra = 0;
 	if (value->form == TEXT || value->form == OCTETS ||
-	    value->form == BITS) {
-		if (value->as.bytes.size == SIZE_MAX)
+	    value->form == BITS || value->form == BUFFERED_BYTES) {
+		size_t bytes = sp_get_span(value).size;
+		if (bytes == SIZE_MAX)
 			return false;
-		extra = value->as.bytes.size + 1;
+		extra = bytes + 1;
 	} else if (value->form == INLINE_OBJECT) {
 		extra = value->as.bytes.size;
 	} else if (value->form == BACKED_OBJECT) {

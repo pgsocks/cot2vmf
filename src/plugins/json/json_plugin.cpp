@@ -138,8 +138,14 @@ static sp_status extract_scalar_v5(void *state, uint64_t,
 	sp_diagnostic *diag)
 {
 	const char *type = static_cast<const char *>(state);
+	yyjson_val *scalar = sp_get_json(in[0]);
+	if (sp_output_is_buffered(0) && yyjson_is_str(scalar)) {
+		sp_value *value = sp_buffer_copy_bytes("text",
+			yyjson_get_str(scalar), yyjson_get_len(scalar), 0, diag);
+		return sp_emit_owned(emit, context, 0, value);
+	}
 	sp_value *value = sp_json_to_scalar_class(sp_json_scalar_type(type),
-		sp_get_json(in[0]), 0);
+		scalar, 0);
 	if (!value)
 		return sp_fail(diag, "cannot extract JSON scalar as %s", type);
 	return sp_emit_owned(emit, context, 0, value);
@@ -199,7 +205,9 @@ static sp_status serialize_v5(void *state, uint64_t, const sp_value *const *in,
 		free(json);
 		return sp_fail(diag, "JSON serialization exceeds max_bytes");
 	}
-	sp_value *text = sp_make_text_class(json, size, 0);
+	sp_value *text = sp_output_is_buffered(0) ?
+		sp_buffer_copy_bytes("text", json, size, 0, diag) :
+		sp_make_text_class(json, size, 0);
 	free(json);
 	return sp_emit_owned(emit, context, 0, text);
 }
@@ -374,12 +382,16 @@ static sp_status plan_json_parse(sp_settings, const char *const *,
 	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
 	sp_diagnostic *diag)
 {
-	if (count != 1 || output_count != 1 || !inputs[0].bounded)
+	if (count != 1 || output_count != 1)
+		return sp_fail(diag, "invalid JSON parse ports");
+	if ((!inputs[0].bounded || sp_plan_input_buffered(0)) &&
+		!sp_plan_buffered_output(0))
 		return sp_fail(diag, "JSON parse requires a finite text bound");
 	if (inputs[0].bytes > SIZE_MAX / 2u)
 		return sp_fail(diag, "JSON document bound exceeds limits");
 	*memory = {};
-	outputs[0] = {true, sp_json_view_size(), true, inputs[0].bytes * 2u};
+	outputs[0] = {true, sp_json_view_size(), inputs[0].bounded,
+		inputs[0].bytes * 2u};
 	return SP_OK;
 }
 
@@ -388,8 +400,10 @@ static sp_status plan_json_view(sp_settings settings, const char *const *,
 	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
 	sp_diagnostic *diag)
 {
-	if (count != 1 || (output_count != 1 && output_count != 2) ||
-		!inputs[0].content_bounded)
+	if (count != 1 || (output_count != 1 && output_count != 2))
+		return sp_fail(diag, "invalid JSON view ports");
+	if ((!inputs[0].content_bounded || sp_plan_input_buffered(0)) &&
+		!sp_plan_buffered_output(0))
 		return sp_fail(diag,
 		               "JSON view requires a finite document bound");
 	*memory = {};
@@ -406,7 +420,8 @@ static sp_status plan_json_view(sp_settings settings, const char *const *,
 			               "JSON cursor state exceeds limits");
 		outputs[1] = {true, 0, false, 0};
 	}
-	outputs[0] = {true, sp_json_view_size(), true, inputs[0].content_bytes};
+	outputs[0] = {true, sp_json_view_size(), inputs[0].content_bounded,
+		inputs[0].content_bytes};
 	return SP_OK;
 }
 
@@ -415,16 +430,24 @@ static sp_status plan_json_scalar(sp_settings settings, const char *const *,
 	const char *const *out_types, sp_value_bound *outputs,
 	size_t output_count, sp_action_memory *memory, sp_diagnostic *diag)
 {
-	if (count != 1 || output_count != 1 || !inputs[0].content_bounded)
-		return sp_fail(diag,
-		               "JSON scalar requires a finite document bound");
+	if (count != 1 || output_count != 1)
+		return sp_fail(diag, "invalid JSON scalar ports");
 	*memory = {};
 	if (settings.size == SIZE_MAX ||
 		!sp_memory_required(settings.size + 1, 1,
 			&memory->persistent_bytes))
 		return sp_fail(diag, "JSON scalar state exceeds limits");
-	outputs[0] = {true, !strcmp(out_types[0], "text") ?
-		inputs[0].content_bytes : 0, false, 0};
+	size_t bytes = 0;
+	if (!strcmp(out_types[0], "text")) {
+		bytes = inputs[0].content_bytes;
+		if (!inputs[0].content_bounded || sp_plan_input_buffered(0)) {
+			bytes = sp_plan_buffered_output(0);
+			if (!bytes)
+				return sp_fail(diag, "JSON text scalar "
+					"requires a finite document bound");
+		}
+	}
+	outputs[0] = {true, bytes};
 	return SP_OK;
 }
 
@@ -436,19 +459,27 @@ static sp_status plan_json_serialize(sp_settings settings, const char *const *,
 	size_t limit = 0;
 	bool present = false;
 	if (count != 1 || output_count != 1 ||
-		!serialize_limit(settings, &limit, &present) ||
-		(!present && !inputs[0].content_bounded))
+		!serialize_limit(settings, &limit, &present))
 		return sp_fail(diag,
 		               "JSON serialization requires a finite bound");
+	*memory = {};
+	if (!sp_memory_required(sizeof(size_t), 1, &memory->persistent_bytes))
+		return sp_fail(diag, "JSON serialization state exceeds limits");
+	if (!present &&
+		(!inputs[0].content_bounded || sp_plan_input_buffered(0))) {
+		limit = sp_plan_buffered_output(0);
+		if (!limit)
+			return sp_fail(diag,
+				"JSON serialization requires a finite bound");
+		outputs[0] = {true, limit};
+		return SP_OK;
+	}
 	/* A value uses at most 32 output bytes beyond escaped string bytes.
 	 * An escaped input byte uses at most six output bytes. The content
 	 * bound counts both source bytes and immutable document values.
 	 */
 	if (!present && inputs[0].content_bytes > (SIZE_MAX - 32u) / 32u)
 		return sp_fail(diag, "JSON serialization bound exceeds limits");
-	*memory = {};
-	if (!sp_memory_required(sizeof(size_t), 1, &memory->persistent_bytes))
-		return sp_fail(diag, "JSON serialization state exceeds limits");
 	outputs[0] = {true,
 	              present ? limit : inputs[0].content_bytes * 32u + 32u,
 	              false, 0};

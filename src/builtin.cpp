@@ -368,6 +368,10 @@ static sp_status cast(void *state, uint64_t, const sp_value *const *in, size_t,
 	const char *to = static_cast<const char *>(state);
 	const char *from = sp_value_type(in[0]);
 	bool fixed = sp_memory_has_class(0);
+	if (sp_output_is_buffered(0)) {
+		sp_value *value = sp_buffer_cast_class(in[0], to, 0, diag);
+		return sp_emit_owned(emit, context, 0, value);
+	}
 	if (!strcmp(from, to)) {
 		if (!fixed)
 			return forward(emit, context, 0, in[0]);
@@ -408,10 +412,14 @@ static bool cast_scalar_type(const char *type)
 		!strcmp(type, "u64") || !strcmp(type, "f64");
 }
 
+static bool cast_buffer_type(const char *type)
+{
+	return !strcmp(type, "text") || !strcmp(type, "octets");
+}
+
 static bool cast_byte_type(const char *type)
 {
-	return !strcmp(type, "text") || !strcmp(type, "octets") ||
-		!strcmp(type, "bits");
+	return cast_buffer_type(type) || !strcmp(type, "bits");
 }
 
 sp_status sp_builtin_cast_plan(sp_settings, const char *const *input_types,
@@ -435,6 +443,10 @@ sp_status sp_builtin_cast_plan(sp_settings, const char *const *input_types,
 		(cast_scalar_type(from) || !strcmp(from, "json"))) {
 		/* yyjson formats an IEEE double in at most 64 bytes. */
 		outputs[0] = {true, 64};
+	} else if (cast_buffer_type(to) && cast_buffer_type(from) &&
+		(!inputs[0].bounded || sp_plan_input_buffered(0))) {
+		size_t capacity = sp_plan_buffered_output(0);
+		outputs[0] = {capacity != 0, capacity};
 	} else if (cast_byte_type(to) && cast_byte_type(from) &&
 		inputs[0].bounded &&
 		(strcmp(to, "bits") || strcmp(from, "octets") ||

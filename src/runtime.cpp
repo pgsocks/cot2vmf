@@ -139,6 +139,11 @@ size_t sp_flow_memory_bytes(const sp_flow *flow)
 	return flow ? sp_graph_memory_bytes(flow->graph) : 0;
 }
 
+size_t sp_flow_buffer_pool_bytes(const sp_flow *flow)
+{
+	return flow ? sp_graph_buffer_pool_bytes(flow->graph) : 0;
+}
+
 sp_status sp_flow_open(sp_flow *flow, sp_diagnostic *diag)
 {
 	return flow ? sp_graph_open(flow->graph, diag)

@@ -958,7 +958,7 @@ sp_status sp_project_build(const sp_registry *registry, yyjson_val *root,
 	sp_project **out, sp_diagnostic *diag)
 {
 	static const char *const keys[] = {"format", "entry", "records",
-		"pipelines", "event_queue_capacity"};
+		"pipelines", "event_queue_capacity", "buffer_pool_bytes"};
 	static const char *const entry_keys[] = {"name", "nodes"};
 	*out = nullptr;
 	yyjson_val *format = yyjson_obj_get(root, "format");
@@ -968,6 +968,8 @@ sp_status sp_project_build(const sp_registry *registry, yyjson_val *root,
 			!yyjson_equals_str(format, "stream-pipeline/2")))
 		return sp_fail(diag,
 			"expected a stream-pipeline/2 or /3 document");
+	if (!fixed_lists && yyjson_obj_get(root, "buffer_pool_bytes"))
+		return sp_fail(diag, "buffer_pool_bytes requires a v3 project");
 	yyjson_val *entry = yyjson_obj_get(root, "entry");
 	const char *name = text(entry, "name");
 	yyjson_val *nodes = yyjson_obj_get(entry, "nodes");

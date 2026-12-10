@@ -856,7 +856,142 @@ TEST(Events, ReleasesAValueEmittedByAFailedInvocation)
 struct TemporaryFile {
 	char path[sizeof("/tmp/sp-file.XXXXXX")] = "/tmp/sp-file.XXXXXX";
 	~TemporaryFile() { unlink(path); }
+
+	void populate(const string &contents)
+	{
+		int fd = mkstemp(path);
+		ASSERT_GE(fd, 0);
+		ASSERT_EQ(0, close(fd));
+		sp_diagnostic diag = {};
+		ASSERT_EQ(SP_OK, sp_write_file(path, contents.data(),
+			contents.size(), &diag)) << diag.text;
+	}
 };
+
+static string buffered_file(const char *id, const char *path)
+{
+	return string(R"({"action":"file.read","id":")") + id +
+		R"(","settings":{"path":")" + path + R"("}})";
+}
+
+static string buffer_project(size_t capacity, const string &nodes)
+{
+	return R"({"format":"stream-pipeline/3","records":{},"pipelines":{},)"
+		R"("event_queue_capacity":4,"buffer_pool_bytes":)" +
+		std::to_string(capacity) +
+		R"(,"entry":{"name":"main","nodes":[)" + nodes + "]}}";
+}
+
+TEST(Events, CancelReleasesTheUnfinishedSharedBuffer)
+{
+	TemporaryFile file;
+	const string contents(256u * 1024u, 'a');
+	file.populate(contents);
+	Graph run;
+	string flow = buffer_project(contents.size(), buffered_file("source",
+		file.path) + R"(,{"id":"probe","action":"test.probe","inputs":{
+		"in":{"node":"source","output":"data"}}})");
+	ASSERT_EQ(SP_OK, run.compile(flow.c_str())) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	size_t baseline = sp_graph_live_allocations(run.graph);
+	sp_pump_event event = {};
+	ASSERT_EQ(SP_PUMP_IDLE, sp_graph_pump(run.graph, nullptr, nullptr,
+		nullptr, &event, &run.diag)) << run.diag.text;
+	EXPECT_EQ(0u, event.id);
+	EXPECT_TRUE(samples.empty());
+	auto stop = [](void *) { return true; };
+	ASSERT_EQ(SP_PUMP_CANCELLED, sp_graph_pump(run.graph, stop, nullptr,
+		nullptr, &event, &run.diag));
+	EXPECT_EQ(baseline, sp_graph_live_allocations(run.graph));
+	EXPECT_TRUE(samples.empty());
+}
+
+TEST(Events, PreviousRootRetainingBufferedBytesDelaysTheNextRoot)
+{
+	TemporaryFile first, second;
+	first.populate("first");
+	second.populate("later");
+	Graph run;
+	string flow = buffer_project(5, buffered_file("a", first.path) +
+		"," + buffered_file("b", second.path) + R"(,
+		{"id":"merge","action":"core.fallback",
+		 "settings":{"type":"octets"},"inputs":{
+		 "item.0":{"node":"a","output":"data"},
+		 "item.1":{"node":"b","output":"data"}}},
+		{"id":"probe","action":"test.probe","inputs":{
+		 "in":{"node":"merge","output":"value"}}})");
+	ASSERT_EQ(SP_OK, run.compile(flow.c_str())) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	sp_pump_event event = {};
+	string error;
+	auto report = [](void *context, const sp_outcome *outcome) {
+		if (!strcmp(outcome->status, "error"))
+			*static_cast<string *>(context) = string(outcome->node)
+				+ " " + outcome->diagnostic;
+	};
+	auto pump = [&]() {
+		return sp_graph_pump(run.graph, nullptr, report, &error,
+			&event, &run.diag);
+	};
+	ASSERT_EQ(SP_PUMP_EVENT, pump()) << run.diag.text;
+	ASSERT_FALSE(event.failed) << error;
+	ASSERT_EQ(1u, samples.size());
+	EXPECT_EQ("first", text(samples[0].value));
+	for (int i = 0; i < 3; ++i) {
+		EXPECT_EQ(SP_PUMP_IDLE, pump());
+		EXPECT_EQ(0u, event.id);
+		EXPECT_EQ(1u, samples.size());
+	}
+	clear_samples();
+	ASSERT_EQ(SP_PUMP_EVENT, pump()) << run.diag.text;
+	ASSERT_FALSE(event.failed) << error;
+	EXPECT_EQ(2u, event.id);
+	ASSERT_EQ(1u, samples.size());
+	EXPECT_EQ("later", text(samples[0].value));
+	EXPECT_EQ(SP_PUMP_END, pump());
+}
+
+TEST(Events, SharedBufferRecoversForNextSourceAfterOversizeInput)
+{
+	TemporaryFile first, second;
+	const size_t budget = 128u * 1024u;
+	first.populate(string(budget + 1u, 'a'));
+	const string contents(budget, 'b');
+	second.populate(contents);
+	Graph run;
+	string flow = buffer_project(budget, buffered_file("large", first.path)
+		+ "," + buffered_file("fits", second.path) +
+		R"(,{"id":"probe","action":"test.probe","inputs":{
+		"in":{"node":"fits","output":"data"}}})");
+	ASSERT_EQ(SP_OK, run.compile(flow.c_str())) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	string error;
+	auto report = [](void *context, const sp_outcome *outcome) {
+		if (!strcmp(outcome->status, "error")) {
+			EXPECT_STREQ("large", outcome->node);
+			*static_cast<string *>(context) = outcome->diagnostic;
+		}
+	};
+	vector<bool> failures;
+	sp_pump_status status = SP_PUMP_IDLE;
+	for (size_t i = 0; i < 64 && status != SP_PUMP_END; ++i) {
+		sp_pump_event event = {};
+		status = sp_graph_pump(run.graph, nullptr, report, &error,
+			&event, &run.diag);
+		if (status == SP_PUMP_EVENT) {
+			EXPECT_EQ(failures.size() + 1u, event.id);
+			failures.push_back(event.failed);
+		} else {
+			ASSERT_TRUE(status == SP_PUMP_END ||
+				status == SP_PUMP_IDLE) << run.diag.text;
+		}
+	}
+	ASSERT_EQ(SP_PUMP_END, status);
+	EXPECT_EQ((vector<bool>{true, false}), failures);
+	EXPECT_NE(string::npos, error.find("buffer"));
+	ASSERT_EQ(1u, samples.size());
+	EXPECT_EQ(contents, text(samples[0].value));
+}
 
 TEST(Events, StagesTheFileSourceAtOpen)
 {

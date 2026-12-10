@@ -115,6 +115,7 @@ sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
 size_t sp_graph_live_allocations(const sp_graph *graph);
 void sp_graph_destroy(sp_graph *graph);
 size_t sp_graph_memory_bytes(const sp_graph *graph);
+size_t sp_graph_buffer_pool_bytes(const sp_graph *graph);
 sp_status sp_graph_open(sp_graph *graph, sp_diagnostic *diag);
 sp_pump_status sp_graph_pump(sp_graph *graph, sp_stopping stop,
 	sp_report report, void *user, sp_pump_event *event,

@@ -612,12 +612,29 @@ test("stream JSON array items through the saved event queue", async ({page}) => 
 			.selectOption(JSON.stringify(ref(node, output)));
 		await click("Event queue");
 		await expect(config.getByLabel("Event queue capacity")).toHaveValue("2");
+		const budget = config.getByLabel("Shared buffer capacity (bytes)", {exact: true});
+		await expect(budget).toHaveValue("8388608");
+		await budget.fill("0");
+		await expect(budget).toHaveAttribute("aria-invalid", "true");
+		await budget.fill("16384");
 		await click("JSON Array Items");
 		await bind("parse", "value");
 		await click("Serialize JSON");
 		await bind("array-items-1", "value");
+		await click("Validate");
+		await expect(page.getByRole("status")).toHaveText("Valid flow");
+		const memory = page.locator("#memory-estimate");
+		await expect(memory).not.toContainText("bytes of shared buffer");
+		await click("Configure file");
+		await config.getByLabel("max_bytes", {exact: true}).fill("");
 		await click("Save flow");
 		await expect(page.getByRole("status")).toHaveText("Flow saved");
+		await expect(memory).toContainText("including 16,384 bytes of shared buffer");
+		const saved = JSON.parse(await fs.readFile(flowFile, "utf8"));
+		expect(saved.buffer_pool_bytes).toBe(16384);
+		await page.reload();
+		await click("Event queue");
+		await expect(budget).toHaveValue("16384");
 		await click("Start saved flow");
 		const rows = page.locator("#outcomes tr").filter({
 			has: page.getByRole("cell", {name: "serialize-1 main", exact: true}),

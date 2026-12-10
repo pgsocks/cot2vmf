@@ -108,6 +108,9 @@ sp_status sp_flow_compile(sp_runtime *runtime, const char *json, size_t size,
  * NULL returns zero.
  */
 size_t sp_flow_memory_bytes(const sp_flow *flow);
+/* Shared text and octet budget included in the total above. Zero when the
+ * flow does not use buffered outputs or flow is NULL. */
+size_t sp_flow_buffer_pool_bytes(const sp_flow *flow);
 
 /* Open resources and stage any one-shot file input. Destroy the flow after
  * an open failure. A successful open permits pump or run.

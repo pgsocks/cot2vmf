@@ -1,9 +1,37 @@
 #include "plugin_support.h"
+#include "buffer_plan.h"
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static thread_local sp_buffer_plan *active_plan;
+
+sp_buffer_plan *sp_use_buffer_plan(sp_buffer_plan *plan)
+{
+	sp_buffer_plan *previous = active_plan;
+	active_plan = plan;
+	return previous;
+}
+
+bool sp_plan_input_buffered(size_t port)
+{
+	return active_plan && port < 64 &&
+		(active_plan->inputs & (UINT64_C(1) << port));
+}
+
+size_t sp_plan_buffered_output(size_t port)
+{
+	if (!active_plan || !active_plan->capacity)
+		return 0;
+	if (port >= active_plan->output_count || port >= 64) {
+		active_plan->invalid = true;
+		return 0;
+	}
+	active_plan->outputs |= UINT64_C(1) << port;
+	return active_plan->capacity;
+}
 
 bool sp_copy_span(const sp_value *value, void *buffer, size_t capacity,
 	size_t *size)

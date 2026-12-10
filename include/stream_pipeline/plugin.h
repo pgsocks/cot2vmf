@@ -223,6 +223,48 @@ typedef struct sp_diagnostic {
 	char text[256];
 } sp_diagnostic;
 
+/* Build one contiguous text or octets value using the flow's shared byte
+ * budget. The builder and finished value use one slot from class_index,
+ * sized with sp_buffer_value_allocation_size(). Build from the opted-in
+ * action's event invocation or producer poll. A builder may survive
+ * between polls of the same action. Abort it on reset or destruction.
+ */
+typedef struct sp_buffer_builder sp_buffer_builder;
+size_t sp_buffer_value_allocation_size(void);
+/* Returns SP_IDLE if another action is building a value or a previous root
+ * still owns shared bytes. On SP_OK the caller owns *out. A single action
+ * may have one unfinished builder. */
+sp_status sp_buffer_begin(const char *type, size_t class_index,
+	sp_buffer_builder **out, sp_diagnostic *diag);
+/* Reserve an exact writable capacity before consuming input, then commit
+ * the number of bytes actually written (possibly zero). Only one reserve
+ * may be outstanding. The returned pointer expires upon commit or abort.
+ * Invalid UTF-8 and capacity exhaustion are event errors. Abort after error.
+ */
+sp_status sp_buffer_reserve(sp_buffer_builder *builder, size_t bytes,
+	uint8_t **out, sp_diagnostic *diag);
+/* For input whose remaining size is unknown, grant up to maximum bytes.
+ * On success commit at most *capacity. If requesting bytes returns zero
+ * capacity, a source that sees EOF commits zero and finishes. If it sees
+ * another byte, it aborts and fails the oversized event. */
+sp_status sp_buffer_reserve_up_to(sp_buffer_builder *builder, size_t maximum,
+	uint8_t **out, size_t *capacity, sp_diagnostic *diag);
+sp_status sp_buffer_commit(sp_buffer_builder *builder, size_t used,
+	sp_diagnostic *diag);
+/* On success finish consumes the builder and returns one owned value.
+ * On failure the caller still owns the builder. */
+sp_status sp_buffer_finish(sp_buffer_builder *builder, sp_value **out,
+	sp_diagnostic *diag);
+void sp_buffer_abort(sp_buffer_builder *builder);
+bool sp_value_is_buffered(const sp_value *value);
+/* One-shot copy for an already available span. Cast reuses immutable
+ * buffered storage, or copies ordinary byte values to the shared buffer.
+ * Return one owned value or NULL with a diagnostic. */
+sp_value *sp_buffer_copy_bytes(const char *type, const void *data, size_t size,
+	size_t class_index, sp_diagnostic *diag);
+sp_value *sp_buffer_cast_class(const sp_value *input, const char *type,
+	size_t class_index, sp_diagnostic *diag);
+
 /* Decode a complete nested literal using the host's concrete types. The
  * reader and its context expire when the enclosing parse_literal returns.
  * decode borrows type and json and returns one owned value or NULL.
@@ -511,6 +553,20 @@ typedef struct sp_value_bound {
 	bool content_bounded;
 	size_t content_bytes;
 } sp_value_bound;
+
+/* Use these functions inside a v5 memory plan. A buffered text or octets
+ * output shares one byte budget with other live values in this flow.
+ * Declare the output and use the returned capacity as its maximum size.
+ * A JSON view may propagate the buffered policy to downstream plans while
+ * retaining its normal finite descriptor and logical content bounds.
+ * Calling these functions outside a plan returns false or zero.
+ */
+bool sp_plan_input_buffered(size_t port);
+size_t sp_plan_buffered_output(size_t port);
+/* During an action callback, test whether this text or octets output was
+ * planned to use the shared buffer. Returns false outside such a callback.
+ */
+bool sp_output_is_buffered(size_t port);
 
 /* Plan memory without external I/O or side effects. Types and bounds are
  * borrowed for the call. Write one bound per resolved output and the

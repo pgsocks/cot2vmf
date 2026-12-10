@@ -1,4 +1,5 @@
 #include "memory.h"
+#include "buffer_plan.h"
 #include "json_value.h"
 #include "record.h"
 #include "vmf_plugin.h"
@@ -77,6 +78,7 @@ struct node {
 	const node *last_consumer[SP_PORT_LIMIT];
 	bool terminal_output[SP_PORT_LIMIT];
 	sp_value_bound output_bounds[SP_PORT_LIMIT];
+	uint64_t buffered_outputs;
 	bool inline_output[SP_PORT_LIMIT];
 	size_t inline_size[SP_PORT_LIMIT];
 	sp_action_memory planned_memory;
@@ -141,6 +143,7 @@ struct sp_graph {
 	size_t event_capacity;
 	sp_memory_pool *memory;
 	size_t memory_bytes;
+	size_t buffer_capacity;
 	size_t free_event;
 	producer_context *producers;
 	size_t producer_count;
@@ -901,9 +904,12 @@ static bool within_output_bound(
 		       sp_get_count(value) <= bound->bytes / sizeof(sp_value *);
 	if (!strcmp(card->types[port], "json")) {
 		size_t content = 0;
-		if (!bound->content_bounded ||
-			!sp_json_content_bound(value, &content) ||
-			content > bound->content_bytes)
+		if (!sp_json_content_bound(value, &content))
+			return false;
+		if (bound->content_bounded && content > bound->content_bytes)
+			return false;
+		if (!bound->content_bounded &&
+			!(card->buffered_outputs & (UINT64_C(1) << port)))
 			return false;
 	}
 	if (card->inline_output[port]) {
@@ -1198,6 +1204,31 @@ static sp_value_bound input_bound(const sp_graph *graph, const binding *bind)
 	return {};
 }
 
+static bool buffered_input(const binding *bind)
+{
+	const node *source = bind->producer;
+	if (!source)
+		return false;
+	size_t port = bind->upstream - source->out;
+	return source->buffered_outputs & (UINT64_C(1) << port);
+}
+
+static bool byte_type(const char *type)
+{
+	return !strcmp(type, "text") || !strcmp(type, "octets");
+}
+
+static uint64_t buffered_byte_outputs(const node *card)
+{
+	uint64_t outputs = 0;
+	if (!card->buffered_outputs)
+		return 0;
+	for (size_t j = 0; j < card->action->output_count; ++j)
+		if (byte_type(card->types[j]))
+			outputs |= UINT64_C(1) << j;
+	return outputs & card->buffered_outputs;
+}
+
 static void plan_forwarded_bounds(const sp_graph *graph, node *card)
 {
 	const char *name = card->action->name;
@@ -1215,12 +1246,14 @@ static void plan_forwarded_bounds(const sp_graph *graph, node *card)
 	if (first >= card->input_count)
 		return;
 	sp_value_bound output = {true, 0, true, 0};
+	bool buffered = false;
 	for (size_t i = first; i < card->input_count; ++i) {
 		const binding *input = card->in + i;
 		if (!input->producer && !input->variable &&
 		    !input->literal.value)
 			continue;
 		sp_value_bound bound = input_bound(graph, input);
+		buffered |= buffered_input(input);
 		if (!bound.bounded) {
 			output = {};
 			break;
@@ -1234,8 +1267,11 @@ static void plan_forwarded_bounds(const sp_graph *graph, node *card)
 		if (strcmp(name, "core.fallback"))
 			break;
 	}
-	for (size_t i = 0; i < card->action->output_count; ++i)
+	for (size_t i = 0; i < card->action->output_count; ++i) {
 		card->output_bounds[i] = output;
+		if (buffered)
+			card->buffered_outputs |= UINT64_C(1) << i;
+	}
 }
 
 static void plan_fixed_array(node *card)
@@ -1305,7 +1341,8 @@ static bool deferred_binding(const binding *bind, size_t depth)
 	return false;
 }
 
-static sp_status plan_graph_memory(sp_graph *graph, sp_diagnostic *diag)
+static sp_status plan_graph_memory(sp_graph *graph, size_t buffer_capacity,
+	sp_diagnostic *diag)
 {
 	for (size_t i = 0; i < graph->count; ++i) {
 		node *card = graph->order[i];
@@ -1319,8 +1356,13 @@ static sp_status plan_graph_memory(sp_graph *graph, sp_diagnostic *diag)
 		const char *input_types[SP_PORT_LIMIT];
 		sp_value_bound inputs[SP_PORT_LIMIT] = {};
 		const char *output_types[SP_PORT_LIMIT];
+		sp_buffer_plan buffer_plan = {};
+		buffer_plan.capacity = buffer_capacity;
+		buffer_plan.output_count = card->action->output_count;
 		for (size_t j = 0; j < card->input_count; ++j) {
 			const binding *input = card->in + j;
+			if (buffered_input(input))
+				buffer_plan.inputs |= UINT64_C(1) << j;
 			input_types[j] = input->type;
 			if (input->producer) {
 				size_t port =
@@ -1337,21 +1379,31 @@ static sp_status plan_graph_memory(sp_graph *graph, sp_diagnostic *diag)
 		}
 		for (size_t j = 0; j < card->action->output_count; ++j)
 			output_types[j] = card->types[j];
+		if (card->input_count == 1 && !inputs[0].bounded &&
+			!strcmp(card->action->name, "core.cast") &&
+			deferred_binding(card->in, 0))
+			buffer_plan.capacity = 0;
 		size_t size = 2;
 		char *settings = card->settings ?
 			yyjson_val_write(card->settings, 0, &size) : nullptr;
 		if (card->settings && !settings)
 			return sp_fail(diag, "could not copy settings");
 		sp_diagnostic detail = {};
+		sp_buffer_plan *previous = sp_use_buffer_plan(&buffer_plan);
 		sp_status status = plan({settings ? settings : "{}", size},
 			input_types, inputs, card->input_count, output_types,
 			card->output_bounds, card->action->output_count,
 			&card->planned_memory, &detail);
+		sp_use_buffer_plan(previous);
 		free(settings);
 		if (status != SP_OK)
 			return sp_fail(diag, "%s: %s", card->id,
 			               *detail.text ? detail.text
 			                            : "memory planning failed");
+		card->buffered_outputs = buffer_plan.outputs;
+		if (buffer_plan.invalid)
+			return sp_fail(diag, "%s: invalid buffered output port",
+				card->id);
 		if (card->action->name &&
 			!strcmp(card->action->name, "core.cast") &&
 			card->action->output_count == 1 &&
@@ -1367,6 +1419,15 @@ static sp_status plan_graph_memory(sp_graph *graph, sp_diagnostic *diag)
 			continue;
 		}
 		for (size_t j = 0; j < card->action->output_count; ++j) {
+			if ((card->buffered_outputs & (UINT64_C(1) << j)) &&
+				(!buffer_capacity ||
+				 (card->action->flags & SP_STARTUP) ||
+				 (!byte_type(card->types[j]) &&
+				  strcmp(card->types[j], "json"))))
+				return sp_fail(diag, "%s.%s: buffered output "
+					"requires an event-scoped text, octets "
+					"or JSON port in a v3 project",
+					card->id, card->action->outputs[j].name);
 			if (!card->output_bounds[j].bounded)
 				return sp_fail(diag,
 				               "%s.%s: output type %s "
@@ -1420,6 +1481,7 @@ static bool memory_type_known(const sp_graph *graph, const char *type,
 }
 
 struct flow_budget {
+	bool buffered;
 	size_t resident;
 	size_t scratch;
 	size_t queued;
@@ -1591,6 +1653,11 @@ static bool class_allocation_size(const node *card,
 		!card->output_bounds[output].bounded ||
 		card->output_bounds[output].bytes == SIZE_MAX)
 		return false;
+	if ((card->buffered_outputs & (UINT64_C(1) << output)) &&
+		byte_type(card->types[output])) {
+		*size = sp_buffer_value_allocation_size();
+		return true;
+	}
 	*size = sp_value_allocation_size(card->output_bounds[output].bytes + 1);
 	return *size != 0;
 }
@@ -1881,6 +1948,7 @@ static sp_status budget_graph(const sp_graph *graph, flow_budget *budget,
 	 * domains' active tuples are counted even while execution moves on.
 	 */
 	for (size_t i = 0; i < graph->count; ++i) {
+		budget->buffered |= buffered_byte_outputs(graph->nodes + i) != 0;
 		if (budget_card(graph, graph->nodes + i, budget, diag) != SP_OK)
 			return SP_ERROR;
 	}
@@ -1924,6 +1992,8 @@ static void initialize_accounts(const sp_graph *graph, sp_memory_pool *pool)
 		if (card->account_index) {
 			card->account = sp_memory_account_at(pool,
 				card->account_index - 1, card->account_limit);
+			sp_memory_account_allow_buffer(card->account,
+				buffered_byte_outputs(card));
 			if (card->planned_array || card->planned_join ||
 				card->planned_record || card->planned_length ||
 				sp_registry_class_allocations(
@@ -2138,8 +2208,11 @@ static sp_status reserve_flow_memory(sp_graph *graph, sp_diagnostic *diag)
 		free(layouts);
 		return sp_fail(diag, "invalid memory class layout");
 	}
-	graph->memory = sp_memory_pool_create_classes(
-	        bytes, budget.account_count, layouts, budget.class_count);
+	if (!budget.buffered)
+		graph->buffer_capacity = 0;
+	graph->memory = sp_memory_pool_create_classes(bytes,
+		budget.account_count, layouts, budget.class_count,
+		graph->buffer_capacity);
 	free(layouts);
 	if (graph->memory) {
 		graph->memory_bytes = sp_memory_pool_reserved(graph->memory);
@@ -2165,6 +2238,11 @@ static sp_status reserve_flow_memory(sp_graph *graph, sp_diagnostic *diag)
 size_t sp_graph_memory_bytes(const sp_graph *graph)
 {
 	return graph->memory_bytes;
+}
+
+size_t sp_graph_buffer_pool_bytes(const sp_graph *graph)
+{
+	return graph->buffer_capacity;
 }
 
 size_t sp_graph_live_allocations(const sp_graph *graph)
@@ -2235,6 +2313,19 @@ sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
 		graph->event_capacity = static_cast<size_t>(count);
 	}
 	const char *format = sp_string(yyjson_obj_get(root, "format"));
+	if (format && !strcmp(format, "stream-pipeline/3")) {
+		graph->buffer_capacity = 8u * 1024u * 1024u;
+		yyjson_val *limit = yyjson_obj_get(root, "buffer_pool_bytes");
+		if (limit) {
+			uint64_t bytes = yyjson_get_uint(limit);
+			if (!yyjson_is_uint(limit) || !bytes ||
+				bytes > SIZE_MAX) {
+				sp_graph_destroy(graph);
+				return sp_fail(diag, "invalid buffer_pool_bytes");
+			}
+			graph->buffer_capacity = static_cast<size_t>(bytes);
+		}
+	}
 	sp_memory_pool *outer = sp_memory_use(nullptr);
 	sp_literal_handlers old_handlers =
 	        sp_literal_use_handlers({sp_vmf_literal_memory_required,
@@ -2261,7 +2352,7 @@ sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
 		}
 	}
 	if (status == SP_OK)
-		status = plan_graph_memory(graph, diag);
+		status = plan_graph_memory(graph, graph->buffer_capacity, diag);
 	if (status == SP_OK && graph->project) {
 		for (size_t i = 0; status == SP_OK &&
 			i < graph->project->pipeline_count; ++i) {
@@ -2270,7 +2361,8 @@ sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
 			for (size_t j = 0; status == SP_OK &&
 				j < pipeline->clause_count; ++j)
 				status = plan_graph_memory(
-					pipeline->clauses[j].graph, diag);
+					pipeline->clauses[j].graph,
+					graph->buffer_capacity, diag);
 		}
 	}
 	if (status == SP_OK)
@@ -2384,6 +2476,7 @@ struct event_context {
 	call_frame *next_frame;
 	producer_context *origin;
 	sp_memory_account *framework_account;
+	sp_memory_pool *pool;
 };
 
 static void activate_producer(
@@ -2477,8 +2570,19 @@ static sp_status dispatch_card(const sp_graph *graph, node *card,
 	case NATIVE_CARD: {
 		sp_memory_account *previous_account =
 			sp_memory_use_account(card->account);
+		sp_memory_account *previous_callback =
+			sp_memory_buffer_callback(card->account);
 		status = card->action->invoke(card->state, event->id, inputs,
 			card->input_count, capture, card, &detail);
+		sp_memory_buffer_callback(previous_callback);
+		/* Only producers may keep an unfinished value across polls. */
+		if (card->buffered_outputs && card->account && card->account ==
+			sp_memory_buffer_writer(event->pool)) {
+			sp_memory_abort_writer(event->pool, card->account);
+			if (status == SP_OK)
+				status = sp_fail(&detail,
+					"action left a buffer unfinished");
+		}
 		sp_memory_use_account(previous_account);
 		break;
 	}
@@ -2889,6 +2993,9 @@ static void clear_production(sp_graph *graph)
 		producer_context *producer = graph->producers + i;
 		discard_events(graph, producer);
 		reset_producer(producer);
+		if (graph->buffer_capacity)
+			sp_memory_abort_writer(graph->memory,
+				producer->card->account);
 	}
 	graph->active_producer = nullptr;
 }
@@ -2918,6 +3025,13 @@ static bool reserve_event(void *context, sp_event_permit *permit)
 {
 	auto *writer = static_cast<writer_state *>(context);
 	sp_graph *graph = writer->graph;
+	/* Drain this event and its descendants before admitting another
+	 * event that can hold shared bytes. Permits expire at poll return.
+	 */
+	if (graph->buffer_capacity && writer->reserved &&
+		(!writer->producer->parent ||
+		 writer->producer->card->buffered_outputs))
+		return false;
 	size_t slot = take_event_slot(graph);
 	if (!slot)
 		return false;
@@ -3018,13 +3132,24 @@ static sp_status poll_producer(sp_graph *graph, producer_context *producer)
 	writer_state state = {graph, producer, 0, false};
 	sp_event_writer writer = {&state, reserve_event, push_event};
 	sp_memory_account *previous = sp_memory_use_account(card->account);
+	sp_memory_account *previous_callback =
+		sp_memory_buffer_callback(card->account);
 	sp_status status = card->producer ? card->producer->poll(card->state,
 		producer->parent_event, !producer->started, producer->inputs,
 		card->input_count, &writer, &detail) :
 		poll_legacy(graph, card, &writer, &detail);
+	sp_memory_buffer_callback(previous_callback);
 	sp_memory_use_account(previous);
 	producer->started = true;
 	release_permits(&state);
+	if (graph->buffer_capacity && card->account &&
+		status != SP_IDLE && card->account ==
+			sp_memory_buffer_writer(graph->memory)) {
+		sp_memory_abort_writer(graph->memory, card->account);
+		if (status != SP_ERROR)
+			status = sp_fail(&detail,
+				"producer left a buffer unfinished");
+	}
 	if (state.rejected || status < SP_OK || status > SP_END ||
 		(status == SP_OK && !producer->head) ||
 		(status == SP_IDLE && producer->head)) {
@@ -3032,6 +3157,8 @@ static sp_status poll_producer(sp_graph *graph, producer_context *producer)
 		status = SP_ERROR;
 	}
 	if (status == SP_ERROR) {
+		if (graph->buffer_capacity)
+			sp_memory_abort_writer(graph->memory, card->account);
 		discard_events(graph, producer);
 		size_t slot = take_event_slot(graph);
 		queued_event *entry = event_slot(graph, slot);
@@ -3072,7 +3199,7 @@ static sp_pump_status dispatch_event(sp_graph *graph,
 	return_event_slot(graph, slot);
 	event_context context = {
 		id, stop, report, user, graph->call_frames, producer,
-		graph->framework_account};
+		graph->framework_account, graph->memory};
 	bool cancelled = dispatch_cards(graph, nullptr, &context) == SP_END;
 	bool failed = !cancelled && terminal_failure(graph);
 	for (size_t i = 0; i < graph->count; ++i)
@@ -3096,6 +3223,10 @@ static bool select_root_producer(sp_graph *graph)
 			graph->source_cursor = 0;
 		if (card->exhausted)
 			continue;
+		sp_memory_account *owner = graph->buffer_capacity ?
+			sp_memory_buffer_writer(graph->memory) : nullptr;
+		if (owner && owner != card->account)
+			continue;
 		producer_context *producer = card->production;
 		poll_producer(graph, producer);
 		if (producer->head) {
@@ -3106,6 +3237,9 @@ static bool select_root_producer(sp_graph *graph)
 			card->exhausted = true;
 			reset_producer(producer);
 		}
+		if (graph->buffer_capacity &&
+			sp_memory_buffer_writer(graph->memory))
+			return false;
 	}
 	return false;
 }
@@ -3142,15 +3276,21 @@ static sp_pump_status pump_turn(sp_graph *graph, sp_stopping stop,
 			graph->active_producer = child;
 			continue;
 		}
-		if (producer->head)
+		if (producer->head) {
+			if (graph->buffer_capacity && !producer->parent &&
+				sp_memory_buffer_draining(graph->memory))
+				return SP_PUMP_IDLE;
 			return dispatch_event(
 				graph, producer, stop, report, user, event);
+		}
 		if (producer->parent && !producer->complete) {
 			if (poll_producer(graph, producer) == SP_IDLE)
 				return SP_PUMP_IDLE;
 			continue;
 		}
 		graph->active_producer = producer->parent;
+		if (graph->buffer_capacity && !producer->parent)
+			sp_memory_buffer_end_root(graph->memory);
 		if (producer->complete) {
 			if (!producer->parent)
 				producer->card->exhausted = true;

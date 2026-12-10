@@ -290,6 +290,7 @@ static int validate_request(
 	sp_status status =
 		sp_flow_compile(web->runtime, text, length, &flow, &diag);
 	size_t memory_bytes = sp_flow_memory_bytes(flow);
+	size_t buffer_bytes = sp_flow_buffer_pool_bytes(flow);
 	sp_flow_destroy(flow);
 	if (status == SP_OK && save)
 		status = sp_write_file(web->path, text, length, &diag);
@@ -304,6 +305,7 @@ static int validate_request(
 	yyjson_mut_obj_add_str(doc, obj, "message",
 		save ? "Flow saved" : "Valid flow");
 	yyjson_mut_obj_add_uint(doc, obj, "memory_bytes", memory_bytes);
+	yyjson_mut_obj_add_uint(doc, obj, "buffer_pool_bytes", buffer_bytes);
 	char *data = yyjson_mut_write(doc, 0, nullptr);
 	yyjson_mut_doc_free(doc);
 	int code = send_json(conn, data ? 200 : 500, data ? data : "{}");

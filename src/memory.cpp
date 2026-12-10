@@ -27,6 +27,7 @@ struct alignas(max_align_t) sp_memory_account {
 	sp_backing_lease *const *leases;
 	size_t lease_count;
 	bool class_only;
+	uint64_t buffered_outputs;
 };
 
 struct alignas(max_align_t) memory_class {
@@ -44,10 +45,18 @@ struct alignas(max_align_t) sp_memory_pool {
 	size_t class_count;
 	size_t arena_size;
 	size_t reserved;
+	uint8_t *buffer;
+	size_t buffer_capacity;
+	size_t buffer_storage;
+	size_t buffered_bytes;
+	sp_buffer_region *regions;
+	sp_buffer_region *writer;
+	bool buffer_draining;
 };
 
 static thread_local sp_memory_pool *current_pool;
 static thread_local sp_memory_account *current_account;
+static thread_local sp_memory_account *buffer_callback;
 static thread_local sp_memory_linear current_linear;
 
 static constexpr size_t alignment = alignof(max_align_t);
@@ -115,7 +124,7 @@ sp_memory_pool *sp_memory_pool_create_accounts(size_t bytes, size_t count)
 }
 
 sp_memory_pool *sp_memory_pool_create_classes(size_t bytes, size_t accounts,
-	const sp_memory_class_layout *classes, size_t count)
+	const sp_memory_class_layout *classes, size_t count, size_t buffer_bytes)
 {
 	bytes &= ~(alignment - 1);
 	if (bytes < sizeof(memory_block) + alignment ||
@@ -128,6 +137,7 @@ sp_memory_pool *sp_memory_pool_create_classes(size_t bytes, size_t accounts,
 	if (count > (SIZE_MAX - total) / sizeof(memory_class))
 		return nullptr;
 	total += count * sizeof(memory_class);
+	size_t buffer_storage = buffer_bytes;
 	for (size_t i = 0; i < count; ++i) {
 		size_t capacity = aligned_size(classes[i].size);
 		if (classes[i].account_index >= accounts || !capacity ||
@@ -137,7 +147,18 @@ sp_memory_pool *sp_memory_pool_create_classes(size_t bytes, size_t accounts,
 		if (classes[i].count > (SIZE_MAX - total) / stride)
 			return nullptr;
 		total += classes[i].count * stride;
+		/* Text spans require a trailing NUL outside their byte length.
+		 * Each simultaneous builder requires a class slot. */
+		if (buffer_bytes &&
+		    classes[i].size >= sp_buffer_value_allocation_size()) {
+			if (classes[i].count > SIZE_MAX - buffer_storage)
+				return nullptr;
+			buffer_storage += classes[i].count;
+		}
 	}
+	if (buffer_storage > SIZE_MAX - total)
+		return nullptr;
+	total += buffer_storage;
 	auto *pool = static_cast<sp_memory_pool *>(
 		malloc(total));
 	if (!pool)
@@ -151,6 +172,12 @@ sp_memory_pool *sp_memory_pool_create_classes(size_t bytes, size_t accounts,
 	pool->class_count = count;
 	pool->arena_size = bytes;
 	pool->reserved = total;
+	pool->buffer_capacity = buffer_bytes;
+	pool->buffer_storage = buffer_storage;
+	pool->buffered_bytes = 0;
+	pool->regions = nullptr;
+	pool->writer = nullptr;
+	pool->buffer_draining = false;
 	if (accounts_size)
 		memset(pool + 1, 0, accounts_size);
 	auto *first = reinterpret_cast<memory_block *>(
@@ -179,6 +206,8 @@ sp_memory_pool *sp_memory_pool_create_classes(size_t bytes, size_t accounts,
 			next_slot += sizeof(memory_block) + capacity;
 		}
 	}
+	pool->buffer = buffer_bytes ?
+		reinterpret_cast<uint8_t *>(next_slot) : nullptr;
 	return pool;
 }
 
@@ -208,7 +237,7 @@ sp_memory_account *sp_memory_account_at(sp_memory_pool *pool, size_t index,
 	if (!pool || index >= pool->account_count)
 		return nullptr;
 	auto *account = reinterpret_cast<sp_memory_account *>(pool + 1) + index;
-	*account = {pool, limit, 0, nullptr, 0, false};
+	*account = {pool, limit, 0, nullptr, 0, false, 0};
 	return account;
 }
 
@@ -216,6 +245,169 @@ void sp_memory_account_require_classes(sp_memory_account *account)
 {
 	if (account)
 		account->class_only = true;
+}
+
+void sp_memory_account_allow_buffer(sp_memory_account *account,
+	uint64_t buffered_byte_outputs)
+{
+	if (account)
+		account->buffered_outputs = buffered_byte_outputs;
+}
+
+bool sp_output_is_buffered(size_t port)
+{
+	return port < 64 && current_account && current_pool &&
+		current_account->pool == current_pool &&
+		(current_account->buffered_outputs & (UINT64_C(1) << port));
+}
+
+bool sp_memory_buffer_enabled()
+{
+	return current_pool && current_pool->buffer && current_account &&
+		current_account->pool == current_pool &&
+		current_account == buffer_callback &&
+		current_account->buffered_outputs;
+}
+
+sp_memory_account *sp_memory_buffer_callback(sp_memory_account *account)
+{
+	sp_memory_account *previous = buffer_callback;
+	buffer_callback = account;
+	return previous;
+}
+
+void sp_memory_buffer_end_root(sp_memory_pool *pool)
+{
+	if (!pool || !pool->buffer)
+		return;
+	pthread_mutex_lock(&pool->mutex);
+	pool->buffer_draining = pool->regions != nullptr;
+	pthread_mutex_unlock(&pool->mutex);
+}
+
+bool sp_memory_buffer_draining(sp_memory_pool *pool)
+{
+	if (!pool || !pool->buffer)
+		return false;
+	pthread_mutex_lock(&pool->mutex);
+	bool draining = pool->buffer_draining;
+	pthread_mutex_unlock(&pool->mutex);
+	return draining;
+}
+
+bool sp_memory_previous_root_owns_buffer()
+{
+	return sp_memory_buffer_draining(current_pool);
+}
+
+/* Only the flow thread changes the unfinished writer. Published regions
+ * may be released on any thread and share the pool's existing mutex. */
+sp_buffer_region *sp_memory_unfinished_buffer(sp_memory_pool *pool)
+{
+	return pool ? pool->writer : nullptr;
+}
+
+sp_memory_account *sp_memory_buffer_writer(sp_memory_pool *pool)
+{
+	return pool && pool->writer ? pool->writer->account : nullptr;
+}
+
+sp_buffer_region *sp_memory_current_writer()
+{
+	return sp_memory_unfinished_buffer(current_pool);
+}
+
+bool sp_memory_buffer_active(const sp_buffer_region *region)
+{
+	return region && current_pool && current_pool->writer == region &&
+		current_account == region->account &&
+		current_account == buffer_callback;
+}
+
+size_t sp_memory_buffer_capacity(const sp_buffer_region *region)
+{
+	return region->pool->buffer_capacity;
+}
+
+bool sp_memory_buffer_begin(sp_buffer_region *region)
+{
+	if (!sp_memory_buffer_enabled() || current_pool->writer)
+		return false;
+	sp_memory_pool *pool = current_pool;
+	pthread_mutex_lock(&pool->mutex);
+	uint8_t *start = pool->buffer;
+	uint8_t *best = nullptr;
+	size_t largest = 0;
+	sp_buffer_region *before = nullptr;
+	sp_buffer_region *previous = nullptr;
+	for (sp_buffer_region *next = pool->regions;; next = next->next) {
+		uint8_t *end = next ? next->data :
+			pool->buffer + pool->buffer_storage;
+		size_t gap = end - start;
+		if (gap > largest) {
+			largest = gap;
+			best = start;
+			before = previous;
+		}
+		if (!next)
+			break;
+		previous = next;
+		start = next->data + next->size + 1;
+	}
+	if (best) {
+		sp_buffer_region **link = before ? &before->next :
+			&pool->regions;
+		*region = {pool, current_account, before, *link, best, 0};
+		if (region->next)
+			region->next->previous = region;
+		*link = region;
+		pool->writer = region;
+	}
+	pthread_mutex_unlock(&pool->mutex);
+	return best != nullptr;
+}
+
+size_t sp_memory_buffer_room(const sp_buffer_region *region)
+{
+	sp_memory_pool *pool = region->pool;
+	pthread_mutex_lock(&pool->mutex);
+	uint8_t *end = region->next ? region->next->data :
+		pool->buffer + pool->buffer_storage;
+	size_t contiguous = end - (region->data + region->size + 1);
+	size_t budget = pool->buffer_capacity - pool->buffered_bytes;
+	pthread_mutex_unlock(&pool->mutex);
+	return contiguous < budget ? contiguous : budget;
+}
+
+void sp_memory_buffer_commit(sp_buffer_region *region, size_t used)
+{
+	sp_memory_pool *pool = region->pool;
+	pthread_mutex_lock(&pool->mutex);
+	region->size += used;
+	pool->buffered_bytes += used;
+	pthread_mutex_unlock(&pool->mutex);
+}
+
+void sp_memory_buffer_finish(sp_buffer_region *region)
+{
+	region->data[region->size] = 0;
+	region->pool->writer = nullptr;
+}
+
+void sp_memory_buffer_release(sp_buffer_region *region)
+{
+	sp_memory_pool *pool = region->pool;
+	pthread_mutex_lock(&pool->mutex);
+	if (region->previous)
+		region->previous->next = region->next;
+	else
+		pool->regions = region->next;
+	if (region->next)
+		region->next->previous = region->previous;
+	pool->buffered_bytes -= region->size;
+	if (!pool->regions)
+		pool->buffer_draining = false;
+	pthread_mutex_unlock(&pool->mutex);
 }
 
 void sp_memory_account_bind_backing_leases(sp_memory_account *account,

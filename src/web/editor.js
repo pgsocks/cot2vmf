@@ -1513,12 +1513,16 @@ function entryInspector(panel) {
 
 function queueInspector(panel) {
 	panel.append(element("h2", "Event queue"));
-	const input = field(panel, "Event queue capacity", "event_queue_capacity", "u64",
-		flow.event_queue_capacity ?? 1, next => {
+	for (const [name, label, initial] of [
+		["event_queue_capacity", "Event queue capacity", 1],
+		["buffer_pool_bytes", "Shared buffer capacity (bytes)", 8 * 1024 * 1024],
+	]) {
+		const input = field(panel, label, name, "u64", flow[name] ?? initial, next => {
 			if (next === 0) throw Error("Expected a positive capacity");
-			flow.event_queue_capacity = next;
+			flow[name] = next;
 		}, true);
-	input.min = "1";
+		input.min = "1";
+	}
 }
 
 function recordInspector(panel) {
@@ -1950,10 +1954,12 @@ function flowText() {
 	return pretty(flow) + "\n";
 }
 
-function showMemoryEstimate(bytes, snapshot) {
+function showMemoryEstimate(result, snapshot) {
 	if (drafts.size || snapshot !== pretty(flow) + "\n") return;
 	const estimate = byId("memory-estimate");
-	estimate.textContent = `Pipeline memory pool: ${bytes.toLocaleString()} bytes (excludes SDK heap)`;
+	const buffer = result.buffer_pool_bytes;
+	const detail = buffer ? `, including ${buffer.toLocaleString()} bytes of shared buffer` : "";
+	estimate.textContent = `Pipeline memory pool: ${result.memory_bytes.toLocaleString()} bytes${detail} (excludes SDK heap)`;
 	estimate.hidden = false;
 }
 
@@ -2000,13 +2006,13 @@ async function init() {
 		const snapshot = flowText();
 		byId("memory-estimate").hidden = true;
 		const result = await api("validate", "POST", snapshot);
-		showMemoryEstimate(result.memory_bytes, snapshot);
+		showMemoryEstimate(result, snapshot);
 		notice(result.message);
 	});
 	runClick("save", async () => {
 		const snapshot = flowText();
 		const result = await api("flow", "POST", snapshot);
-		showMemoryEstimate(result.memory_bytes, snapshot);
+		showMemoryEstimate(result, snapshot);
 		dirty = drafts.size > 0 || snapshot !== pretty(flow) + "\n";
 		notice(dirty ? "Saved snapshot · unsaved changes" : result.message);
 	});

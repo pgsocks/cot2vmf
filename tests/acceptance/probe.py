@@ -835,6 +835,88 @@ def plugins(runner, root, module):
         assert target.read_text() == "18446744073709551615"
 
 
+def buffered_json(runner, root):
+    source = root / "input.json"
+    target = root / "result"
+    nodes = [
+        card("read", "file.read", {"path": str(source)}),
+        card("text", "core.cast", {"type": "text"}, value=output("read", "data")),
+        card("parse", "json.parse", text=output("text", "value")),
+        card("select", "json.select", {"pointer": "/note"}, value=output("parse", "value")),
+        card("extract", "json.scalar", {"type": "text"}, value=output("select", "value")),
+        card("bytes", "core.cast", {"type": "octets"}, value=output("extract", "value")),
+        card("write", "file.write", {"path": str(target)}, data=output("bytes", "value")),
+    ]
+    path = flow_file(root, nodes, native=True)
+    project = json.loads(path.read_text())
+    for value in ["", "A" * 65525 + "🌍\0Z"]:
+        source.write_text(json.dumps({"note": value}, ensure_ascii=False))
+        project["buffer_pool_bytes"] = source.stat().st_size
+        path.write_text(json.dumps(project))
+        rows = logged(run(runner, "run", path))
+        assert {row["event"] for row in rows} == {1}, rows
+        assert sum(row["node"] == "write" and row["status"] == "ok" for row in rows) == 1
+        assert target.read_bytes() == value.encode()
+
+    def rejects(data, budget):
+        source.write_bytes(data)
+        project["buffer_pool_bytes"] = budget
+        path.write_text(json.dumps(project))
+        target.write_bytes(b"previous")
+        result = subprocess.run([runner, "run", path], cwd=ROOT, text=True,
+                                capture_output=True, timeout=TIMEOUT)
+        assert result.returncode and target.read_bytes() == b"previous", result
+        return logged(result.stdout)
+
+    assert any(row["node"] == "read" and row["status"] == "error"
+               for row in rejects(b"x" * 65, 64))
+    assert any(row["node"] == "text" and row["status"] == "error"
+               for row in rejects(b"malformed\xf0", 128))
+
+    # Joining the original input and extracted text keeps both live.
+    # Their sum exceeds the budget although each value fits on its own.
+    project["entry"]["nodes"] = nodes + [card("both", "core.join", **{
+        "item.0": output("read", "data"), "item.1": output("extract", "value")})]
+    payload = b'{"note":"abcdefgh"}'
+    assert any(row["node"] == "extract" and row["status"] == "error"
+               for row in rejects(payload, len(payload)))
+
+    # Views of JSON array items still publish separate logical events, and
+    # each child releases its serialized output before processing the next.
+    values = ["abc\0" + str(i) for i in range(128)]
+    source.write_text(json.dumps(values))
+    project["buffer_pool_bytes"] = source.stat().st_size
+    project["entry"]["nodes"] = nodes[:3] + [
+        card("items", "json.array-items", value=output("parse", "value")),
+        card("serialize", "json.serialize", value=output("items", "value")),
+        card("bytes", "core.cast", {"type": "octets"}, value=output("serialize", "text")),
+        nodes[-1],
+    ]
+    path.write_text(json.dumps(project))
+    rows = logged(run(runner, "run", path))
+    assert sum(row["node"] == "write" and row["status"] == "ok" for row in rows) == len(values)
+    assert json.loads(target.read_bytes()) == values[-1]
+
+    # A named octets parameter carries no byte bound in its signature.
+    # Both its cast and the JSON parser consuming its result must plan.
+    source.write_text('{"note":"from a named call"}')
+    project["pipelines"] = {"as_text": {
+        "inputs": {"data": {"type": "octets"}}, "result": {"type": "text"},
+        "clauses": [{"nodes": [card("convert", "core.cast", {"type": "text"},
+                                     value={"var": "data"})],
+                     "return": output("convert", "value")}],
+    }}
+    project["entry"]["nodes"] = [
+        nodes[0],
+        card("choose", "core.fallback", {"type": "octets"}, **{"item.0": output("read", "data")}),
+        {"id": "text", "call": "as_text", "inputs": {"data": output("choose", "value")}},
+        *nodes[2:],
+    ]
+    path.write_text(json.dumps(project))
+    run(runner, "run", path)
+    assert target.read_text() == "from a named call"
+
+
 def json_child_events(runner, root):
     source = root / "nested.json"
     source.write_text('[ [10, null], [], [{"sample": 20}] ]')
@@ -1148,6 +1230,7 @@ def run_scenario(scenario, runner, module, encoder, consumer, lattice_events_mod
             "tak-multiple": lambda: tak(runner, root, encoder, protobuf=False, multiple=True),
             "plugins": lambda: plugins(runner, root, module),
             "json-child-events": lambda: json_child_events(runner, root),
+            "buffered-json": lambda: buffered_json(runner, root),
             "runtime": lambda: run(consumer, module),
             "lattice-snapshot": lambda: lattice_snapshot(runner, root, lattice_events_module, server),
             "lattice-components": lambda: lattice_components(runner, root, lattice_events_module, server),
