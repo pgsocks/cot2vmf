@@ -100,9 +100,10 @@ public:
 		const lattice_benchmark_case *benchmark =
 			lattice_benchmark_find(mode_.c_str());
 		const bool oversize = mode_ == "oversize";
+		const bool power = mode_ == "power";
 		const bool snapshot = mode_ == "snapshot" || mode_ == "empty" ||
 		                      mode_ == "components" ||
-		                      mode_ == "unknown" || oversize ||
+		                      mode_ == "unknown" || oversize || power ||
 		                      (benchmark && benchmark->snapshot);
 		const auto remaining = context->deadline() -
 			std::chrono::system_clock::now();
@@ -112,8 +113,10 @@ public:
 		const bool want_shape = custom_components || positions > 1;
 		const bool expected_components =
 			request->components_to_include_size() ==
-				1 + want_location + want_shape &&
+				1 + want_location + want_shape + power &&
 			request->components_to_include(0) == "aliases" &&
+			(!power || request->components_to_include(1) ==
+				"power_state") &&
 			(!want_location ||
 				request->components_to_include(1) == "location") &&
 			(!want_shape ||
@@ -170,6 +173,17 @@ public:
 		if (snapshot) {
 			auto response = make_event(em::EVENT_TYPE_PREEXISTING,
 				"Training fixture", custom_components);
+			if (power) {
+				auto *event = response.mutable_entity_event();
+				auto *entity = event->mutable_entity();
+				auto *component = entity->mutable_power_state();
+				auto *states =
+					component->mutable_source_id_to_state();
+				(*states)["primary"].add_messages("");
+				(*states)["primary"].add_messages("charging");
+				(*states)["reserve"].set_power_status(
+					em::POWER_STATUS_UNKNOWN);
+			}
 			writer->WriteLast(response, grpc::WriteOptions());
 			std::ofstream(directory_ / "snapshot-size")
 				<< response.ByteSizeLong();
@@ -195,10 +209,19 @@ private:
 			? "-" + std::to_string(attempt) : "";
 		std::ofstream(directory_ / ("ready" + suffix))
 			<< attempt << '\n';
-		if (lifecycle && attempt == 8 &&
-			!writer.Write(make_event(em::EVENT_TYPE_UPDATE,
-				"retained-event")))
-			return grpc::Status::CANCELLED;
+		if (lifecycle && attempt == 8) {
+			auto response = make_event(em::EVENT_TYPE_UPDATE,
+				"fixture");
+			if (!writer.Write(response))
+				return grpc::Status::CANCELLED;
+			auto *aliases = response.mutable_entity_event()
+				->mutable_entity()->mutable_aliases();
+			for (int i = 0; i < 2048; ++i)
+				aliases->add_alternate_ids()->set_id(
+					std::to_string(i));
+			if (!writer.Write(response))
+				return grpc::Status::CANCELLED;
+		}
 		const size_t group = workload.messages / (reconnect ? 2u : 1u);
 		const size_t offset = group * (attempt - 1);
 		em::StreamEntityComponentsResponse response;

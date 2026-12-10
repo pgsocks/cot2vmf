@@ -53,6 +53,12 @@ sp_backing *sp_backing_create_class(void *data, void (*destroy)(void *data),
 size_t sp_backing_allocation_size(void);
 size_t sp_backed_object_allocation_size(size_t payload_size);
 sp_backing *sp_backing_retain(sp_backing *backing);
+/* Test whether the caller holds the only reference to this handle. Pass
+ * an owned reference, or NULL (false). A producer that owns the original
+ * backing can poll this after publishing to wait for every view and
+ * delegate to be released. Safe alongside releases on other threads.
+ */
+bool sp_backing_is_unique(const sp_backing *backing);
 void sp_backing_release(sp_backing *backing);
 bool sp_backing_memory_required(size_t count, size_t *required);
 

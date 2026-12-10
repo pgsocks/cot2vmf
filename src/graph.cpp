@@ -715,6 +715,13 @@ static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 				return SP_ERROR;
 		} else {
 			card->action = find_action(registry, name);
+			if (!card->action && name &&
+			    (!strcmp(name, "lattice.field.path") ||
+			     !strcmp(name, "lattice.field.info")))
+				return sp_fail(diag, "%s: %s was removed; use "
+					"the source's message output with a "
+					"typed lattice.get.* accessor or "
+					"lattice.each-item", id, name);
 			if (!card->action || !strcmp(name, "vmf.message-assembly"))
 				return sp_fail(diag, "%s: unknown action %s",
 					id, name ? name : "(missing)");
@@ -1575,6 +1582,34 @@ static sp_status compile_term(sp_graph *graph, sp_diagnostic *diag)
 	return SP_OK;
 }
 
+/* Generic type inference and ordinary port binding can both encounter old
+ * wires. On failure, point the author to the new source port in either case.
+ */
+static void diagnose_retired_output(sp_graph *graph, sp_diagnostic *diag)
+{
+	for (size_t i = 0; i < graph->count; ++i) {
+		node *card = graph->nodes + i;
+		size_t j, count;
+		yyjson_val *key, *binding;
+		yyjson_obj_foreach(card->inputs, j, count, key, binding) {
+			if (!yyjson_equals_str(yyjson_obj_get(binding,
+				    "output"), "event"))
+				continue;
+			node *source = find_node(graph, sp_string(
+				yyjson_obj_get(binding, "node")));
+			if (!source || !source->action->name ||
+			    strcmp(source->action->name,
+				    "lattice.entity.stream"))
+				continue;
+			sp_fail(diag, "%s.%s: %s.event was removed; use "
+				"%s.message with a typed lattice.get.* "
+				"accessor or lattice.each-item", card->id,
+				yyjson_get_str(key), source->id, source->id);
+			return;
+		}
+	}
+}
+
 static sp_status compile_cards(const sp_registry *registry, sp_graph *graph,
 	yyjson_val *nodes, sp_diagnostic *diag)
 {
@@ -1604,10 +1639,14 @@ static sp_status compile_cards(const sp_registry *registry, sp_graph *graph,
 		if (!graph->nodes || !graph->order)
 			return sp_fail(diag, "could not allocate cards");
 	}
-	if (declare_nodes(registry, graph, nodes, diag) != SP_OK ||
-		resolve_signatures(graph, diag) != SP_OK ||
-		bind_nodes(graph, diag) != SP_OK ||
-		order_nodes(graph, diag) != SP_OK ||
+	if (declare_nodes(registry, graph, nodes, diag) != SP_OK)
+		return SP_ERROR;
+	if (resolve_signatures(graph, diag) != SP_OK ||
+	    bind_nodes(graph, diag) != SP_OK) {
+		diagnose_retired_output(graph, diag);
+		return SP_ERROR;
+	}
+	if (order_nodes(graph, diag) != SP_OK ||
 		assign_domains(graph, diag) != SP_OK ||
 		check_source_inputs(graph, diag) != SP_OK)
 		return SP_ERROR;

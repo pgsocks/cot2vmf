@@ -6,7 +6,7 @@
 #include "provider.h"
 #else
 #include "entity_event.h"
-#include "field_event.h"
+#include "message.h"
 #include "event_frame.h"
 #include <dlfcn.h>
 #include <errno.h>
@@ -31,9 +31,7 @@ struct lattice_source {
 	lattice_async_source *async;
 #else
 	lattice_frame_reader frame;
-	lattice_field_walk *walk;
-	bool pending_abort_error;
-	sp_diagnostic abort_error;
+	sp_backing *outstanding;
 	int fd;
 	pid_t child;
 	bool closing;
@@ -249,6 +247,8 @@ static void close_source(lattice_source *source)
 	if (source->closing)
 		return;
 	source->closing = true;
+	sp_backing_release(source->outstanding);
+	source->outstanding = nullptr;
 	lattice_frame_clear(&source->frame);
 	if (source->fd >= 0) {
 		close(source->fd);
@@ -294,7 +294,6 @@ static void destroy_transport(lattice_source *source)
 	if (source->child)
 		while (waitpid(source->child, nullptr, 0) < 0 && errno == EINTR)
 			;
-	lattice_field_walk_destroy(source->walk);
 	free(source->frame.body);
 }
 
@@ -313,16 +312,17 @@ static sp_status emit_event(lattice_source *source, sp_emit emit, void *context,
 		close_source(source);
 		return sp_fail(diag, "invalid Lattice entity event");
 	}
-	source->walk = lattice_field_walk_create(event, true, diag);
+	sp_value *message = lattice_message_root(event, &source->outstanding,
+		diag);
 	lattice_frame_clear(frame);
-	if (!source->walk) {
-		delete event;
+	if (!message) {
 		close_source(source);
 		return SP_ERROR;
 	}
-	(void)emit;
-	(void)context;
-	return SP_IDLE;
+	if (sp_emit_owned(emit, context, 0, message) == SP_OK)
+		return SP_OK;
+	close_source(source);
+	return sp_fail(diag, "could not publish Lattice message");
 }
 
 static sp_status poll_source(void *state, uint64_t, const sp_value *const *,
@@ -331,49 +331,11 @@ static sp_status poll_source(void *state, uint64_t, const sp_value *const *,
 	auto *source = static_cast<lattice_source *>(state);
 	if (source->closing)
 		return reap_subscriber(source) ? SP_END : SP_IDLE;
-	if (source->pending_abort_error) {
-		source->pending_abort_error = false;
-		if (diag)
-			*diag = source->abort_error;
-		close_source(source);
-		return SP_ERROR;
-	}
-	if (source->walk) {
-		sp_value *event = nullptr;
-		sp_status status = SP_IDLE;
-		for (unsigned step = 0; step < 16 && status == SP_IDLE; ++step)
-			status = lattice_field_walk_next(source->walk, &event, diag);
-		if (status == SP_OK) {
-			if (sp_emit_owned(emit, context, 0, event) == SP_OK)
-				return SP_OK;
-			lattice_field_walk_destroy(source->walk);
-			source->walk = nullptr;
-			close_source(source);
-			return sp_fail(diag,
-				"could not publish Lattice field event");
-		}
-		if (status == SP_IDLE)
+	if (source->outstanding) {
+		if (!sp_backing_is_unique(source->outstanding))
 			return SP_IDLE;
-		if (status != SP_END) {
-			if (diag)
-				source->abort_error = *diag;
-			sp_value *abort = nullptr;
-			sp_diagnostic abort_diag = {};
-			if (lattice_field_walk_abort(source->walk, &abort,
-				    &abort_diag) == SP_OK &&
-				sp_emit_owned(emit, context, 0, abort) == SP_OK) {
-				source->pending_abort_error = true;
-				lattice_field_walk_destroy(source->walk);
-				source->walk = nullptr;
-				return SP_OK;
-			}
-		}
-		lattice_field_walk_destroy(source->walk);
-		source->walk = nullptr;
-		if (status == SP_END)
-			return SP_IDLE;
-		close_source(source);
-		return SP_ERROR;
+		sp_backing_release(source->outstanding);
+		source->outstanding = nullptr;
 	}
 	lattice_frame_reader *frame = &source->frame;
 	sp_status status = lattice_frame_read(source->fd, frame, diag);
@@ -390,6 +352,11 @@ static sp_status poll_source(void *state, uint64_t, const sp_value *const *,
 	}
 	close_source(source);
 	return status;
+}
+
+static void reset_source(void *state)
+{
+	close_source(static_cast<lattice_source *>(state));
 }
 #else
 static sp_status open_source(void *state, sp_diagnostic *diag)
@@ -426,7 +393,7 @@ static const sp_setting settings[] = {
 	{"components", "json", 0},
 	{"include_all_components", "bool", 0},
 	{"max_message_bytes", "u64", 1}};
-static const sp_port outputs[] = {{"event", "lattice.field_event", 0}};
+static const sp_port outputs[] = {{"message", "lattice.message", 0}};
 
 static sp_status produce_source(void *state, uint64_t, bool,
 	const sp_value *const *, size_t, sp_event_writer *writer,
@@ -445,13 +412,7 @@ static const sp_producer producer = {
 		outputs, SP_COUNT(outputs), settings, SP_COUNT(settings),
 		SP_SOURCE, prepare_source, open_source, nullptr,
 		destroy_source},
-	produce_source,
-#ifdef SP_LATTICE_ASYNC
-	reset_source
-#else
-	nullptr
-#endif
-};
+	produce_source, reset_source};
 
 static sp_status plan_source(sp_settings settings, const char *const *,
 	const sp_value_bound *, size_t input_count, const char *const *,
@@ -475,21 +436,24 @@ static sp_status plan_source(sp_settings settings, const char *const *,
 	*memory = {};
 	if (!sp_memory_required(persistent, 3, &memory->persistent_bytes))
 		return sp_fail(diag, "Lattice source memory exceeds limits");
-	outputs[0] = {true, lattice_field_event_size()};
+	outputs[0] = {true, lattice_message_size()};
 	return SP_OK;
 }
 
 extern "C" __attribute__((visibility("default"))) sp_status sp_register_v5(
 	const sp_host_v5 *host)
 {
-	if (lattice_field_register(host) != SP_OK)
+	if (lattice_message_register(host) != SP_OK)
 		return SP_ERROR;
 	if (host->add_producer(host->context, &producer) != SP_OK)
 		return SP_ERROR;
+	/* Waiting for the final view bounds both source allocations to one
+	 * live instance regardless of queue capacity.
+	 */
 	static const sp_allocation_class classes[] = {
-		{sp_backing_allocation_size(), 0, 1},
-		{sp_backed_object_allocation_size(lattice_field_event_size()),
-			0, 1},
+		{sp_backing_allocation_size(), 1, 0},
+		{sp_backed_object_allocation_size(lattice_message_size()),
+			1, 0},
 		{sizeof(lattice_source), 1, 0},
 		{SP_ALLOCATION_CLASS_PERSISTENT, 1, 0},
 #ifdef SP_LATTICE_ASYNC
@@ -497,13 +461,13 @@ extern "C" __attribute__((visibility("default"))) sp_status sp_register_v5(
 #else
 		{PATH_MAX + sizeof(subscriber_name), 1, 0}};
 #endif
-	if (host->add_memory_plan(host->context, &producer.action, plan_source) !=
-		SP_OK)
+	const sp_action *action = &producer.action;
+	if (host->add_memory_plan(host->context, action, plan_source) != SP_OK)
 		return SP_ERROR;
-	if (host->add_allocation_classes(host->context, &producer.action,
+	if (host->add_allocation_classes(host->context, action,
 		    classes, SP_COUNT(classes)) != SP_OK)
 		return SP_ERROR;
-	return host->require_class_outputs(host->context, &producer.action) == SP_OK &&
-		host->require_class_allocations(host->context, &producer.action) == SP_OK ?
-		SP_OK : SP_ERROR;
+	if (host->require_class_outputs(host->context, action) != SP_OK)
+		return SP_ERROR;
+	return host->require_class_allocations(host->context, action);
 }

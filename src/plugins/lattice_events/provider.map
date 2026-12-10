@@ -5,7 +5,7 @@
 		lattice_async_poll;
 		lattice_async_cancel;
 		lattice_async_destroy;
-		lattice_field_event_size;
-		lattice_field_register;
+		lattice_message_size;
+		lattice_message_register;
 	local: *;
 };

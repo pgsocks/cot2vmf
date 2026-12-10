@@ -1,6 +1,6 @@
 #include "async_source.h"
 #include "entity_event.h"
-#include "field_event.h"
+#include "message.h"
 #include "plugin_support.h"
 #include "protocol.h"
 
@@ -27,7 +27,7 @@ enum async_phase {
 	READ_READY,
 	READ_PENDING,
 	EVENT_READY,
-	WALK_READY,
+	VIEWS_OUTSTANDING,
 	FINISH_READY,
 	FINISH_PENDING,
 	RETRY_WAIT,
@@ -49,14 +49,12 @@ struct lattice_async_source {
 	gpr_timespec retry_at;
 	unsigned retry_ms;
 	unsigned jitter;
-	lattice_field_walk *walk;
+	sp_backing *outstanding;
 	async_phase phase;
 	bool snapshot;
 	bool received_response;
 	bool failed;
 	bool cancelled;
-	bool pending_abort_error;
-	sp_diagnostic abort_error;
 };
 
 static_assert(alignof(lattice_async_source) <= alignof(max_align_t));
@@ -311,55 +309,20 @@ static sp_status poll_completion(lattice_async_source *source,
 static sp_status publish_event(lattice_async_source *source,
 	sp_event_writer *writer, sp_event_permit permit, sp_diagnostic *diag)
 {
-	if (!source->walk) {
-		auto *message = source->response.release_entity_event();
-		source->walk = lattice_field_walk_create(message, true, diag);
-		if (!source->walk) {
-			delete message;
-			source->failed = true;
-			source->rpc->TryCancel();
-			source->phase = FINISH_READY;
-			return SP_ERROR;
-		}
-		source->phase = WALK_READY;
-	}
-	sp_value *event = nullptr;
-	sp_status next = SP_IDLE;
-	for (unsigned step = 0; step < 16 && next == SP_IDLE; ++step)
-		next = lattice_field_walk_next(source->walk, &event, diag);
-	if (next == SP_OK) {
-		sp_status status = sp_event_push(writer, permit, &event, 1);
-		sp_value_release(event);
-		if (status == SP_OK)
+	auto *message = lattice_message_root(
+		source->response.release_entity_event(), &source->outstanding,
+		diag);
+	if (message) {
+		sp_status status = sp_event_push(writer, permit, &message, 1);
+		sp_value_release(message);
+		if (status == SP_OK) {
+			source->phase = VIEWS_OUTSTANDING;
 			return SP_OK;
-		sp_fail(diag, "could not publish Lattice entity event");
-	}
-	if (next == SP_IDLE)
-		return SP_IDLE;
-	if (next == SP_END) {
-		lattice_field_walk_destroy(source->walk);
-		source->walk = nullptr;
-		source->reader->Read(&source->response, source);
-		source->phase = READ_PENDING;
-		return SP_IDLE;
-	}
-	if (next == SP_ERROR) {
-		if (diag)
-			source->abort_error = *diag;
-		sp_value *abort = nullptr;
-		sp_diagnostic abort_diag = {};
-		if (lattice_field_walk_abort(source->walk, &abort,
-			    &abort_diag) == SP_OK) {
-			sp_status pushed = sp_event_push(writer, permit, &abort, 1);
-			sp_value_release(abort);
-			if (pushed == SP_OK) {
-				lattice_field_walk_destroy(source->walk);
-				source->walk = nullptr;
-				source->pending_abort_error = true;
-				return SP_OK;
-			}
 		}
+		sp_fail(diag, "could not publish Lattice message");
 	}
+	sp_backing_release(source->outstanding);
+	source->outstanding = nullptr;
 	source->failed = true;
 	source->rpc->TryCancel();
 	source->phase = FINISH_READY;
@@ -371,24 +334,21 @@ sp_status lattice_async_poll(lattice_async_source *source,
 {
 	if (source->cancelled)
 		return SP_END;
-	if (source->pending_abort_error) {
-		source->pending_abort_error = false;
-		if (diag)
-			*diag = source->abort_error;
-		source->failed = true;
-		source->rpc->TryCancel();
-		source->phase = FINISH_READY;
-		return SP_ERROR;
-	}
 	sp_event_permit permit;
 	switch (source->phase) {
 	case START_PENDING:
 	case FINISH_PENDING:
 		return poll_completion(source, diag);
+	case VIEWS_OUTSTANDING:
+		if (!sp_backing_is_unique(source->outstanding))
+			return SP_IDLE;
+		sp_backing_release(source->outstanding);
+		source->outstanding = nullptr;
+		source->phase = READ_READY;
+		[[fallthrough]];
 	case READ_READY:
 	case READ_PENDING:
 	case EVENT_READY:
-	case WALK_READY:
 		/* Permits expire at the end of a poll. A read in flight or a
 		 * staged response uses this source's single response slot.
 		 */
@@ -423,6 +383,8 @@ void lattice_async_cancel(lattice_async_source *source)
 	if (!source || source->cancelled)
 		return;
 	source->cancelled = true;
+	sp_backing_release(source->outstanding);
+	source->outstanding = nullptr;
 	if (source->rpc)
 		source->rpc->TryCancel();
 }
@@ -431,8 +393,6 @@ void lattice_async_destroy(lattice_async_source *source)
 {
 	if (!source)
 		return;
-	lattice_field_walk_destroy(source->walk);
-	source->walk = nullptr;
 	lattice_async_cancel(source);
 	void *tag;
 	bool ok;

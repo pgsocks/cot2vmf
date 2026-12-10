@@ -8,6 +8,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -66,30 +67,37 @@ TEST(LatticeEvents, CatalogRegistersNativeSourceAndAccessorsOnExplicitLoad)
 		text.size(), &graph, &fixture.diag));
 	ASSERT_EQ(SP_OK, sp_registry_load(&fixture.registry,
 		LATTICE_EVENTS_MODULE, &fixture.diag)) << fixture.diag.text;
-	ASSERT_EQ(count + 3, fixture.registry.count);
+	std::set<std::string> cards;
 	const sp_action *source = nullptr;
 	for (size_t i = count; i < fixture.registry.count; ++i) {
 		const sp_action *action = fixture.registry.actions[i];
+		cards.insert(action->name);
 		if (action->flags & SP_SOURCE) {
 			ASSERT_EQ(nullptr, source);
 			source = action;
-		} else {
-			ASSERT_EQ(1u, action->input_count);
-			EXPECT_STREQ("event", action->inputs[0].name);
-			EXPECT_STREQ("lattice.field_event",
-				action->inputs[0].type);
+			continue;
 		}
+		ASSERT_GE(action->input_count, 1u);
+		EXPECT_STREQ("message", action->inputs[0].name);
+		EXPECT_STREQ("lattice.message", action->inputs[0].type);
 	}
+	const std::set<std::string> expected = {
+		"lattice.entity.stream", "lattice.get.bool", "lattice.get.i64",
+		"lattice.get.u64", "lattice.get.enum", "lattice.get.f64",
+		"lattice.get.text", "lattice.get.bytes", "lattice.get.message",
+		"lattice.each-item", "lattice.each-item-with-context",
+	};
+	EXPECT_EQ(expected, cards);
 	ASSERT_NE(nullptr, source);
 	const sp_action &card = *source;
 	EXPECT_STREQ("lattice.entity.stream", card.name);
 	EXPECT_EQ(SP_SOURCE, card.flags);
 	EXPECT_EQ(0u, card.input_count);
 	ASSERT_EQ(1u, card.output_count);
-	EXPECT_STREQ("event", card.outputs[0].name);
-	EXPECT_STREQ("lattice.field_event", card.outputs[0].type);
+	EXPECT_STREQ("message", card.outputs[0].name);
+	EXPECT_STREQ("lattice.message", card.outputs[0].type);
 	const sp_type_descriptor *type = sp_registry_find_type(
-		&fixture.registry, "lattice.field_event");
+		&fixture.registry, "lattice.message");
 	ASSERT_NE(nullptr, type);
 	EXPECT_EQ(SP_LITERAL_NONE, type->literal_form);
 	ASSERT_EQ(4u, card.setting_count);
@@ -108,6 +116,33 @@ TEST(LatticeEvents, CatalogRegistersNativeSourceAndAccessorsOnExplicitLoad)
 	ASSERT_EQ(SP_OK, sp_compile(&fixture.registry, text.data(), text.size(),
 		&graph, &fixture.diag)) << fixture.diag.text;
 	sp_graph_destroy(graph);
+}
+
+TEST(LatticeEvents, RejectedSavedFlowsIdentifyReplacementCardsAndOutput)
+{
+	registry_fixture fixture;
+	ASSERT_EQ(SP_OK, sp_registry_init(&fixture.registry, true,
+		&fixture.diag));
+	ASSERT_EQ(SP_OK, sp_registry_load(&fixture.registry,
+		LATTICE_EVENTS_MODULE, &fixture.diag));
+	std::string prefix = flow("{}");
+	prefix.resize(prefix.size() - 2);
+	for (const char *name : {"lattice.field.info", "lattice.field.path",
+			"lattice.get.message"}) {
+		std::string node = R"(,{"id":"read","action":")";
+		node += name;
+		node += R"(","inputs":{"message":{"node":"lattice",)";
+		node += R"("output":"event"}},"settings":{"path":"entity"}}]})";
+		std::string text = prefix + node;
+		sp_graph *graph = nullptr;
+		EXPECT_EQ(SP_ERROR, sp_compile(&fixture.registry, text.data(),
+			text.size(), &graph, &fixture.diag)) << name;
+		EXPECT_NE(nullptr, strstr(fixture.diag.text, "message"))
+			<< fixture.diag.text;
+		EXPECT_NE(nullptr, strstr(fixture.diag.text, "lattice.get"))
+			<< fixture.diag.text;
+		sp_graph_destroy(graph);
+	}
 }
 
 TEST(LatticeEvents, ValidatesSettingsBeforeCheckingCredentialsAtOpen)

@@ -31,8 +31,8 @@ LATTICE_PROVIDER_API void lattice_async_cancel(
 	struct lattice_async_source *source);
 LATTICE_PROVIDER_API void lattice_async_destroy(
 	struct lattice_async_source *source);
-LATTICE_PROVIDER_API size_t lattice_field_event_size(void);
-LATTICE_PROVIDER_API sp_status lattice_field_register(const sp_host_v5 *host);
+LATTICE_PROVIDER_API size_t lattice_message_size(void);
+LATTICE_PROVIDER_API sp_status lattice_message_register(const sp_host_v5 *host);
 
 #undef LATTICE_PROVIDER_API
 

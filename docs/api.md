@@ -124,26 +124,95 @@ three events in that order. `null` is a JSON value.
 
 ## Lattice cards
 
-**Stream Lattice Entities** publishes bounded `lattice.field_event` values
-for the fields of each entity change. Set `snapshot` to read a finite stream
-of existing entities. The source subscribes to `aliases` by default. Set
-`components` to choose specific components or use `include_all_components`.
-Set `max_message_bytes` to bound each received Protobuf response and event.
+**Stream Lattice Entities** (`lattice.entity.stream`) publishes one
+`lattice.message` on its `message` output for each accepted EntityEvent.
+Set `snapshot` for a finite subscription. The default component selection
+is `aliases`. Use `components` to choose components or
+`include_all_components` to subscribe to all of them. The required
+`max_message_bytes` bounds each wire response.
 
-| Card | Output |
-| --- | --- |
-| **Lattice Field Path** | An optional event containing a field whose Protobuf path matches the configured path |
-| **Lattice Field Event** | Event identifiers, field metadata, and the typed value or byte part |
+Connect the same `message` output to any number of typed accessors. Each
+returns an optional `value` in the current event. Set `path` to a dotted
+Protobuf field name relative to the input view. On a nested view, also set
+`scope` to the path from EntityEvent to the input. Paths are checked against
+the pinned descriptors during preparation. Cross each repeated field with
+an iterator. Unselected fields, including unknown wire fields, produce no
+events.
 
-Connect the source's `event` output to a path card, then connect the path
-result through **Each Present Value** to **Lattice Field Event**. This runs
-the accessor once per matching field. Related events carry message and
-parent IDs. Large strings and bytes are emitted as parts with offsets and
-a total length.
-The complete immutable Protobuf message is shared by related events. An
-unknown Protobuf field produces an abort event and a diagnostic.
-For floating-point fields, `real_bits` contains the original IEEE-754 bits.
-The `real` output is present for finite values.
+| Accessor | Protobuf field | Member type of `value` |
+| --- | --- | --- |
+| `lattice.get.bool` | Boolean | `bool` |
+| `lattice.get.i64` | Signed integer | `i64` |
+| `lattice.get.u64` | Unsigned integer | `u64` |
+| `lattice.get.enum` | Enum | `i64` enum number |
+| `lattice.get.f64` | Float or double | `f64` |
+| `lattice.get.text` | String | `text` |
+| `lattice.get.bytes` | Bytes | `octets` |
+| `lattice.get.message` | Singular message | `lattice.message` |
+
+An absent field with explicit presence, an inactive oneof member, or a
+missing enclosing message yields None. Implicit-presence scalars yield
+Some of their Protobuf default, including zero, false, and the empty
+string. A selected NaN or infinity reports a diagnostic because pipeline
+`f64` values are finite. Access a wrapper's `value` field to obtain the
+wrapped scalar.
+
+For example, these v3 entry nodes deliver the event type and display name
+to one invocation of Pack Tuple. The tuple still exists when the name is
+absent.
+
+```json
+[
+  {"id":"updates","action":"lattice.entity.stream",
+   "settings":{"snapshot":true,"max_message_bytes":65536}},
+  {"id":"kind","action":"lattice.get.enum","settings":{"path":"event_type"},
+   "inputs":{"message":{"node":"updates","output":"message"}}},
+  {"id":"name","action":"lattice.get.text","settings":{"path":"entity.aliases.name"},
+   "inputs":{"message":{"node":"updates","output":"message"}}},
+  {"id":"summary","action":"tuple.pack2",
+   "inputs":{"first":{"node":"kind","output":"value"},
+             "second":{"node":"name","output":"value"}}}
+]
+```
+
+**Lattice Each Item** (`lattice.each-item`) takes a `message` and a path
+ending at a repeated field or map. Its `item` output carries a view in a
+new child event for each element. For example, add these nodes to the
+entry above to read both fields of each alternate ID together.
+
+```json
+[
+  {"id":"ids","action":"lattice.each-item",
+   "settings":{"path":"entity.aliases.alternate_ids"},
+   "inputs":{"message":{"node":"updates","output":"message"}}},
+  {"id":"id","action":"lattice.get.text",
+   "settings":{"scope":"entity.aliases.alternate_ids","path":"id"},
+   "inputs":{"message":{"node":"ids","output":"item"}}},
+  {"id":"scheme","action":"lattice.get.enum",
+   "settings":{"scope":"entity.aliases.alternate_ids","path":"type"},
+   "inputs":{"message":{"node":"ids","output":"item"}}},
+  {"id":"alternate","action":"tuple.pack2",
+   "inputs":{"first":{"node":"id","output":"value"},
+             "second":{"node":"scheme","output":"value"}}}
+]
+```
+
+A repeated scalar uses the field's path as its getter's `scope` and
+`.` as its `path`. A map entry exposes `key` and `value` under the map's
+scope. Connect an item to another iterator to visit a nested collection.
+Repeated fields preserve wire order. Map order is unspecified. An empty
+collection or absent enclosing message produces zero children.
+
+To pass a parent value to each child, wire it to the `context` input of
+`lattice.each-item-with-context`. Its `tuple` output holds the item view
+first and that context second. Use `tuple.unpack2` in the child event.
+
+Replace saved `lattice.field.path` and `lattice.field.info` chains and
+their source's `event` wire with the `message` wire and a typed accessor.
+A configured text or bytes accessor copies the whole selected field in one
+callback. In v3 the live byte values share `buffer_pool_bytes`. Configure
+an explicit finite `max_bytes` on each text or bytes accessor in v1 and v2.
+A copy that exceeds capacity reports an error and emits no partial value.
 
 ## VMF cards
 
@@ -388,7 +457,8 @@ libraries own their heaps.
 | `udp.receive`, `multicast.receive` | Receive one datagram without waiting, using a 65,507-byte buffer. |
 | `json.array-items` | Advance one cursor by up to 16 items. Each child contains a view of the existing document and a `u64` index. |
 | `tak.server` | Reserve one slot, call Gateway's zero-wait receiver once, and publish at most one CoT XML message of up to 8 MiB. |
-| `lattice.entity.stream` | Poll for at most one gRPC completion with zero wait and advance field traversal by up to 16 steps. |
+| `lattice.entity.stream` | Reserve queue space, poll at most one gRPC completion with zero wait, and publish at most one root view. |
+| `lattice.each-item`, `lattice.each-item-with-context` | Reserve one queue slot and publish at most one item before advancing the cursor. |
 
 - **TAK Gateway.** The receiver exposes a zero-wait poll for the session
   as a whole. Its c-ares resolver can drain ready DNS responses or refresh
@@ -400,14 +470,20 @@ libraries own their heaps.
 - **Lattice.** The runner polls gRPC with zero wait. A ready read completion
   decodes a whole response using the generated Protobuf parser in the same
   poll. The configured `max_message_bytes` bounds the received response
-  size. Decoding and freeing the complete message can take longer for larger
-  responses. Each source has one response slot and consumes it before
-  starting the next read. Field events share the immutable decoded message.
-  Closing a source cancels the stream and drains its completion queue, which
-  can block. The private provider remains resident until process exit so
-  that gRPC's own threads can finish safely after the Lattice plug-in unloads.
-  SDK heap allocations and thread stacks are outside the pipeline pool
-  estimate.
+  size. The SDK decodes the full response, including unselected components.
+  Decode and destruction time can grow with response size. Text and bytes
+  accessors also spend time proportional to the selected field's length
+  in one callback. Protobuf reflection can materialize entries on the SDK
+  heap when a selected map is first accessed.
+- **Lattice reservations.** The pipeline reserves fixed classes for source
+  state, backing handles, views, prepared accessors and iterator cursors.
+  Holding a view, including a nested item in a tuple, keeps the decoded
+  update alive. Each source resumes reading when its last view is released.
+  With the same flow and queue capacity, a longer list uses the same
+  pipeline reservation. The decoded response, gRPC buffers and SDK thread
+  stacks use memory outside the reported pipeline pool. Closing a source
+  cancels the stream and drains its completion queue, which can block. The
+  private provider stays resident until process exit for gRPC's threads.
 
 These limits apply to producer polls. A single event can still invoke
 several downstream cards, and the runner dispatches descendants before
@@ -428,6 +504,9 @@ python3 tests/acceptance/lattice_benchmark.py --build-dir build/lattice-benchmar
 ```
 
 The report includes three paired Release trials per workload and repeated
-load and unload checks in one process. Switching transports requires a poll
-p99 of at most 5 ms, a UDP p99 within 2 ms of the helper, no poll above
-20 ms in two trials of a workload, and clean delivery and teardown.
+load and unload checks in one process. Each trial reports the compiled
+pipeline reservation in bytes alongside process memory samples. The samples
+include SDK memory and other resident allocations. Switching transports
+requires a poll p99 of at most 5 ms, a UDP p99 within 2 ms of the helper,
+no poll above 20 ms in two trials of a workload, and clean delivery and
+teardown.

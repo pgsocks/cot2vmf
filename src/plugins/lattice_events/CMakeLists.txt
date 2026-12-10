@@ -24,14 +24,14 @@ function(add_lattice_helper module subscriber directory)
 		RUNTIME_OUTPUT_DIRECTORY "${directory}")
 
 	add_lattice_module(${module} "${directory}")
-	target_sources(${module} PRIVATE field_event.cpp)
+	target_sources(${module} PRIVATE message.cpp iterator.cpp)
 	target_link_libraries(${module} PRIVATE sp_lattice_proto sp_lattice_frame
 		"${CMAKE_DL_LIBS}")
 	add_dependencies(${module} ${subscriber})
 endfunction()
 
 function(add_lattice_async module provider directory)
-	add_library(${provider} SHARED async_source.cpp field_event.cpp
+	add_library(${provider} SHARED async_source.cpp message.cpp iterator.cpp
 		provider_tls.c)
 	target_link_libraries(${provider} PRIVATE sp_plugin_support
 		sp_lattice_proto Threads::Threads)

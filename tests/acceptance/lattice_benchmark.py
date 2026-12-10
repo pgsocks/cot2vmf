@@ -160,7 +160,8 @@ def print_trial(workload, index, pair):
             f"max={result['poll_max_ms']:.3f} ms "
             f"UDP p99={result['udp_p99_ms']:.3f} ms "
             f"rate={result['lattice_events_per_second']:.1f}/s "
-            f"PSS={result['peak_combined_pss_kib'] / 1024:.1f} MiB{wire}"
+            f"PSS={result['peak_combined_pss_kib'] / 1024:.1f} MiB{wire} "
+            f"pipeline={result['planned_pool_bytes']} B"
         )
     print(f"{workload} #{index} | {' | '.join(columns)}", flush=True)
 

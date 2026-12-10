@@ -260,6 +260,12 @@ sp_backing *sp_backing_retain(sp_backing *backing)
 	return backing;
 }
 
+bool sp_backing_is_unique(const sp_backing *backing)
+{
+	return backing &&
+		__atomic_load_n(&backing->references, __ATOMIC_ACQUIRE) == 1;
+}
+
 void sp_backing_release(sp_backing *backing)
 {
 	if (!backing ||
@@ -449,8 +455,6 @@ void sp_value_release(const sp_value *value)
 	}
 	if (value->form == OBJECT)
 		value->as.object.destroy(value->as.object.data);
-	if (value->form == BACKED_OBJECT)
-		sp_backing_release(value->as.backed.backing);
 	if (value->form == BUFFERED_BYTES) {
 		if (value->as.buffered.base)
 			sp_value_release(value->as.buffered.base);
@@ -460,9 +464,16 @@ void sp_value_release(const sp_value *value)
 			sp_memory_buffer_release(&builder->region);
 		}
 	}
+	/* A producer can resume as soon as its backing becomes unique.
+	 * Make this view's slot reusable before releasing that reference.
+	 */
+	sp_backing *backing = value->form == BACKED_OBJECT ?
+		value->as.backed.backing : nullptr;
 	if (value->interned)
 		sp_type_release(value->signature);
 	sp_deallocate(const_cast<sp_value *>(value));
+	if (backing)
+		sp_backing_release(backing);
 }
 
 const char *sp_value_type(const sp_value *value)

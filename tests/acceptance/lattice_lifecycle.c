@@ -23,9 +23,16 @@ static const char capture_project[] =
 	"{\"format\":\"stream-pipeline/3\",\"records\":{},\"pipelines\":{},"
 	"\"entry\":{\"name\":\"main\",\"nodes\":[{\"id\":\"lattice\","
 	"\"action\":\"lattice.entity.stream\",\"settings\":{"
-	"\"max_message_bytes\":65536}},{\"id\":\"capture\","
+	"\"max_message_bytes\":65536}},{\"id\":\"aliases\","
+	"\"action\":\"lattice.get.message\",\"settings\":{"
+	"\"path\":\"entity.aliases\"},\"inputs\":{\"message\":{"
+	"\"node\":\"lattice\",\"output\":\"message\"}}},{\"id\":\"capture\","
 	"\"action\":\"fixture.capture-lattice\",\"inputs\":{\"value\":{"
-	"\"node\":\"lattice\",\"output\":\"event\"}}}]}}";
+	"\"node\":\"aliases\",\"output\":\"value\"}}},{\"id\":\"items\","
+	"\"action\":\"lattice.each-item\",\"settings\":{"
+	"\"scope\":\"entity.aliases\",\"path\":\"alternate_ids\"},"
+	"\"inputs\":{\"message\":{\"node\":\"aliases\","
+	"\"output\":\"value\"}}}]}}";
 
 static const sp_value *retained_event;
 
@@ -40,7 +47,7 @@ static sp_status capture_event(void *state, uint64_t event_id,
 	(void)diagnostic;
 	if (count != 1 || !inputs[0] || retained_event)
 		return SP_ERROR;
-	retained_event = lattice_host_retain_event(inputs[0]);
+	retained_event = lattice_host_retain_event(sp_get_item(inputs[0], 0));
 	return retained_event ? SP_OK : SP_ERROR;
 }
 
@@ -64,7 +71,7 @@ static sp_status capture_plan(sp_settings settings,
 
 static sp_status register_capture(const sp_host_v5 *host)
 {
-	static const sp_port input = {"value", "lattice.field_event", 0};
+	static const sp_port input = {"value", "optional<lattice.message>", 0};
 	static const sp_action action = {"fixture.capture-lattice", "Capture",
 		&input, 1, NULL, 0, NULL, 0, 0, NULL, NULL, capture_event, NULL};
 	static const sp_action_memory memory = {0};
@@ -268,6 +275,22 @@ static bool cycle(const char *module, const char *provider,
 	return ok;
 }
 
+static bool wait_capture(sp_flow *flow, sp_diagnostic *diagnostic)
+{
+	const struct timespec delay = {0, 1000000};
+	for (int i = 0; !retained_event && i < 3000; ++i) {
+		sp_pump_event event = {0};
+		sp_pump_status status = sp_flow_pump(flow, NULL, NULL, NULL,
+			&event, diagnostic);
+		if ((status != SP_PUMP_EVENT && status != SP_PUMP_IDLE) ||
+			(status == SP_PUMP_EVENT && event.failed))
+			return false;
+		if (!retained_event)
+			nanosleep(&delay, NULL);
+	}
+	return retained_event != NULL;
+}
+
 static bool retained_case(const char *module, const char *provider,
 	const char *directory, struct resources baseline, void *host)
 {
@@ -282,30 +305,39 @@ static bool retained_case(const char *module, const char *provider,
 			&flow, &diagnostic) == SP_OK &&
 		sp_flow_open(flow, &diagnostic) == SP_OK &&
 		wait_marker(directory, "ready", 8, flow, &diagnostic);
+	size_t planned = sp_flow_memory_bytes(flow);
+	if (ok)
+		ok = planned && wait_capture(flow, &diagnostic);
+	/* The fixture has already sent a second update. Its read waits for
+	 * the host to release the last nested view of the first update.
+	 */
 	const struct timespec delay = {0, 1000000};
-	for (int attempt = 0; ok && !retained_event && attempt < 3000;
-			++attempt) {
+	for (unsigned i = 0; ok && i < 100; ++i) {
+		ok = sp_flow_pump(flow, NULL, NULL, NULL, NULL, &diagnostic)
+			== SP_PUMP_IDLE;
+		nanosleep(&delay, NULL);
+	}
+	sp_value_release(retained_event);
+	retained_event = NULL;
+	if (ok)
+		ok = wait_capture(flow, &diagnostic);
+	for (int i = 0; ok && i < 2048; ++i) {
 		sp_pump_event event;
-		sp_pump_status status = sp_flow_pump(flow, NULL, NULL, NULL,
-			&event, &diagnostic);
-		if ((status != SP_PUMP_EVENT && status != SP_PUMP_IDLE) ||
-			(status == SP_PUMP_EVENT && event.failed))
-			ok = false;
-		if (!retained_event)
-			nanosleep(&delay, NULL);
+		ok = sp_flow_pump(flow, NULL, NULL, NULL, &event, &diagnostic)
+			== SP_PUMP_EVENT && !event.failed &&
+			sp_flow_memory_bytes(flow) == planned;
 	}
-	if (!retained_event) {
-		fprintf(stderr, "Could not retain a Lattice field event\n");
-		ok = false;
-	}
+	if (ok)
+		ok = sp_flow_pump(flow, NULL, NULL, NULL, NULL, &diagnostic)
+			== SP_PUMP_IDLE;
 	sp_flow_destroy(flow);
 	sp_runtime_destroy(runtime);
 	if (ok)
 		ok = check_unloaded(module, provider) &&
 			wait_marker(directory, "cancelled", 8, NULL, &diagnostic);
-	if (ok && (!sp_get_object(retained_event, "lattice.field_event") ||
+	if (ok && (!sp_get_object(retained_event, "lattice.message") ||
 			!sp_unsafe_get_backing(retained_event,
-				"lattice.field_event"))) {
+				"lattice.message"))) {
 		fprintf(stderr, "Retained Lattice event lost its backing\n");
 		ok = false;
 	}

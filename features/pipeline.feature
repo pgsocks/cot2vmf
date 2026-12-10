@@ -65,8 +65,11 @@ Feature: Run a typed stream pipeline
   Scenario: Subscribe to finite snapshots of simulated Lattice entities
     Then the "lattice-snapshot" pipeline check succeeds
 
-  Scenario: Request selected Lattice entity components
+  Scenario: Read sibling Lattice fields in one event and iterate selected messages in order
     Then the "lattice-components" pipeline check succeeds
+
+  Scenario: Read map keys and carry each key through nested iteration of its scalar values
+    Then the "lattice-power" pipeline check succeeds
 
   Scenario: Reconnect a live Lattice stream and receive entity changes alongside UDP
     Then the "lattice-live" pipeline check succeeds
@@ -74,11 +77,11 @@ Feature: Run a typed stream pipeline
   Scenario: Report Lattice authentication failure without exposing credentials
     Then the "lattice-auth" pipeline check succeeds
 
-  Scenario: Split a large Lattice field into correlated bounded events
+  Scenario: Copy a complete large Lattice field within the shared byte budget
     Then the "lattice-oversize" pipeline check succeeds
 
-  Scenario: Report an aborted Lattice traversal for unknown fields
-    Then the "lattice-abort" pipeline check succeeds
+  Scenario: Read selected Lattice fields in an update containing unknown wire fields
+    Then the "lattice-unknown" pipeline check succeeds
 
   Scenario: Distinguish messages from separate Lattice source cards
     Then the "lattice-dual" pipeline check succeeds

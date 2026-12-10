@@ -688,6 +688,23 @@ static void unregistered_backing_destructor(void *)
 {
 }
 
+TEST(FlowMemory, ProducerCanWaitForAllViewsToReleaseBacking)
+{
+	EXPECT_FALSE(sp_backing_is_unique(nullptr));
+	sp_backing *owner = sp_backing_create(malloc(1), destroy_backing);
+	ASSERT_NE(nullptr, owner);
+	EXPECT_TRUE(sp_backing_is_unique(owner));
+	uint64_t payload = 0;
+	const sp_type_memory memory = {sizeof(payload), alignof(uint64_t)};
+	sp_value *view = sp_make_backed_object(&inline_type, &memory,
+		&payload, owner);
+	ASSERT_NE(nullptr, view);
+	EXPECT_FALSE(sp_backing_is_unique(owner));
+	sp_value_release(view);
+	EXPECT_TRUE(sp_backing_is_unique(owner));
+	sp_backing_release(owner);
+}
+
 TEST(FlowMemory, SharedBackingOutlivesEventsUntilLastReference)
 {
 	backing_destroy_count = 0;
@@ -743,6 +760,17 @@ TEST(FlowMemory, SharedBackingOutlivesEventsUntilLastReference)
 	EXPECT_EQ(1u, backing_destroy_count);
 }
 
+static void destroy_after_view_release(void *data)
+{
+	/* The final view slot must already be reusable when the producer
+	 * sees the last backing reference released.
+	 */
+	void *slot = sp_allocate_class(1, 1);
+	EXPECT_NE(nullptr, slot);
+	sp_deallocate(slot);
+	destroy_backing(data);
+}
+
 TEST(FlowMemory, BackingAndEventUseFixedAllocationClasses)
 {
 	backing_destroy_count = 0;
@@ -756,7 +784,8 @@ TEST(FlowMemory, BackingAndEventUseFixedAllocationClasses)
 	ASSERT_NE(nullptr, pool);
 	sp_memory_account *account = sp_memory_account_at(pool, 0, 4096);
 	ASSERT_NE(nullptr, account);
-	sp_backing_lease *lease = sp_backing_lease_create(destroy_backing);
+	sp_backing_lease *lease =
+		sp_backing_lease_create(destroy_after_view_release);
 	ASSERT_NE(nullptr, lease);
 	sp_memory_account_bind_backing_leases(account, &lease, 1);
 	sp_memory_pool *previous = sp_memory_use(pool);
@@ -764,10 +793,12 @@ TEST(FlowMemory, BackingAndEventUseFixedAllocationClasses)
 	auto *data = static_cast<uint64_t *>(malloc(sizeof(uint64_t)));
 	ASSERT_NE(nullptr, data);
 	*data = 123;
-	EXPECT_EQ(nullptr, sp_backing_create_class(data, destroy_backing, 2));
+	EXPECT_EQ(nullptr, sp_backing_create_class(
+		data, destroy_after_view_release, 2));
 	EXPECT_EQ(nullptr, sp_backing_create_class(
 		data, unregistered_backing_destructor, 0));
-	sp_backing *backing = sp_backing_create_class(data, destroy_backing, 0);
+	sp_backing *backing = sp_backing_create_class(
+		data, destroy_after_view_release, 0);
 	ASSERT_NE(nullptr, backing);
 	uint64_t ordinal = 9;
 	const sp_type_memory memory = {sizeof(ordinal), alignof(uint64_t)};

@@ -1137,43 +1137,68 @@ def lattice_server(server, root, mode):
         yield state, environment, proc
 
 
-def lattice_field_nodes(path, target, prefix, *, port="part"):
-    nodes = [
-        card(f"{prefix}-path", "lattice.field.path", {"path": path},
-             event=output("lattice", "event")),
-        card(f"{prefix}-match", "optional.each", value=output(f"{prefix}-path", "event")),
-        card(f"{prefix}-info", "lattice.field.info",
-             event=output(f"{prefix}-match", "value")),
+def lattice_get(id_, type_, path, message=None, scope=None):
+    settings = {"path": path}
+    if scope:
+        settings["scope"] = scope
+    return card(id_, "lattice.get." + type_, settings,
+                message=message or output("lattice", "message"))
+
+
+def lattice_default(id_, binding, type_, fallback):
+    return card(id_, "optional.default", value=binding, fallback={"type": type_, "value": fallback})
+
+
+def lattice_save_text(prefix, binding, target):
+    return [
+        card(prefix + "-bytes", "core.cast", {"type": "octets"}, value=binding),
+        card(prefix + "-save", "file.write", {"path": str(target)}, data=output(prefix + "-bytes", "value")),
     ]
-    value = output(f"{prefix}-info", port)
-    if port in ("part", "signed", "unsigned", "boolean", "real", "real_bits"):
-        nodes.append(card(f"{prefix}-present", "optional.each", value=value))
-        value = output(f"{prefix}-present", "value")
-    if port != "part":
-        nodes += [
-            card(f"{prefix}-text", "core.cast", {"type": "text"}, value=value),
-            card(f"{prefix}-octets", "core.cast", {"type": "octets"},
-                 value=output(f"{prefix}-text", "value")),
-        ]
-        value = output(f"{prefix}-octets", "value")
-    nodes.append(card(f"{prefix}-save", "file.write", {"path": str(target)}, data=value))
-    return nodes
+
+
+def lattice_name_nodes(target):
+    return [
+        lattice_get("name", "text", "entity.aliases.name"),
+        lattice_default("name-value", output("name", "value"), "text", "missing"),
+        *lattice_save_text("name", output("name-value", "value"), target),
+    ]
 
 
 def lattice_snapshot(runner, root, module, server):
     for mode in ("snapshot", "empty"):
         name = root / f"{mode}-name"
         nodes = [card("lattice", "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 65536})]
-        nodes += lattice_field_nodes("entity.aliases.name", name, "name")
+        nodes += lattice_name_nodes(name)
         path = flow_file(root, nodes, native=True)
         with lattice_server(server, root, mode) as (_state, environment, _fixture):
             with running(runner, "--module", module, "run", path, env=environment) as proc:
                 rows = complete(proc)
+            if mode == "snapshot":
+                for version in (1, 2):
+                    legacy = json.loads(flow_file(root, nodes, native=version == 2).read_text())
+                    legacy["format"] = f"stream-pipeline/{version}"
+                    path.write_text(json.dumps(legacy))
+                    proc = subprocess.run([runner, "--module", module, "validate", path], cwd=ROOT,
+                                          text=True, capture_output=True, timeout=TIMEOUT)
+                    assert proc.returncode == 1 and "max_bytes" in proc.stderr, proc
+                    cards = legacy["nodes"] if version == 1 else legacy["entry"]["nodes"]
+                    getter = next(node for node in cards if node["id"] == "name")
+                    for limit in (1, len("Training fixture")):
+                        getter["settings"]["max_bytes"] = limit
+                        path.write_text(json.dumps(legacy))
+                        proc = subprocess.run([runner, "--module", module, "run", path], cwd=ROOT,
+                                              env=environment, text=True, capture_output=True, timeout=TIMEOUT)
+                        if limit == 1:
+                            assert proc.returncode == 1 and any(
+                                row["node"] == "name" and row["status"] == "error" for row in logged(proc.stdout)), proc
+                        else:
+                            assert proc.returncode == 0 and name.read_text() == "Training fixture", proc
         source_rows = [row for row in rows if row["node"] == "lattice"]
         if mode == "empty":
             assert not source_rows and not name.exists(), rows
         else:
-            assert source_rows and all(row["status"] == "ok" for row in source_rows), rows
+            assert len(source_rows) == 1 and source_rows[0]["status"] == "ok", rows
+            assert {row["event"] for row in rows if row["status"] == "ok"} == {source_rows[0]["event"]}, rows
             assert name.read_text() == "Training fixture"
 
     path = flow_file(root, [card("lattice", "lattice.entity.stream",
@@ -1194,46 +1219,108 @@ def lattice_snapshot(runner, root, module, server):
 
 
 def lattice_components(runner, root, module, server):
-    settings = {"snapshot": True, "max_message_bytes": 65536, "components": ["aliases", "location", "geo_shape"]}
+    settings = {"snapshot": True, "max_message_bytes": 65536,
+                "components": ["aliases", "location", "geo_shape"]}
     nodes = [card("lattice", "lattice.entity.stream", settings)]
     fields = {
-        "entity-id": ("entity.entity_id", "part", "sim-demo-1"),
-        "kind": ("event_type", "signed", "4"),
-        "seconds": ("time.seconds", "signed", "1735689600"),
-        "nanos": ("time.nanos", "signed", "250000000"),
-        "name": ("entity.aliases.name", "part", "Training fixture"),
-        "description": ("entity.description", "part", "Additional component"),
-        "latitude": ("entity.location.position.latitude_degrees", "real", 0.0),
-        "longitude": ("entity.location.position.longitude_degrees", "real", 0.0),
-        "altitude": ("entity.location.position.altitude_hae_meters.value", "real", 0.0),
+        "entity-id": ("entity.entity_id", "text", "sim-demo-1"),
+        "kind": ("event_type", "enum", "4"),
+        "seconds": ("time.seconds", "i64", "1735689600"),
+        "nanos": ("time.nanos", "i64", "250000000"),
+        "name": ("entity.aliases.name", "text", "Training fixture"),
+        "description": ("entity.description", "text", "Additional component"),
+        "latitude": ("entity.location.position.latitude_degrees", "f64", 0.0),
+        "longitude": ("entity.location.position.longitude_degrees", "f64", 0.0),
+        "altitude": ("entity.location.position.altitude_hae_meters.value", "f64", 0.0),
     }
-    for name, (field_path, port, _expected) in fields.items():
-        nodes += lattice_field_nodes(field_path, root / name, name, port=port)
-    with bound_udp() as sink, TemporaryFile(mode="w+") as output_file:
+    for name, (path, kind, _) in fields.items():
+        type_ = "i64" if kind == "enum" else kind
+        fallback = "missing" if type_ == "text" else -1
         nodes += [
-            card("geo-path", "lattice.field.path",
-                 {"path": "entity.geo_shape.line.positions.latitude_degrees"},
-                 event=output("lattice", "event")),
-            card("geo-match", "optional.each", value=output("geo-path", "event")),
-            card("geo-info", "lattice.field.info", event=output("geo-match", "value")),
-            card("geo-point", "optional.each", value=output("geo-info", "real")),
-            card("geo-text", "core.cast", {"type": "text"}, value=output("geo-point", "value")),
-            card("geo-bytes", "core.cast", {"type": "octets"}, value=output("geo-text", "value")),
-            card("geo-send", "udp.send", {"address": HOST, "port": sink.getsockname()[1]},
-                 data=output("geo-bytes", "value")),
+            lattice_get(name, kind, path),
+            lattice_default(name + "-value", output(name, "value"), type_, fallback),
         ]
+        binding = output(name + "-value", "value")
+        if kind != "text":
+            nodes.append(card(name + "-text", "core.cast", {"type": "text"}, value=binding))
+            binding = output(name + "-text", "value")
+        nodes += lattice_save_text(name, binding, root / name)
+    for name, kind, path in (("inactive", "message", "entity.geo_shape.point"),
+                             ("absent", "f64", "entity.geo_shape.point.position.latitude_degrees")):
+        nodes += [
+            lattice_get(name, kind, path),
+            card(name + "-present", "optional.is-present", value=output(name, "value")),
+            card(name + "-text", "core.cast", {"type": "text"}, value=output(name + "-present", "value")),
+            *lattice_save_text(name, output(name + "-text", "value"), root / name),
+        ]
+    nodes.append(card("both", "tuple.pack2", first=output("seconds", "value"), second=output("name", "value")))
+    with lattice_server(server, root, "components") as (_state, env, _fixture):
         path = flow_file(root, nodes, native=True)
-        with lattice_server(server, root, "components") as (_state, environment, _fixture):
-            with running(runner, "--module", module, "run", path, env=environment,
-                         stdout=output_file) as proc:
-                points = [sink.recv(65507) for _ in range(2)]
-                rows = complete_file(proc, output_file)
-    assert points == [b"12.5", b"24.5"], points
-    assert not [row for row in rows if row["status"] == "error"], rows
-    for name, (_field_path, _port, expected) in fields.items():
-        contents = (root / name).read_text()
-        actual = float(contents) if isinstance(expected, float) else contents
-        assert actual == expected, name
+        with running(runner, "--module", module, "run", path, env=env) as proc:
+            rows = complete(proc)
+        assert [row["event"] for row in rows if row["node"] == "both"] == [1], rows
+        assert {row["event"] for row in rows if row["status"] == "ok"} == {1}, rows
+        for name, (_, _, expected) in fields.items():
+            contents = (root / name).read_text()
+            actual = float(contents) if isinstance(expected, float) else contents
+            assert actual == expected, name
+
+        assert (root / "inactive").read_text() == (root / "absent").read_text() == "false"
+        positions = "entity.geo_shape.line.positions"
+        with bound_udp() as sink:
+            nodes += [
+                card("items", "lattice.each-item", {"path": positions}, message=output("lattice", "message")),
+                lattice_get("point", "f64", "latitude_degrees", output("items", "item"), positions),
+                lattice_default("degrees", output("point", "value"), "f64", -1),
+                card("geo-text", "core.cast", {"type": "text"}, value=output("degrees", "value")),
+                card("geo-bytes", "core.cast", {"type": "octets"}, value=output("geo-text", "value")),
+                card("geo-send", "udp.send", {"address": HOST, "port": sink.getsockname()[1]},
+                     data=output("geo-bytes", "value")),
+            ]
+            path = flow_file(root, nodes, native=True)
+            with running(runner, "--module", module, "run", path, env=env) as proc:
+                rows = complete(proc)
+            assert [row["event"] for row in rows if row["node"] == "geo-send"] == [2, 3], rows
+            assert [sink.recv(256), sink.recv(256)] == [b"12.5", b"24.5"]
+
+
+def lattice_power(runner, root, module, server):
+    map_path = "entity.power_state.source_id_to_state"
+    messages = "value.messages"
+    entries = output("entries", "item")
+    with bound_udp() as keys, bound_udp() as contexts, bound_udp() as values:
+        nodes = [
+            card("lattice", "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 65536,
+                                                       "components": ["aliases", "power_state"]}),
+            card("entries", "lattice.each-item", {"path": map_path}, message=output("lattice", "message")),
+            lattice_get("key", "text", "key", entries, map_path),
+            lattice_default("key-text", output("key", "value"), "text", "missing"),
+            card("messages", "lattice.each-item-with-context", {"path": messages, "scope": map_path},
+                 message=entries, context=output("key-text", "value")),
+            card("pair", "tuple.unpack2", tuple=output("messages", "tuple")),
+            lattice_get("value", "text", ".", output("pair", "first"), map_path + "." + messages),
+            lattice_default("value-text", output("value", "value"), "text", "missing"),
+        ]
+        for name, binding, sock in (("key", output("key-text", "value"), keys),
+                                    ("context", output("pair", "second"), contexts),
+                                    ("value", output("value-text", "value"), values)):
+            nodes += [
+                card(name + "-bytes", "core.cast", {"type": "octets"}, value=binding),
+                card(name + "-send", "udp.send", {"address": HOST, "port": sock.getsockname()[1]},
+                     data=output(name + "-bytes", "value")),
+            ]
+        path = flow_file(root, nodes, native=True)
+        with lattice_server(server, root, "power") as (_state, env, _fixture):
+            with running(runner, "--module", module, "run", path, env=env) as proc:
+                rows = complete(proc)
+        key_events = [row["event"] for row in rows if row["node"] == "key-send"]
+        value_events = [row["event"] for row in rows if row["node"] == "value-send"]
+        context_events = [row["event"] for row in rows if row["node"] == "context-send"]
+        assert len(key_events) == len(value_events) == 2, rows
+        assert set(key_events).isdisjoint(value_events) and context_events == value_events, rows
+        assert {keys.recv(256), keys.recv(256)} == {b"primary", b"reserve"}
+        assert [contexts.recv(256), contexts.recv(256)] == [b"primary", b"primary"]
+        assert [values.recv(256), values.recv(256)] == [b"", b"charging"]
 
 
 def lattice_live(runner, root, module, server, expected_helpers):
@@ -1243,11 +1330,8 @@ def lattice_live(runner, root, module, server, expected_helpers):
             port = reservation.getsockname()[1]
         nodes = [
             card("lattice", "lattice.entity.stream", {"max_message_bytes": 65536}),
-            card("event-type", "lattice.field.path", {"path": "event_type"},
-                 event=output("lattice", "event")),
-            card("event-match", "optional.each", value=output("event-type", "event")),
-            card("event-info", "lattice.field.info", event=output("event-match", "value")),
-            card("event-number", "optional.each", value=output("event-info", "signed")),
+            lattice_get("event-type", "enum", "event_type"),
+            lattice_default("event-number", output("event-type", "value"), "i64", -1),
             card("event-text", "core.cast", {"type": "text"}, value=output("event-number", "value")),
             card("event-octets", "core.cast", {"type": "octets"}, value=output("event-text", "value")),
             card("send", "udp.send", {"address": HOST, "port": sink.getsockname()[1]},
@@ -1292,64 +1376,47 @@ def lattice_auth(runner, root, module, server):
 
 
 def lattice_oversize(runner, root, module, server):
-    final_part = root / "final-part"
-    final_offset = root / "final-offset"
-    total_bytes = root / "total-bytes"
-    nodes = [card("lattice", "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 16777216})]
-    nodes += lattice_field_nodes("entity.aliases.name", final_part, "part")
-    nodes += lattice_field_nodes("entity.aliases.name", final_offset, "offset", port="part_offset")
-    nodes += lattice_field_nodes("entity.aliases.name", total_bytes, "total", port="total_bytes")
+    target = root / "alias"
+    size = 8 * 1024 * 1024 + 1
+    nodes = [card("lattice", "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 2 * size})]
+    nodes += lattice_name_nodes(target)
     path = flow_file(root, nodes, native=True)
-    with lattice_server(server, root, "oversize") as (state, environment, fixture):
-        proc = subprocess.run([runner, "--module", module, "run", path], cwd=ROOT,
-                              env=environment, capture_output=True, text=True, timeout=90)
-        wait_fixture_file(state / "oversize", fixture)
-    rows = logged(proc.stdout)
-    assert proc.returncode == 0, proc.stderr
-    assert not [row for row in rows if row["status"] == "error"], rows[-20:]
-    assert final_part.read_bytes() == b"A"
-    assert final_offset.read_text() == str(8 * 1024 * 1024)
-    assert total_bytes.read_text() == str(8 * 1024 * 1024 + 1)
+    project = json.loads(path.read_text())
+    with lattice_server(server, root, "oversize") as (_state, env, _fixture):
+        for budget in (size - 1, size):
+            project["buffer_pool_bytes"] = budget
+            path.write_text(json.dumps(project))
+            proc = subprocess.run([runner, "--module", module, "run", path], cwd=ROOT, env=env,
+                                  capture_output=True, text=True, timeout=TIMEOUT)
+            rows = logged(proc.stdout)
+            if budget < size:
+                assert proc.returncode == 1 and not target.exists(), (proc, rows)
+                assert any(row["node"] == "name" and row["status"] == "error" for row in rows), rows
+            else:
+                assert proc.returncode == 0 and target.read_bytes() == b"A" * size, (proc, rows)
+                assert [row["event"] for row in rows if row["node"] == "name-save"] == [1], rows
 
 
-def lattice_abort(runner, root, module, server):
-    tag = root / "abort-kind"
+def lattice_unknown(runner, root, module, server):
+    name = root / "name"
     nodes = [card("lattice", "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 65536})]
-    nodes += lattice_field_nodes("entity.aliases.name", tag, "abort", port="kind")
-    path = flow_file(root, nodes, native=True)
-    with lattice_server(server, root, "unknown") as (_state, environment, _fixture):
-        proc = subprocess.run([runner, "--module", module, "run", path], cwd=ROOT,
-                              env=environment, capture_output=True, text=True,
-                              timeout=TIMEOUT)
-    rows = logged(proc.stdout)
-    assert proc.returncode == 1, proc
-    assert tag.read_text() == "4"
-    assert any(row["node"] == "lattice" and row["status"] == "error" and
-               "unknown fields" in row["diagnostic"] for row in rows), rows
+    path = flow_file(root, nodes + lattice_name_nodes(name), native=True)
+    with lattice_server(server, root, "unknown") as (_state, env, _fixture):
+        with running(runner, "--module", module, "run", path, env=env) as proc:
+            rows = complete(proc)
+    assert {row["event"] for row in rows} == {1}, rows
+    assert name.read_text() == "Training fixture"
 
 
 def lattice_dual(runner, root, module, server):
-    with bound_udp() as first, bound_udp() as second, TemporaryFile(mode="w+") as log:
-        nodes = []
-        for name, sink in (("first", first), ("second", second)):
-            nodes += [
-                card(name, "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 65536}),
-                card(f"{name}-info", "lattice.field.info", event=output(name, "event")),
-                card(f"{name}-text", "core.cast", {"type": "text"},
-                     value=output(f"{name}-info", "root_id")),
-                card(f"{name}-bytes", "core.cast", {"type": "octets"},
-                     value=output(f"{name}-text", "value")),
-                card(f"{name}-send", "udp.send", {"address": HOST, "port": sink.getsockname()[1]},
-                     data=output(f"{name}-bytes", "value")),
-            ]
-        path = flow_file(root, nodes, native=True)
-        with lattice_server(server, root, "snapshot") as (_state, environment, _fixture):
-            with running(runner, "--module", module, "run", path, env=environment,
-                         stdout=log) as proc:
-                roots = [int(first.recv(65507)), int(second.recv(65507))]
-                rows = complete_file(proc, log)
-    assert roots[0] != roots[1], roots
-    assert not [row for row in rows if row["status"] == "error"], rows
+    nodes = [card(name, "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 65536})
+             for name in ("first", "second")]
+    path = flow_file(root, nodes, native=True)
+    with lattice_server(server, root, "snapshot") as (_state, env, _fixture):
+        with running(runner, "--module", module, "run", path, env=env) as proc:
+            rows = complete(proc)
+    assert sorted(row["event"] for row in rows) == [1, 2], rows
+    assert sorted(row["node"] for row in rows) == ["first", "second"], rows
 
 
 def lattice_lifecycle(executable, root, module, server):
@@ -1389,11 +1456,12 @@ def run_scenario(scenario, runner, module, encoder, consumer, lattice_events_mod
             "runtime": lambda: run(consumer, module),
             "lattice-snapshot": lambda: lattice_snapshot(runner, root, lattice_events_module, server),
             "lattice-components": lambda: lattice_components(runner, root, lattice_events_module, server),
+            "lattice-power": lambda: lattice_power(runner, root, lattice_events_module, server),
             "lattice-live": lambda: lattice_live(runner, root, lattice_events_module,
                                                  server, expected_helpers),
             "lattice-auth": lambda: lattice_auth(runner, root, lattice_events_module, server),
             "lattice-oversize": lambda: lattice_oversize(runner, root, lattice_events_module, server),
-            "lattice-abort": lambda: lattice_abort(runner, root, lattice_events_module, server),
+            "lattice-unknown": lambda: lattice_unknown(runner, root, lattice_events_module, server),
             "lattice-dual": lambda: lattice_dual(runner, root, lattice_events_module, server),
             "lattice-lifecycle": lambda: lattice_lifecycle(lifecycle, root, lattice_events_module, server),
         }

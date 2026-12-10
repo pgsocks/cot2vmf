@@ -45,7 +45,7 @@ static uint64_t now_ns()
 static sp_status lattice_sink(void *, uint64_t, const sp_value *const *in,
 	size_t, sp_emit, void *, sp_diagnostic *)
 {
-	sp_span id = sp_get_span(in[0]);
+	sp_span id = sp_get_span(sp_get_item(in[0], 0));
 	char expected[32];
 	int size = snprintf(expected, sizeof(expected), "bench-%zu",
 		result->lattice_messages++);
@@ -79,7 +79,7 @@ static sp_status plan_sink(sp_settings, const char *const *,
 
 static sp_status register_sinks(const sp_host_v5 *host)
 {
-	static const sp_port identifier[] = {{"value", "octets", 0}};
+	static const sp_port identifier[] = {{"value", "optional<text>", 0}};
 	static const sp_port packet[] = {{"data", "octets", 0}};
 	static const sp_action actions[] = {
 		{"benchmark.entity-id", "Benchmark Entity ID", identifier, 1,
@@ -159,17 +159,11 @@ static std::string flow_document(const lattice_benchmark_case &workload,
 	else if (workload.positions)
 		nodes += R"(,"components":["aliases","location"])";
 	nodes += "}";
-	nodes += R"(},{"id":"identity","action":"lattice.field.path",
+	nodes += R"(},{"id":"identity","action":"lattice.get.text",
 		"settings":{"path":"entity.entity_id"},
-		"inputs":{"event":{"node":"lattice","output":"event"}}},
-		{"id":"match","action":"optional.each",
-		"inputs":{"value":{"node":"identity","output":"event"}}},
-		{"id":"field","action":"lattice.field.info",
-		"inputs":{"event":{"node":"match","output":"value"}}},
-		{"id":"part","action":"optional.each",
-		"inputs":{"value":{"node":"field","output":"part"}}},
+		"inputs":{"message":{"node":"lattice","output":"message"}}},
 		{"id":"check","action":"benchmark.entity-id",
-		"inputs":{"value":{"node":"part","output":"value"}}})";
+		"inputs":{"value":{"node":"identity","output":"value"}}})";
 	if (udp_port)
 		nodes += R"(,{"id":"udp","action":"udp.receive",
 			"settings":{"address":"127.0.0.1","port":)" +
@@ -308,6 +302,7 @@ int main(int argc, char **argv)
 	bool success = opened && drive(flow, *workload, argv[3], udp_port,
 		measure, diagnostic);
 	uint64_t finished = now_ns();
+	size_t planned = sp_flow_memory_bytes(flow);
 	sp_flow_destroy(flow);
 	sp_runtime_destroy(runtime);
 	double cleanup = (now_ns() - finished) / 1000000.0;
@@ -330,14 +325,15 @@ int main(int argc, char **argv)
 		"\"poll_max_ms\":%.6f,\"dispatch_p99_ms\":%.6f,"
 		"\"udp_p99_ms\":%.6f,\"lattice_events\":%zu,\"udp_events\":%zu,"
 		"\"lattice_events_per_second\":%.3f,\"elapsed_seconds\":%.6f,"
-		"\"cleanup_ms\":%.6f,\"upstream_stalled\":%s,"
+		"\"planned_pool_bytes\":%zu,\"cleanup_ms\":%.6f,"
+		"\"upstream_stalled\":%s,"
 		"\"runner_peak_rss_kib\":%ld,\"child_peak_rss_kib\":%ld}\n",
 		measure.pumps.size(), percentile(measure.pumps, 50),
 		percentile(measure.pumps, 95), percentile(measure.pumps, 99),
 		percentile(measure.pumps, 100), percentile(measure.events, 99),
 		percentile(measure.udp, 99), measure.lattice_messages,
 		measure.udp.size(), measure.lattice_messages / elapsed, elapsed,
-		cleanup, measure.upstream_stalled ? "true" : "false",
+		planned, cleanup, measure.upstream_stalled ? "true" : "false",
 		runner.ru_maxrss, children.ru_maxrss);
 	return 0;
 }
