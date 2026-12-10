@@ -26,6 +26,7 @@ const integerBounds = {
 const decimalInteger = /^-?\d+$/;
 const numericType = type => type === "f64" || Object.hasOwn(integerBounds, type);
 const arithmeticActions = new Set(["core.add", "core.subtract", "core.multiply", "core.divide"]);
+const integerRoundAction = "core.round";
 const groups = {core: "Logic", array: "Arrays", file: "Files", udp: "UDP",
 	multicast: "Multicast", tak: "TAK", cot: "CoT", xml: "XML", json: "JSON",
 	vmf: "VMF", "vmf.field": "VMF Fields", "vmf.fields": "VMF Field Batches",
@@ -310,7 +311,8 @@ function addCard(action) {
 	}
 	if (groupOf(action.name) === "record")
 		card.settings.type = `record<${Object.keys(records())[0]}>`;
-	if (arithmeticActions.has(action.name)) card.settings.type = "i64";
+	if (arithmeticActions.has(action.name) || action.name === integerRoundAction)
+		card.settings.type = "i64";
 	nodes().push(card);
 	panelMode = "card";
 	selected = card.id;
@@ -1044,8 +1046,10 @@ function addSetting(form, card, setting, owner) {
 		return;
 	}
 	if (key === "type") {
-		if (arithmeticActions.has(card.action)) {
-			const choices = primitiveTypes.filter(numericType).map(type => [type, type]);
+		if (arithmeticActions.has(card.action) || card.action === integerRoundAction) {
+			const types = card.action === integerRoundAction ?
+				Object.keys(integerBounds) : primitiveTypes.filter(numericType);
+			const choices = types.map(type => [type, type]);
 			picker(form, key, choices, value || "", next => { change(next); edit(); render(); });
 			return;
 		}
@@ -1213,7 +1217,8 @@ function bindingRow(container, port, binding, change, card, owner) {
 	else if (binding?.absent) choice = "absent";
 	else if (typeof binding?.type === "string") {
 		choice = "literal";
-		if (arithmeticActions.has(card?.action) && binding.type !== type) {
+		if ((arithmeticActions.has(card?.action) ||
+		integerRoundAction === card?.action) && binding.type !== type) {
 			choice = "incompatible-literal";
 			candidates.set(choice, [`Incompatible ${binding.type} literal · ${pretty(binding.value)}`, binding]);
 		}

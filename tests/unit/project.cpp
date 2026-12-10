@@ -286,6 +286,78 @@ TEST(Arithmetic, ComputesResultsInTheOperandType)
 	}
 }
 
+static string round_flow(const char *type, const char *value)
+{
+	return project("{}", R"(,{"id":"rounded","action":"core.round",)"
+		R"("settings":{"type":")" + string(type) + R"("},"inputs":)"
+		R"({"value":{"type":"f64","value":)" + string(value) +
+		R"(}}},{"id":"probe","action":"project.probe","inputs":)"
+		R"({"in":{"node":"rounded","output":"value"}}})", "{}", true);
+}
+
+TEST(Arithmetic, RoundsFiniteValuesToIntegerTypes)
+{
+	const struct {
+		const char *type, *value;
+		int64_t signed_value;
+		uint64_t unsigned_value;
+	} cases[] = {
+		{"i64", "-3.5", -4, 0},
+		{"i64", "-3.49", -3, 0},
+		{"i64", "3.5", 4, 0},
+		{"u64", "0.5", 0, 1},
+		{"u64", "3.49", 0, 3},
+		{"u64", "3.5", 0, 4},
+	};
+	for (const auto &c : cases) {
+		ProjectRun run;
+		ASSERT_EQ(SP_OK, run.compile(round_flow(c.type, c.value)))
+			<< run.diag.text;
+		ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+		ASSERT_EQ(1u, samples.size());
+		const sp_value *result = samples.front().value;
+		ASSERT_STREQ(c.type, sp_value_type(result));
+		if (!strcmp(c.type, "i64"))
+			EXPECT_EQ(c.signed_value, sp_get_i64(result));
+		else
+			EXPECT_EQ(c.unsigned_value, sp_get_u64(result));
+	}
+}
+
+TEST(Arithmetic, RejectsOutOfRangeRoundedValues)
+{
+	const struct {
+		const char *type, *value, *error;
+	} cases[] = {
+		{"u64", "-0.5", "u64 range"},
+		{"i64", "9.223372036854776e18", "i64 range"},
+	};
+	auto report = [](void *user, const sp_outcome *outcome) {
+		if (!strcmp(outcome->node, "rounded") && outcome->diagnostic)
+			*static_cast<string *>(user) = outcome->diagnostic;
+	};
+	for (const auto &c : cases) {
+		ProjectRun run;
+		ASSERT_EQ(SP_OK, run.compile(round_flow(c.type, c.value)))
+			<< run.diag.text;
+		ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag));
+		string diagnostic;
+		EXPECT_EQ(SP_ERROR, sp_graph_run(run.graph, 1, nullptr, report,
+			&diagnostic, &run.diag));
+		EXPECT_NE(string::npos, diagnostic.find(c.error)) << diagnostic;
+		EXPECT_TRUE(samples.empty());
+	}
+}
+
+TEST(Arithmetic, RequiresAnIntegerRoundTarget)
+{
+	ProjectRun run;
+	EXPECT_EQ(SP_ERROR, run.compile(round_flow("f64", "1.0")));
+	EXPECT_NE(string::npos, string(run.diag.text).find("round requires"))
+		<< run.diag.text;
+	EXPECT_EQ(0u, opened);
+}
+
 TEST(Arithmetic, ReportsUnrepresentableResultsAndZeroDivisors)
 {
 	const struct {

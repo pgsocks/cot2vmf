@@ -251,6 +251,20 @@ static number_type numeric_type(const char *type)
 	return NOT_NUMBER;
 }
 
+static sp_status round_type_setting(void **state, sp_settings settings,
+	const sp_value *const *in, size_t count, sp_diagnostic *diag)
+{
+	sp_status status = type_setting(state, settings, in, count, diag);
+	if (status != SP_OK)
+		return status;
+	const char *type = static_cast<const char *>(*state);
+	if (!strcmp(type, "i64") || !strcmp(type, "u64"))
+		return SP_OK;
+	sp_deallocate(*state);
+	*state = nullptr;
+	return sp_fail(diag, "round requires i64 or u64 output");
+}
+
 static sp_value *cast_string(const sp_value *in, const char *to, bool fixed)
 {
 	sp_span span = sp_get_span(in);
@@ -425,6 +439,27 @@ static sp_value *cast_value(const sp_value *in, const char *from,
 	return nullptr;
 }
 
+static sp_status round_to_integer(void *state, uint64_t,
+	const sp_value *const *in, size_t, sp_emit emit, void *context,
+	sp_diagnostic *diag)
+{
+	double value = round(sp_get_f64(in[0]));
+	const char *type = static_cast<const char *>(state);
+	sp_value *result = nullptr;
+	if (!isfinite(value))
+		return sp_fail(diag, "rounded value is not finite");
+	if (!strcmp(type, "i64")) {
+		if (value < -0x1p63 || value >= 0x1p63)
+			return sp_fail(diag, "rounded value exceeds i64 range");
+		result = sp_make_i64_class(static_cast<int64_t>(value), 0);
+	} else {
+		if (value < 0 || value >= 0x1p64)
+			return sp_fail(diag, "rounded value exceeds u64 range");
+		result = sp_make_u64_class(static_cast<uint64_t>(value), 0);
+	}
+	return sp_emit_owned(emit, context, 0, result);
+}
+
 static sp_status cast(void *state, uint64_t, const sp_value *const *in, size_t,
 	sp_emit emit, void *context, sp_diagnostic *diag)
 {
@@ -533,6 +568,7 @@ const sp_allocation_class *sp_builtin_cast_class()
 static const sp_setting types[] = {{"type", "text", 1}};
 static const sp_port one[] = {{"value", "$type", 0}};
 static const sp_port any[] = {{"value", "any", 0}};
+static const sp_port real[] = {{"value", "f64", 0}};
 static const sp_port branches[] = {
 	{"true", "$type", SP_OPTIONAL}, {"false", "$type", SP_OPTIONAL}};
 static const sp_port optional_one[] = {{"value", "$type", SP_OPTIONAL}};
@@ -648,6 +684,21 @@ static sp_status plan_arithmetic(sp_settings, const char *const *,
 		sp_plan_fresh_output(0, 0) ? SP_OK : SP_ERROR;
 }
 
+static sp_status plan_round(sp_settings settings,
+	const char *const *input_types, const sp_value_bound *inputs,
+	size_t input_count, const char *const *output_types,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *diag)
+{
+	if (input_count != 1 || output_count != 1 ||
+		strcmp(input_types[0], "f64") ||
+		(strcmp(output_types[0], "i64") &&
+		 strcmp(output_types[0], "u64")))
+		return sp_fail(diag, "round requires f64 input and i64 or u64 output");
+	return sp_builtin_cast_plan(settings, input_types, inputs, input_count,
+		output_types, outputs, output_count, memory, diag);
+}
+
 sp_status sp_register_arithmetic(const sp_host_v5 *host)
 {
 	static const sp_port operands[] = {
@@ -662,6 +713,9 @@ sp_status sp_register_arithmetic(const sp_host_v5 *host)
 		{"core.divide", "Divide", operands, 2, one, 1, types, 1, 0,
 		 nullptr, nullptr, divide, nullptr}
 	};
+	static const sp_action round_card = {
+		"core.round", "Round", real, 1, one, 1, types, 1, 0,
+		round_type_setting, nullptr, round_to_integer, sp_deallocate};
 	static const sp_allocation_class scalar = {
 		sp_value_allocation_size(0), 0, 1};
 	for (const auto &card : cards) {
@@ -674,6 +728,13 @@ sp_status sp_register_arithmetic(const sp_host_v5 *host)
 		    host->require_class_allocations(host->context, &card))
 			return SP_ERROR;
 	}
+	const sp_allocation_class *classes = sp_builtin_cast_class();
+	if (host->add_action(host->context, &round_card) ||
+	    host->add_memory_plan(host->context, &round_card, plan_round) ||
+	    host->add_allocation_classes(host->context, &round_card, classes, 2) ||
+	    host->require_class_outputs(host->context, &round_card) ||
+	    host->require_class_allocations(host->context, &round_card))
+		return SP_ERROR;
 	return SP_OK;
 }
 
