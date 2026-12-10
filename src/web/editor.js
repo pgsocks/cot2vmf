@@ -173,8 +173,38 @@ const portDefinitions = map => Object.entries(map || {}).map(([name, spec]) => (
 const outputPort = spec => ({
 	name: "value", type: spec?.optional ? `optional<${spec.type}>` : spec?.type || "?",
 });
+const optionalMapLabels = new Map([["optional.map", "Optional Map"],
+	["optional.flat-map", "Optional Flat Map"]]);
+
+function optionalMapPorts(action, pipeline) {
+	if (!pipeline) return undefined;
+	const params = Object.values(pipeline.inputs);
+	if (params.length !== 1 || acceptsAbsence(params[0])) return undefined;
+	const result = outputPort(pipeline.result).type;
+	if (action === "optional.flat-map" && composite(result)?.kind !== "optional") return undefined;
+	return {input: `optional<${params[0].type}>`,
+		output: action === "optional.map" ? `optional<${result}>` : result};
+}
+
+function reachesPipeline(name, target, seen = new Set()) {
+	if (name === target) return true;
+	if (seen.has(name)) return false;
+	seen.add(name);
+	const reaches = next => next && reachesPipeline(next, target, seen);
+	return owns(pipelines(), name)?.clauses.some(clause =>
+		reaches(clause.tailcall?.pipeline) || clause.nodes.some(node =>
+			reaches(node.call) || (optionalMapLabels.has(node.action) && reaches(node.settings?.pipeline))));
+}
 
 function cardDefinition(card) {
+	if (isProject() && optionalMapLabels.has(card.action)) {
+		const target = card.settings?.pipeline;
+		const signature = optionalMapPorts(card.action, owns(pipelines(), target));
+		const title = optionalMapLabels.get(card.action);
+		return {label: target ? `${title} · ${target}` : title, settings: [{name: "pipeline"}],
+			inputs: [{name: "value", type: signature?.input || "optional<$A>"}],
+			outputs: [{name: "value", type: signature?.output || "?"}]};
+	}
 	if (card.call) {
 		const definition = owns(pipelines(), card.call);
 		return definition && {label: cardAction(card), settings: [],
@@ -241,6 +271,7 @@ function refreshPalette() {
 		(action.name !== "vmf.message" || exactLists()) &&
 		(view.kind !== "pipeline" || action.callable));
 	if (isProject()) {
+		for (const [name, label] of optionalMapLabels) available.push({name, label});
 		if (Object.keys(records()).length) {
 			for (const name of ["record.make", "record.get"])
 				available.push({name, label: cardDefinition({action: name}).label});
@@ -963,6 +994,23 @@ function addSetting(form, card, setting, owner) {
 	const key = setting.name;
 	const value = card.settings[key];
 	const change = next => setEntry(card.settings, key, next);
+	if (key === "pipeline" && optionalMapLabels.has(card.action)) {
+		const actual = bindingType(card.inputs?.value);
+		const choices = [["", "Choose a pipeline"]];
+		for (const [name, pipeline] of Object.entries(pipelines())) {
+			const signature = optionalMapPorts(card.action, pipeline);
+			if (!signature || (actual && !/[$?]/.test(actual) && !matches(signature.input, actual)) ||
+				(view.kind === "pipeline" && reachesPipeline(name, view.name))) continue;
+			choices.push([name, name]);
+		}
+		if (choices.length === 1) choices[0][1] = "No compatible pipelines";
+		if (value && !choices.some(([name]) => name === value))
+			choices.push([value, `Incompatible pipeline · ${value}`]);
+		picker(form, key, choices, value || "", next => {
+			change(next || undefined); edit(); render();
+		});
+		return;
+	}
 	if (setting.type === "bool") {
 		booleanField(form, key, value, change, !setting.required);
 		return;
@@ -1117,17 +1165,16 @@ function compatibleEvents(card, port, expected) {
 function bindingRow(container, port, binding, change, card, owner) {
 	const row = element("div", undefined, "input-row");
 	const type = concrete(port.type, card, port.name);
-	const list = listParts(type);
 	const inferred = /\$[A-Z]/.test(type);
-	const generic = exactLists() && list && (list[2] === undefined || list[2] === "N");
+	const generic = exactLists() && /\[N?\]/.test(type);
 	const key = draftKey(card ? mappingDraftName(card, owner) + ".inputs." + port.name :
 		"clause." + port.name);
 	row.append(element("h4", `${port.name} · ${type}${port.optional ? " · optional" : ""}`));
 	const candidates = new Map(port.family ? [] : [["", ["Unbound", undefined]]]);
 	if (port.allowAbsent) candidates.set("absent", ["Absent", {absent: true}]);
 	if (inferred || type === "any" || type === "?" || supportedType(type, literalTypes()) || generic) {
-		const initial = generic ? `${list[1]}[0]` : type === "any" || type === "?" ?
-			"text" : type.replace(/\$[A-Z]/g, "text");
+		const initial = (generic ? type.replace(/\[N?\]/g, "[0]") : type === "any" || type === "?" ?
+			"text" : type).replace(/\$[A-Z]/g, "text");
 		candidates.set("literal", ["Typed literal", {type: initial}]);
 	}
 	const available = compatibleEvents(card, port, type);

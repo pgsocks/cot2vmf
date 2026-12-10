@@ -865,6 +865,38 @@ def nested_tuples(runner, root):
     assert invalid.returncode and "pair.second: required binding" in invalid.stderr, invalid
 
 
+def optional_readings(runner, root):
+    source = root / "trigger"
+    source.touch()
+    path = root / "flow.json"
+    with bound_udp() as sink:
+        nodes = [
+            card("read", "file.read", {"path": str(source), "max_bytes": 1}),
+            card("none", "optional.none", {"type": "u64"}),
+            card("zero", "optional.some", value={"type": "u64", "value": 0}),
+            card("readings", "array.make", {"type": "optional<u64>"}, **{
+                "item.0": output("zero", "value"), "item.1": output("none", "value"),
+                "item.2": {"type": "optional<u64>", "value": {"some": 7}}}),
+            card("items", "array.each", array=output("readings", "array")),
+            card("item", "tuple.unpack2", tuple=output("items", "value")),
+            card("map", "optional.map", {"pipeline": "show"}, value=output("item", "second")),
+            card("present", "optional.each", value=output("map", "value")),
+            card("bytes", "core.cast", {"type": "octets"}, value=output("present", "value")),
+            card("send", "udp.send", {"address": HOST, "port": sink.getsockname()[1]},
+                 data=output("bytes", "value")),
+        ]
+        show = {"inputs": {"n": {"type": "u64"}}, "result": {"type": "text"},
+                "clauses": [{"nodes": [card("format", "core.cast", {"type": "text"},
+                                            value={"var": "n"})],
+                             "return": output("format", "value")}]}
+        path.write_text(json.dumps({"format": "stream-pipeline/3", "event_queue_capacity": 1,
+                                    "entry": {"name": "main", "nodes": nodes},
+                                    "records": {}, "pipelines": {"show": show}}))
+        events = logged(run(runner, "run", path))
+        assert sum(row["node"] == "send" and row["status"] == "ok" for row in events) == 2
+        assert [sink.recv(16), sink.recv(16)] == [b"0", b"7"]
+
+
 def transform_lifetimes(runner, root):
     source = root / "numbers"
     source.write_text("[13,24,35]")
@@ -1315,6 +1347,7 @@ def run_scenario(scenario, runner, module, encoder, consumer, lattice_events_mod
             "plugins": lambda: plugins(runner, root, module),
             "json-child-events": lambda: json_child_events(runner, root),
             "nested-tuples": lambda: nested_tuples(runner, root),
+            "optional-readings": lambda: optional_readings(runner, root),
             "transform-lifetimes": lambda: transform_lifetimes(runner, root),
             "buffered-json": lambda: buffered_json(runner, root),
             "runtime": lambda: run(consumer, module),

@@ -965,4 +965,190 @@ TEST(ProducerCompiler, RejectsConnectionsAcrossEventDomains)
 	EXPECT_NE(nullptr, std::strstr(run.diagnostic.text, "event domains"));
 }
 
+struct observed_item {
+	uint64_t id;
+	uint64_t index;
+	uint64_t value;
+};
+
+static std::vector<observed_item> observed_items;
+
+static sp_status observe_item(void *, uint64_t id, const sp_value *const *in,
+	size_t, sp_emit, void *, sp_diagnostic *)
+{
+	observed_items.push_back({id, sp_get_u64(sp_get_item(in[0], 0)),
+		sp_get_u64(sp_get_item(in[0], 1))});
+	return SP_OK;
+}
+
+static sp_status register_item_sink(const sp_host_v5 *host)
+{
+	static const sp_port pair[] = {{"item", "tuple<u64,u64>", 0}};
+	static const sp_action action = {"fixture.observe-item", "Observe item",
+		pair, 1, nullptr, 0, nullptr, 0, 0, nullptr, nullptr,
+		observe_item, nullptr};
+	if (host->add_action(host->context, &action) != SP_OK ||
+	    host->add_memory_plan(host->context, &action, plan_fixture) != SP_OK)
+		return SP_ERROR;
+	return host->require_class_allocations(host->context, &action);
+}
+
+TEST(ArrayProducer, ReusesCapacityOneAcrossNestedRows)
+{
+	producer_fixture run;
+	observed_items.clear();
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+		register_producers, &run.diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+		register_item_sink, &run.diagnostic));
+	ASSERT_EQ(SP_OK, run.compile(R"({
+		"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"event_queue_capacity":1,"entry":{"name":"main","nodes":[
+		{"id":"source","action":"fixture.batch"},
+		{"id":"rows","action":"array.each","inputs":{"array":{
+		  "type":"u64[2][2]","value":[[11,12],[13,14]]}}},
+		{"id":"row","action":"tuple.unpack2","inputs":{
+		  "tuple":{"node":"rows","output":"value"}}},
+		{"id":"cells","action":"array.each","inputs":{
+		  "array":{"node":"row","output":"second"}}},
+		{"id":"seen","action":"fixture.observe-item","inputs":{
+		  "item":{"node":"cells","output":"value"}}},
+		{"id":"empty","action":"array.each","inputs":{"array":{
+		  "type":"u64[0]","value":[]}}},
+		{"id":"empty_sink","action":"fixture.observe-item","inputs":{
+		  "item":{"node":"empty","output":"value"}}}
+		]}})")) << run.diagnostic.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diagnostic));
+	ASSERT_EQ(SP_OK, sp_graph_run(run.graph, 0, nullptr, nullptr, nullptr,
+		&run.diagnostic)) << run.diagnostic.text;
+	ASSERT_EQ(4u, observed_items.size());
+	for (size_t i = 0; i < observed_items.size(); ++i) {
+		EXPECT_EQ(11 + i, observed_items[i].value);
+		EXPECT_EQ(i % 2, observed_items[i].index);
+		if (i)
+			EXPECT_GT(observed_items[i].id, observed_items[i - 1].id);
+	}
+}
+
+TEST(ArrayProducer, ReservesTheSameProducerStorageForLongerInputs)
+{
+	size_t overhead = 0;
+	for (size_t length : {2u, 128u}) {
+		std::string type = "u64[" + std::to_string(length) + "]";
+		std::string numbers = "1";
+		for (size_t i = 1; i < length; ++i)
+			numbers += ",1";
+		std::string flow = R"({"format":"stream-pipeline/3",
+			"records":{},"pipelines":{},"event_queue_capacity":1,
+			"entry":{"name":"main","nodes":[
+			{"id":"source","action":"fixture.batch"},
+			{"id":"data","action":"core.constant","settings":{
+			"type":")" + type + R"("},"inputs":{"value":{"type":")" +
+			type + R"(","value":[)" + numbers + "]}}}";
+		size_t baseline = 0;
+		for (bool iterator : {false, true}) {
+			producer_fixture run;
+			ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+				register_producers, &run.diagnostic));
+			if (iterator)
+				flow += R"(,{"id":"each","action":"array.each",
+					"inputs":{"array":{
+					"node":"data","output":"value"}}})";
+			ASSERT_EQ(SP_OK, run.compile((flow + "]}}").c_str()))
+				<< run.diagnostic.text;
+			size_t bytes = sp_graph_memory_bytes(run.graph);
+			if (!iterator) {
+				baseline = bytes;
+				continue;
+			}
+			ASSERT_GT(bytes, baseline);
+			if (!overhead)
+				overhead = bytes - baseline;
+			else
+				EXPECT_EQ(overhead, bytes - baseline);
+		}
+	}
+}
+
+TEST(ArrayProducer, ForwardsMaximumTextItemBoundFromLiteralsAndBuiltLists)
+{
+	for (bool assemble : {false, true}) {
+		producer_fixture run;
+		planned_cards = 0;
+		ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+			register_producers, &run.diagnostic));
+		ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+			register_planned_text, &run.diagnostic));
+		std::string flow = R"({"format":"stream-pipeline/3",
+			"records":{},"pipelines":{},"entry":{
+			"name":"main","nodes":[
+			{"id":"source","action":"fixture.batch"},)";
+		if (assemble)
+			flow += R"({"id":"list","action":"array.make",
+				"settings":{"type":"text"},"inputs":{
+				"item.0":{"type":"text","value":"1"},
+				"item.1":{"type":"text","value":"12345"}}},)";
+		flow += R"({"id":"each","action":"array.each","inputs":{
+			"array":)";
+		flow += assemble ? R"({"node":"list","output":"array"})" :
+			R"({"type":"text[2]","value":["1","12345"]})";
+		flow += R"(}},{"id":"pair","action":"tuple.unpack2","inputs":{
+			"tuple":{"node":"each","output":"value"}}},
+			{"id":"check","action":"fixture.planned-text","inputs":{
+			"value":{"node":"pair","output":"second"}}},
+			{"id":"bytes","action":"core.cast",
+			"settings":{"type":"octets"},"inputs":{
+			"value":{"node":"pair","output":"second"}}}]}})";
+		ASSERT_EQ(SP_OK, run.compile(flow.c_str()))
+			<< run.diagnostic.text;
+		EXPECT_EQ(1u, planned_cards);
+		EXPECT_EQ(0u, sp_graph_buffer_pool_bytes(run.graph));
+		ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diagnostic));
+		EXPECT_EQ(SP_OK, sp_graph_run(run.graph, 0, nullptr, nullptr,
+			nullptr, &run.diagnostic)) << run.diagnostic.text;
+	}
+}
+
+TEST(ArrayProducer, EmptyTextListNeedsNoBufferForItsChildren)
+{
+	producer_fixture run;
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+		register_producers, &run.diagnostic));
+	ASSERT_EQ(SP_OK, run.compile(R"({
+		"format":"stream-pipeline/3","records":{},"pipelines":{},
+		"entry":{"name":"main","nodes":[
+		{"id":"source","action":"fixture.batch"},
+		{"id":"each","action":"array.each","inputs":{"array":{
+			"type":"text[0]","value":[]}}},
+		{"id":"parts","action":"tuple.unpack2","inputs":{
+			"tuple":{"node":"each","output":"value"}}},
+		{"id":"cast","action":"core.cast","settings":{"type":"octets"},
+			"inputs":{"value":{"node":"parts","output":"second"}}}
+		]}})")) << run.diagnostic.text;
+	EXPECT_EQ(0u, sp_graph_buffer_pool_bytes(run.graph));
+}
+
+TEST(ArrayProducer, RequiresExactItemsInLegacyFlows)
+{
+	const char *head = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"fixture.batch"},
+		{"id":"items","action":"array.each","inputs":{"array":{
+			"type":")";
+	for (const char *type : {"u64[1]", "u64[]"}) {
+		producer_fixture run;
+		ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+			register_producers, &run.diagnostic));
+		std::string flow = std::string(head) + type +
+			R"(","value":[42]}}}]})";
+		if (!strcmp(type, "u64[1]"))
+			EXPECT_EQ(SP_OK, run.compile(flow.c_str()))
+				<< run.diagnostic.text;
+		else {
+			EXPECT_EQ(SP_ERROR, run.compile(flow.c_str()));
+			EXPECT_NE(nullptr, strstr(run.diagnostic.text,
+				"requires an exact list"));
+		}
+	}
+}
+
 }

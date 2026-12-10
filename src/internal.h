@@ -64,6 +64,7 @@ sp_value *sp_from_json(const sp_registry *registry, const char *type,
 	bool fixed_lists = false);
 
 sp_status sp_register_new_core(const sp_host_v5 *host);
+sp_status sp_register_array_each(const sp_host_v5 *host);
 sp_status sp_builtin_register(const sp_host_v3 *host);
 sp_status sp_builtin_cast_plan(sp_settings settings,
 	const char *const *input_types, const sp_value_bound *inputs,

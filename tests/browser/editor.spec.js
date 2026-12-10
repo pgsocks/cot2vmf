@@ -1144,3 +1144,75 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		await fs.rm(dir, {recursive: true, force: true});
 	}
 });
+
+test("resolve Optional transformations and array item tuples after reload", async ({page}) => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-optional-map-"));
+	const file = path.join(dir, "flow.json");
+	const pair = "tuple<octets,optional<u64>>";
+	const maybe = "optional<u64>";
+	const unary = (type, result, binding) => ({inputs: {x: {type}}, result: {type: result},
+		clauses: [{nodes: [], return: binding}]});
+	await fs.writeFile(file, JSON.stringify({format: "stream-pipeline/3", records: {},
+		pipelines: {
+			read: unary(pair, maybe, {type: maybe, value: {none: true}}),
+			keep: unary(maybe, maybe, {var: "x"}),
+			number: unary("u64", "u64", {var: "x"}),
+		}, entry: {name: "main", nodes: [
+			{id: "source", action: "file.read", settings: {path: file, max_bytes: 8192}},
+			{id: "rows", action: "array.make", settings: {type: "octets"},
+				inputs: {"item.0": ref("source", "data")}},
+		]}}));
+	const port = await freeHttp();
+	const service = spawn(path.resolve(runner), ["serve", file, "--port", String(port)], {stdio: "ignore"});
+	try {
+		const url = `http://${host}:${port}`;
+		await waitHttp(url, service);
+		await page.goto(url);
+		const click = name => page.getByRole("button", {name, exact: true}).click();
+		const config = page.getByRole("complementary", {name: "Card configuration"});
+		const select = name => config.getByLabel(name, {exact: true});
+		const connect = (port, id, output = "value") =>
+			select(port + " binding").selectOption(JSON.stringify(ref(id, output)));
+		const tile = id => page.getByRole("button", {name: "Configure " + id, exact: true});
+
+		await click("None");
+		await select("type").selectOption("u64");
+		await click("Pack Tuple (2)");
+		await connect("first", "source", "data");
+		await connect("second", "none-1");
+		await click("Some");
+		await connect("value", "pack2-1", "tuple");
+		await click("Optional Map");
+		await connect("value", "some-1");
+		await expect(select("pipeline").locator("option[value=number]")).toHaveCount(0);
+		await select("pipeline").selectOption("read");
+		await expect(tile("map-1")).toContainText("Optional Map · read");
+		await expect(tile("map-1")).toContainText("value · optional<optional<u64>>");
+		await click("Optional Flat Map");
+		await connect("value", "map-1");
+		await expect(select("pipeline").locator("option[value=number]")).toHaveCount(0);
+		await select("pipeline").selectOption("keep");
+		await click("Is Present");
+		await connect("value", "flat-map-1");
+		await click("Each Array Item");
+		await connect("array", "rows", "array");
+		await expect(tile("each-1")).toContainText("value · tuple<u64,octets>");
+		await click("Save flow");
+		await expect(page.getByRole("status")).toHaveText("Flow saved");
+		await page.reload();
+		await expect(tile("map-1")).toContainText("value · optional<optional<u64>>");
+		await tile("flat-map-1").click();
+		await expect(select("pipeline")).toHaveValue("keep");
+		await expect(select("value binding")).toHaveValue(JSON.stringify(ref("map-1", "value")));
+		await expect(tile("flat-map-1")).toContainText("value · optional<u64>");
+		await expect(tile("each-1")).toContainText("value · tuple<u64,octets>");
+		await run(runner, ["run", file], {timeout: 7000});
+		await click("Pipeline keep");
+		await click("Clause 1");
+		await click("Optional Map");
+		await expect(select("pipeline").locator("option[value=keep]")).toHaveCount(0);
+	} finally {
+		await stop(service);
+		await fs.rm(dir, {recursive: true, force: true});
+	}
+});

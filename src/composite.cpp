@@ -266,7 +266,12 @@ bool sp_composite_path(const char *type, const char *path, char *member)
 	    strlen(type) > SP_TYPE_EXPRESSION_MAX_BYTES)
 		return false;
 	while (*path) {
-		if (*path < '0' || *path > '2' ||
+		if (*path == '*') {
+			char item[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
+			if (!sp_item_type(type, item, sizeof(item)))
+				return false;
+			strcpy(member, item);
+		} else if (*path < '0' || *path > '2' ||
 		    !sp_composite_member(type, *path - '0', member,
 			    SP_TYPE_EXPRESSION_MAX_BYTES + 1))
 			return false;

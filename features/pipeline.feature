@@ -47,6 +47,9 @@ Feature: Run a typed stream pipeline
   Scenario: Unpack a nested tuple and reject a disconnected member before running
     Then the "nested-tuples" pipeline check succeeds
 
+  Scenario: Process present readings from an exact list in order, including zero
+    Then the "optional-readings" pipeline check succeeds
+
   Scenario: Carry each queued number through a named chain of scalar transforms
     Then the "transform-lifetimes" pipeline check succeeds
 

@@ -90,6 +90,77 @@ static sp_status index_item(void *, uint64_t, const sp_value *const *in,
 	return forward(emit, context, 0, sp_get_item(in[0], index));
 }
 
+static sp_status prepare_array_each(void **state, sp_settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
+{
+	*state = sp_allocate_class(2, sizeof(size_t));
+	return *state ? SP_OK : sp_fail(diag, "cannot allocate array cursor");
+}
+
+static sp_status each_array_item(void *state, uint64_t, bool first,
+	const sp_value *const *in, size_t, sp_event_writer *writer,
+	sp_diagnostic *diag)
+{
+	size_t &next = *static_cast<size_t *>(state);
+	if (first)
+		next = 0;
+	size_t count = sp_get_count(in[0]);
+	if (next == count)
+		return SP_END;
+	sp_event_permit permit;
+	if (!sp_event_try_reserve(writer, &permit))
+		return SP_IDLE;
+	const sp_value *item = sp_get_item(in[0], next);
+	char type[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
+	int len = snprintf(type, sizeof(type), "tuple<u64,%s>",
+		sp_value_type(item));
+	if (len < 0 || static_cast<size_t>(len) >= sizeof(type))
+		return sp_fail(diag, "array item tuple type exceeds limit");
+	sp_value *index = sp_make_u64_class(next, 1);
+	const sp_value *members[] = {index, item};
+	const sp_value *pair = sp_make_tuple_class(type, members, 2, 0);
+	sp_value_release(index);
+	if (!pair)
+		return sp_fail(diag, "cannot construct array item tuple");
+	sp_status status = sp_event_push(writer, permit, &pair, 1);
+	sp_value_release(pair);
+	if (status != SP_OK)
+		return status;
+	return ++next == count ? SP_END : SP_OK;
+}
+
+static sp_status plan_array_each(sp_settings, const char *const *types,
+	const sp_value_bound *, size_t, const char *const *,
+	sp_value_bound *outputs, size_t, sp_action_memory *, sp_diagnostic *diag)
+{
+	if (!sp_fixed_type(types[0]))
+		return sp_fail(diag, "array.each requires an exact list");
+	outputs[0] = {true, 2 * sizeof(sp_value *)};
+	return sp_plan_forward_member(0, "1", 0, "*") ? SP_OK : SP_ERROR;
+}
+
+sp_status sp_register_array_each(const sp_host_v5 *host)
+{
+	static const sp_port array_input[] = {{"array", "$A[]", 0}};
+	static const sp_port item_output[] = {{"value", "tuple<u64,$A>", 0}};
+	static const sp_producer producer = {
+		{"array.each", "Each Array Item", array_input, 1,
+			item_output, 1, nullptr, 0, 0, prepare_array_each,
+			nullptr, nullptr, sp_deallocate},
+		each_array_item, nullptr};
+	static const sp_allocation_class classes[] = {
+		{sp_composite_allocation_size("tuple<u64,bool>"), 0, 1},
+		{sp_value_allocation_size(0), 0, 1},
+		{sizeof(size_t), 1, 0}};
+	const sp_action *action = &producer.action;
+	if (host->add_producer(host->context, &producer) != SP_OK ||
+	    host->add_memory_plan(host->context, action, plan_array_each) ||
+	    host->add_allocation_classes(host->context, action, classes, 3) ||
+	    host->require_class_outputs(host->context, action) != SP_OK)
+		return SP_ERROR;
+	return host->require_class_allocations(host->context, action);
+}
+
 static sp_status length(void *, uint64_t, const sp_value *const *in, size_t,
 	sp_emit emit, void *context, sp_diagnostic *)
 {

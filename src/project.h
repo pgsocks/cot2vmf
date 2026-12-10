@@ -12,6 +12,14 @@ enum sp_argument_mode {
 	SP_OUTCOME_ARGUMENT
 };
 
+enum sp_call_mode {
+	SP_CALL_DIRECT,
+	SP_CALL_MAP,
+	SP_CALL_FLAT_MAP
+};
+
+sp_call_mode sp_optional_call_mode(const char *action);
+
 struct sp_parameter {
 	const char *name;
 	const char *type;

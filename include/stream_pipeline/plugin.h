@@ -609,9 +609,11 @@ bool sp_plan_fresh_output(size_t class_index, size_t port);
  */
 bool sp_plan_borrowed_input(size_t port);
 /* The output at output_path comes from the input at input_path. Paths
- * contain zero-based tuple/optional member digits (0..2), or are empty
- * for the whole value. Declare every possible forwarding route for this
- * input. All other references to it must expire with the callback.
+ * contain zero-based tuple/optional member digits (0..2), '*' for any
+ * list element, or are empty for the whole value. A list element bound
+ * covers every element that may appear there. Declare every possible
+ * forwarding route for this input. All other references to it must
+ * expire with the callback.
  * Multiple possible sources for a single output path are permitted.
  * Both paths must resolve to the same concrete type. */
 bool sp_plan_forward_member(size_t output, const char *output_path,

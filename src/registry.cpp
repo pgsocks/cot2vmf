@@ -135,6 +135,7 @@ static bool port_type(const char *type, bool input)
 {
 	return type && (valid_signature(type) || !strcmp(type, "$type") ||
 			       !strcmp(type, "$type[]") ||
+			       !strcmp(type, "optional<$type>") ||
 			       (input && !strcmp(type, "any")));
 }
 
@@ -631,6 +632,7 @@ sp_status sp_registry_init(
 		sp_json_register_backing(&planned) != SP_OK ||
 		sp_builtin_register(&host) != SP_OK ||
 		sp_register_new_core(&planned) != SP_OK ||
+		sp_register_array_each(&planned) != SP_OK ||
 		sp_io_register(&planned) != SP_OK ||
 		sp_tak_register(&bounded) != SP_OK ||
 		sp_xml_register(&host) != SP_OK ||

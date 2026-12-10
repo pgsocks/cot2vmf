@@ -781,6 +781,15 @@ static sp_status declare_clauses(
 	return SP_OK;
 }
 
+sp_call_mode sp_optional_call_mode(const char *action)
+{
+	if (action && !strcmp(action, "optional.map"))
+		return SP_CALL_MAP;
+	if (action && !strcmp(action, "optional.flat-map"))
+		return SP_CALL_FLAT_MAP;
+	return SP_CALL_DIRECT;
+}
+
 struct call_edges {
 	bool *reach;
 	bool *ordinary;
@@ -805,8 +814,14 @@ static sp_status list_calls(
 			yyjson_arr_foreach(clause->nodes, k, count, node)
 			{
 				yyjson_val *call = yyjson_obj_get(node, "call");
-				if (!call)
-					continue;
+				if (!call) {
+					const char *action = text(node, "action");
+					if (sp_optional_call_mode(action) ==
+					    SP_CALL_DIRECT)
+						continue;
+					call = yyjson_obj_get(yyjson_obj_get(
+						node, "settings"), "pipeline");
+				}
 				const char *name = sp_string(call);
 				const sp_pipeline *target =
 					sp_project_pipeline(project, name);

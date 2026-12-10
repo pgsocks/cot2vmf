@@ -223,6 +223,155 @@ string text(const sp_value *value)
 			 : string();
 }
 
+static string mapped_card(const char *action, const char *target,
+	const char *id = "mapped")
+{
+	return ",{\"id\":\"" + string(id) + "\",\"action\":\"" + action +
+		"\",\"settings\":{\"pipeline\":\"" + target +
+		"\"},\"inputs\":{\"value\":{\"node\":\"source\"," +
+		"\"output\":\"text\"}}}";
+}
+
+TEST(ProjectRunner, OptionalMapPreservesReturnedNoneWhileFlatMapForwardsIt)
+{
+	const char *results[] = {
+		R"("result":{"type":"text","optional":true},"clauses":[
+		    {"nodes":[],"return":{"absent":true}}])",
+		R"("result":{"type":"optional<text>"},"clauses":[
+		    {"nodes":[],"return":{"type":"optional<text>",
+		    "value":{"none":true}}}])"};
+	for (const char *result : results) {
+		ProjectRun run;
+		string defs = R"({"nothing":{"inputs":{"x":{"type":"text"}},)";
+		defs += string(result) + "}}";
+		string cards = mapped_card("optional.map", "nothing", "map") +
+			mapped_card("optional.flat-map", "nothing", "flat") +
+			R"(,{"id":"pair","action":"tuple.pack2","inputs":{
+			"first":{"node":"map","output":"value"},
+			"second":{"node":"flat","output":"value"}}},
+			{"id":"probe","action":"project.probe","inputs":{
+			"in":{"node":"pair","output":"tuple"}}})";
+		ASSERT_EQ(SP_OK, run.compile(project(defs, cards, "{}", true)))
+			<< run.diag.text;
+		ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+		ASSERT_EQ(1u, samples.size());
+		const sp_value *mapped = sp_get_item(samples[0].value, 0);
+		const sp_value *flat = sp_get_item(samples[0].value, 1);
+		ASSERT_STREQ("optional<optional<text>>", sp_value_type(mapped));
+		ASSERT_NE(nullptr, sp_get_item(mapped, 0));
+		EXPECT_EQ(nullptr, sp_get_item(sp_get_item(mapped, 0), 0));
+		ASSERT_STREQ("optional<text>", sp_value_type(flat));
+		EXPECT_EQ(nullptr, sp_get_item(flat, 0));
+	}
+}
+
+TEST(ProjectRunner, OptionalCallsSkipNoneAndPropagateCalleeFailures)
+{
+	const char *defs = R"({"echo":{"inputs":{"item":{"type":"text"}},
+		"result":{"type":"text","optional":true},"clauses":[{
+		"nodes":[{"id":"called","action":"project.echo","inputs":{
+		"text":{"var":"item"}}}],
+		"return":{"node":"called","output":"text"}}]}})";
+	for (const char *action : {"optional.map", "optional.flat-map"}) {
+		ProjectRun run;
+		string cards = mapped_card(action, "echo") +
+			R"(,{"id":"probe","action":"project.probe","inputs":{
+			"in":{"node":"mapped","output":"value"}}})";
+		ASSERT_EQ(SP_OK, run.compile(project(defs, cards)))
+			<< run.diag.text;
+		ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag));
+		vector<uint64_t> calls;
+		auto report = [](void *user, const sp_outcome *outcome) {
+			if (!strcmp(outcome->node, "called"))
+				static_cast<vector<uint64_t> *>(user)
+					->push_back(outcome->id);
+		};
+		EXPECT_EQ(SP_ERROR, sp_graph_run(run.graph, 0, nullptr, report,
+			&calls, &run.diag));
+		EXPECT_EQ((vector<uint64_t>{1, 3}), calls);
+		ASSERT_EQ(2u, samples.size());
+		EXPECT_EQ(nullptr, samples[1].value);
+	}
+}
+
+TEST(ProjectRunner, OptionalCallsRequireExplicitlyNestedOptionalInputs)
+{
+	const char *defs = R"({"inspect":{"inputs":{
+		"x":{"type":"optional<u64>"}},"result":{
+		"type":"bool","optional":true},"clauses":[{"nodes":[{
+		"id":"present","action":"optional.is-present","inputs":{
+		"value":{"var":"x"}}}],"return":{
+		"node":"present","output":"value"}}]}})";
+	for (const char *action : {"optional.map", "optional.flat-map"}) {
+		ProjectRun run;
+		string prefix = R"(,{"id":"mapped","action":")" + string(action)
+			+ R"(","settings":{"pipeline":"inspect"},"inputs":{
+			"value":)";
+		const char *suffix = R"(}},{"id":"probe","action":
+			"project.probe","inputs":{"in":{
+			"node":"mapped","output":"value"}}})";
+		for (const char *bad : {R"({"absent":true})",
+		    R"({"type":"optional<u64>","value":{"none":true}})"}) {
+			ASSERT_EQ(SP_ERROR, run.compile(project(defs,
+				prefix + bad + suffix, "{}", true)));
+			EXPECT_NE(string::npos, string(run.diag.text).find(
+				"mapped.value: expected optional<optional<u64>>"));
+		}
+		const char *present = R"({"type":"optional<optional<u64>>",
+			"value":{"some":{"none":true}}})";
+		ASSERT_EQ(SP_OK, run.compile(project(defs,
+			prefix + present + suffix, "{}", true))) << run.diag.text;
+		ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+		ASSERT_EQ(1u, samples.size());
+		const sp_value *result = samples[0].value;
+		if (!strcmp(action, "optional.map"))
+			result = sp_get_item(result, 0);
+		ASSERT_NE(nullptr, result);
+		ASSERT_STREQ("bool", sp_value_type(result));
+		EXPECT_FALSE(sp_get_bool(result));
+	}
+}
+
+TEST(ProjectRunner, OptionalMapResolvesARecursiveListParameter)
+{
+	ProjectRun run;
+	const char *defs = R"({"walk":{"inputs":{"xs":{"type":"u64[N]"}},
+		"decreases":"xs","result":{"type":"bool"},"clauses":[
+		{"patterns":{"xs":{"tag":"empty"}},"nodes":[],
+		"return":{"type":"bool","value":true}},
+		{"patterns":{"xs":{"tag":"cons","tail":"tail"}},"nodes":[],
+		"tailcall":{"pipeline":"walk","inputs":{
+		"xs":{"var":"tail"}}}}]}})";
+	const char *cards = R"(,{"id":"mapped","action":"optional.map",
+		"settings":{"pipeline":"walk"},"inputs":{"value":{
+		"type":"optional<u64[2]>","value":{"some":[1,2]}}}},
+		{"id":"probe","action":"project.probe","inputs":{
+		"in":{"node":"mapped","output":"value"}}})";
+	ASSERT_EQ(SP_OK, run.compile(project(defs, cards, "{}", true)))
+		<< run.diag.text;
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(1u, samples.size());
+	EXPECT_TRUE(sp_get_bool(samples[0].value));
+}
+
+TEST(ProjectCompiler, RejectsIncompatibleAndRecursiveOptionalCalls)
+{
+	ProjectRun run;
+	string defs = R"({"identity":{"inputs":{"x":{"type":"text"}},
+		"result":{"type":"text"},"clauses":[{"nodes":[],
+		"return":{"var":"x"}}]}})";
+	EXPECT_EQ(SP_ERROR, run.compile(project(defs,
+		mapped_card("optional.flat-map", "identity"), "{}", true)));
+	EXPECT_NE(string::npos, string(run.diag.text).find("optional result"));
+	defs = R"({"loop":{"inputs":{"x":{"type":"text"}},
+		"result":{"type":"optional<text>"},"clauses":[{"nodes":[
+		{"id":"recur","action":"optional.flat-map","settings":{
+		"pipeline":"loop"},"inputs":{"value":{"var":"x"}}}],
+		"return":{"node":"recur","output":"value"}}]}})";
+	EXPECT_EQ(SP_ERROR, run.compile(project(defs, "", "{}", true)));
+	EXPECT_NE(string::npos, string(run.diag.text).find("recursive"));
+}
+
 string vmf_message(const char *mappings)
 {
 	return R"({"id":"message","action":"vmf.message","settings":{

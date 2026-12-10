@@ -72,6 +72,30 @@ In an entry graph, `optional.each` emits one child event for Some and zero
 for None. A tuple can carry None in a slot declared as `optional<T>`.
 The condition card returns Some on the selected output and None on the
 other. Ordered fallback chooses the first available input.
+
+**Some** (`optional.some`) wraps its input, including an input that is
+already optional. **None** (`optional.none`) takes a member `type` setting
+and supplies a typed None at startup. Use it as a binding when packing a
+tuple that includes a missing reading. **Is Present** (`optional.is-present`)
+tests the outer layer. Some(false), Some(0), and Some(None) are all present.
+
+**Optional Map** (`optional.map`) and **Optional Flat Map**
+(`optional.flat-map`) take a `value` input and a `pipeline` setting naming
+a pipeline with one required parameter. Both return None on a None input
+and call the pipeline on a present member in the current event. Map wraps
+the result in Some. Flat Map requires an optional result and returns it
+directly. Thus when the called pipeline returns None, Map produces
+Some(None) and Flat Map produces None. A failure propagates through either
+card. To pass None as the argument to a pipeline that takes an optional,
+wire it through **Some** first. The outer Some requests the call and the
+inner None is its argument.
+
+**Each Array Item** (`array.each`) takes an exact `array` and emits a
+`value` pair containing the zero-based index and item in each child event.
+An empty array emits zero children. To visit a `u64[2][3]` matrix, unpack
+each of the three row pairs, then wire the row to a second iterator. Each
+row yields two child events in column order.
+
 A failed input prevents an ordinary dependent action from running. Other
 branches can finish. A `run` reports failure at completion if an event
 had an unhandled failure.
@@ -243,7 +267,10 @@ In a memory planner, use `sp_plan_fresh_output` for a new wrapper and
 For example, `sp_plan_forward_member(0, "1", 1, "")` declares that the
 second member of output zero retains the whole of input one. Paths use
 zero-based member positions, with `"10"` identifying the first child of the
-second member. Include every possible source when forwarding a member.
+second member. Use `*` for any list element. For example, Each Array Item
+declares output member `1` can come from input path `*`, so the planner
+uses the largest possible element bound. Include every possible source
+when forwarding a member.
 
 Construct a tuple with `sp_make_tuple_class` or an optional with
 `sp_make_optional_class`. Read members with `sp_get_item`. An output
@@ -305,6 +332,21 @@ directly affects when other producers and the host's event loop can run.
 - Consumers can process events individually or collect related events in
   their own storage. Account for heap use and release collected data when
   processing completes, fails, or is cancelled.
+
+For example, a JSON file might contain paths made up of 3D points. A
+plugin can publish a point as an exact `f64[3]` and process any number
+of points through a fixed queue. A downstream card that needs to know
+which path a point came from can receive a
+`tuple<u64,u64,f64[3]>` containing the path ID, point index, and point.
+The producer chooses and supplies this context. Consumers that count
+empty paths or finish work at the end of each path also need a boundary
+event or equivalent length information. A consumer that collects an
+entire path must budget storage for all the points it retains.
+
+Choose the input strategy separately. `json.array-items` can cheaply
+forward views, keeping the parsed document live during traversal. An
+incremental reader can instead bound its input buffer and parser state,
+retaining only enough input to resume and finish the current item.
 
 Use a fixed-length list when a card knows its output count at compile time.
 For a count determined by input data, use a child producer and push one typed

@@ -814,6 +814,59 @@ TEST(Events, PacksExplicitOptionalAndIsolatesFailedBranches)
 	EXPECT_EQ("yes", text(tag));
 }
 
+TEST(Events, TestsOuterPresenceOfTypedOptionals)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"test.record-source"},
+		{"id":"none","action":"optional.none",
+		 "settings":{"type":"tuple<bool,u64>"}},
+		{"id":"outer","action":"optional.some","inputs":{
+		 "value":{"node":"none","output":"value"}}},
+		{"id":"innerPresent","action":"optional.is-present","inputs":{
+		 "value":{"node":"none","output":"value"}}},
+		{"id":"outerPresent","action":"optional.is-present","inputs":{
+		 "value":{"node":"outer","output":"value"}}},
+		{"id":"falsePresent","action":"optional.is-present","inputs":{
+		 "value":{"type":"optional<bool>","value":{"some":false}}}},
+		{"id":"flags","action":"tuple.pack3","inputs":{
+		 "first":{"node":"innerPresent","output":"value"},
+		 "second":{"node":"outerPresent","output":"value"},
+		 "third":{"node":"falsePresent","output":"value"}}},
+		{"id":"probe","action":"test.probe","inputs":{
+		 "in":{"node":"flags","output":"tuple"}}}
+	 ]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(1u, samples.size());
+	const sp_value *flags = samples[0].value;
+	ASSERT_EQ(3u, sp_get_count(flags));
+	EXPECT_FALSE(sp_get_bool(sp_get_item(flags, 0)));
+	EXPECT_TRUE(sp_get_bool(sp_get_item(flags, 1)));
+	EXPECT_TRUE(sp_get_bool(sp_get_item(flags, 2)));
+}
+
+TEST(Events, PlansOnlyTheFallbackForKnownNone)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"test.record-source"},
+		{"id":"none","action":"optional.none",
+		 "settings":{"type":"text"}},
+		{"id":"pick","action":"optional.default","inputs":{
+		 "value":{"node":"none","output":"value"},
+		 "fallback":{"type":"text","value":"a bounded fallback"}}},
+		{"id":"bytes","action":"core.cast","settings":{"type":"octets"},
+		 "inputs":{"value":{"node":"pick","output":"value"}}},
+		{"id":"probe","action":"test.probe","inputs":{
+		 "in":{"node":"bytes","output":"value"}}}
+	 ]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(1u, samples.size());
+	EXPECT_EQ("a bounded fallback", text(samples[0].value));
+}
+
 TEST(Events, RoutesConditionsAndBuildsIndexesAndMeasuresArrays)
 {
 	Graph run;
