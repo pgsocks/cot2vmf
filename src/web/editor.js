@@ -31,12 +31,16 @@ const groups = {core: "Logic", array: "Arrays", file: "Files", udp: "UDP",
 	call: "Pipelines", record: "Records"};
 const actions = new Map();
 const cards = new Map();
+const mappingAnchors = new Map();
 const parameterAnchors = new Map();
 const resultAnchors = new Map();
 let flow;
 let selected;
 let view = {kind: "entry"};
 let panelMode = "card";
+let selectedVmfElement;
+let selectedVmfMapping;
+let selectedForm;
 let dirty = false;
 let lastStatus;
 const drafts = new Map();
@@ -120,6 +124,12 @@ function cardDefinition(card) {
 const customName = card => typeof card?.label === "string" ? card.label : "";
 const cardReference = (id, label) => label ? `${label} (${id})` : id;
 const groupOf = name => name.split(".")[0];
+const vmfMappings = card => Array.isArray(card.subcards) ? card.subcards : [];
+const vmfBoardCard = card => card?.action === "vmf.message";
+const formSubcards = card => (cardDefinition(card)?.subcards || [])
+	.filter(item => item.editor === "form");
+const mappingDraftName = (card, owner) => owner ?
+	JSON.stringify([owner.id, card.id]) : card.id;
 
 function notice(text, error = false) {
 	byId("notice").textContent = text;
@@ -155,7 +165,9 @@ function refreshPalette() {
 	palette.replaceChildren();
 	if (view.kind === "record" || !graph()) return;
 	const available = [...actions.values()].filter(action =>
-		action.name !== "vmf.field" && (view.kind !== "pipeline" || action.callable));
+		action.name !== "vmf.field" && action.name !== "vmf.message-assembly" &&
+		(action.name !== "vmf.message" || exactLists()) &&
+		(view.kind !== "pipeline" || action.callable));
 	if (isProject()) {
 		if (Object.keys(records()).length) {
 			for (const name of ["record.make", "record.get"])
@@ -186,8 +198,12 @@ function addCard(action) {
 	while (nodes().some(card => card.id === `${name}-${n}`)) ++n;
 	const card = action.call ? {id: `${name}-${n}`, call: action.call, inputs: {}} :
 		{id: `${name}-${n}`, action: action.name, settings: {}, inputs: {}};
-	if (action.name === "vmf.layout") Object.assign(card.settings,
+	if (action.name === "vmf.layout" || vmfBoardCard(card)) Object.assign(card.settings,
 		{message_standard: "MIL-STD-6017B", elements: []});
+	if (vmfBoardCard(card)) {
+		card.settings.max_working_bytes = 65536;
+		card.subcards = [];
+	}
 	if (groupOf(action.name) === "record")
 		card.settings.type = `record<${Object.keys(records())[0]}>`;
 	nodes().push(card);
@@ -202,9 +218,11 @@ function cardDepth(card, memo, visited) {
 	if (visited.has(card.id)) return 0;
 	visited.add(card.id);
 	let depth = 0;
-	for (const binding of Object.values(card.inputs || {})) {
-		const source = cardById(binding?.node);
-		if (source) depth = Math.max(depth, cardDepth(source, memo, visited) + 1);
+	for (const child of [card, ...vmfMappings(card)]) {
+		for (const binding of Object.values(child.inputs || {})) {
+			const source = cardById(binding?.node);
+			if (source) depth = Math.max(depth, cardDepth(source, memo, visited) + 1);
+		}
 	}
 	visited.delete(card.id);
 	memo.set(card.id, depth);
@@ -225,13 +243,17 @@ function ports(card) {
 	return output;
 }
 
-function bindingLabel(name, type, binding) {
+function bindingLabel(name, type, binding, showLiteral = false) {
 	if (binding?.node) {
 		const source = customName(cardById(binding.node)) || binding.node;
 		return `${name} ← ${source}.${binding.output}`;
 	}
 	if (binding?.var) return `${name} ← ${binding.var}`;
 	if (binding?.absent) return `${name} · absent`;
+	if (showLiteral && binding?.type && binding.value !== undefined) {
+		const value = JSON.stringify(binding.value);
+		if (value && value.length <= 36) return `${name} · ${type} = ${value}`;
+	}
 	return `${name} · ${type}`;
 }
 
@@ -287,6 +309,7 @@ function board() {
 	const container = byId("cards");
 	container.replaceChildren();
 	cards.clear();
+	mappingAnchors.clear();
 	parameterAnchors.clear();
 	resultAnchors.clear();
 	byId("count").textContent = graph() ? `${nodes().length} cards` : "";
@@ -302,26 +325,24 @@ function board() {
 		const tile = button("", () => { selected = card.id; panelMode = "card"; render(); },
 			`Configure ${card.id}`);
 		tile.className = "card";
-		tile.dataset.selected = card.id === selected;
+		tile.dataset.selected = card.id === selected && panelMode === "card";
 		tile.dataset.group = card.call ? "call" : groupOf(card.action);
 		tile.dataset.source = Boolean(def?.source);
 		const name = customName(card);
 		if (name) tile.setAttribute("aria-description", name);
 		tile.append(element("b", name || def?.label || cardAction(card)), element("small", card.id));
 		const anchors = {input: new Map(), output: new Map()};
-		const known = new Set();
+		const forms = formSubcards(card);
+		const formTiles = new Map(forms.map(form => [form, formSubcardTile(card, form)]));
 		for (const port of ports(card)) {
 			const binding = owns(card.inputs, port.name);
-			const label = bindingLabel(port.name, concrete(port.type, card), binding);
-			const point = element("span", label, "port");
-			point.dataset.input = port.name;
-			if (binding?.node) point.title = `${binding.node}.${binding.output}`;
-			if (binding) point.classList.add("bound");
-			anchors.input.set(port.name, point); known.add(port.name);
-			tile.append(point);
+			const point = boardInput(port, card, binding, card.action === "core.constant");
+			const form = forms.find(item => item.inputs.includes(port.family || port.name));
+			anchors.input.set(port.name, point);
+			(formTiles.get(form) || tile).append(point);
 		}
 		for (const name of Object.keys(card.inputs || {})) {
-			if (known.has(name)) continue;
+			if (anchors.input.has(name)) continue;
 			const point = element("span", name, "port error");
 			anchors.input.set(name, point);
 			tile.append(point);
@@ -332,11 +353,43 @@ function board() {
 			tile.append(point);
 		}
 		cards.set(card.id, anchors);
-		columns.get(depth).append(tile);
+		const column = columns.get(depth);
+		if (vmfBoardCard(card) || formTiles.size) {
+			const cluster = element("section", undefined, vmfBoardCard(card) ?
+				"card-cluster vmf-cluster" : "card-cluster");
+			cluster.dataset.owner = card.id;
+			cluster.setAttribute("aria-label", `${name || def?.label || card.id} sub-cards`);
+			cluster.append(tile);
+			if (vmfBoardCard(card)) renderVmfBoard(cluster, card);
+			cluster.append(...formTiles.values());
+			column.append(cluster);
+		} else column.append(tile);
 	}
 	for (const depth of [...columns.keys()].sort((a, b) => a - b)) container.append(columns.get(depth));
 	scopeCards(container, true);
 	requestAnimationFrame(wires);
+}
+
+function boardInput(port, card, binding, showLiteral) {
+	const label = bindingLabel(port.name, concrete(port.type, card), binding, showLiteral);
+	const point = element("span", label, binding ? "port bound" : "port");
+	point.dataset.input = port.name;
+	if (binding?.node) point.title = `${binding.node}.${binding.output}`;
+	return point;
+}
+
+function formSubcardTile(card, descriptor) {
+	const tile = button("", () => {
+		selected = card.id;
+		selectedForm = descriptor.id;
+		panelMode = "form-subcard";
+		render();
+	}, `Configure ${descriptor.label}`);
+	tile.className = "board-subcard form-subcard";
+	tile.dataset.selected = card.id === selected && panelMode === "form-subcard" &&
+		selectedForm === descriptor.id;
+	tile.append(element("b", descriptor.label));
+	return tile;
 }
 
 function wires() {
@@ -369,10 +422,19 @@ function wires() {
 		context.moveTo(x1, y1);
 		context.bezierCurveTo(x1 + distance, y1, x2 - distance, y2, x2, y2);
 		context.stroke();
+		if (to.dataset.mapping) {
+			context.beginPath();
+			context.arc(x2, y2, 2.5, 0, Math.PI * 2);
+			context.fillStyle = context.strokeStyle;
+			context.fill();
+		}
 	};
 	for (const card of nodes()) {
 		for (const [name, binding] of Object.entries(card.inputs || {}))
 			link(binding, cards.get(card.id)?.input.get(name));
+		for (const mapping of vmfMappings(card))
+			for (const [name, binding] of Object.entries(mapping.inputs || {}))
+				link(binding, mappingAnchors.get(mapping)?.get(name));
 	}
 	for (const [name, , binding] of terminalPorts()) link(binding, resultAnchors.get(name));
 }
@@ -577,7 +639,191 @@ function vmfLayoutEntries(elements) {
 	return entries;
 }
 
-function vmfLayoutFor(card) {
+function vmfElementKind(node) {
+	if (Array.isArray(node)) return "group";
+	if (!node || typeof node !== "object") return "invalid";
+	return ["optional", "repeat", "recurrence"].find(key => Object.hasOwn(node, key)) || "field";
+}
+
+function vmfOptionalGroup(node) {
+	return ["group", "optional", "repeat", "recurrence"].includes(vmfElementKind(node.optional));
+}
+
+function vmfFieldType(node) {
+	const wire = node.type || "unsigned";
+	if (node.scale || wire === "unsigned" || wire === "enum") return "u64";
+	if (["twos_complement", "ones_complement", "sign_magnitude"].includes(wire)) return "i64";
+	return wire === "literal" ? "text" : wire;
+}
+
+function vmfElementName(node, lower = false) {
+	const kind = vmfElementKind(node);
+	const name = kind === "optional" ? (vmfOptionalGroup(node) ? "Optional group" : "Optional field") :
+		kind === "recurrence" ? "Indicator recurrence" :
+		kind === "repeat" ? (Object.hasOwn(node.repeat || {}, "count") ? "Fixed repeat" : "Counted repeat") :
+		kind === "group" ? "Group" : kind === "field" ? "Field" : "Invalid element";
+	return lower ? name.toLowerCase() : name;
+}
+
+function vmfChildren(node) {
+	const kind = vmfElementKind(node);
+	if (kind === "group") return node.map((value, i) => [node, i]);
+	if (kind === "optional") return [[node, kind]];
+	if ((kind === "repeat" || kind === "recurrence") && dictionary(node[kind]))
+		return [[node[kind], "body"]];
+	return [];
+}
+
+function vmfElementSlot(card, target) {
+	const root = card.settings.elements;
+	const prefix = draftKey(card.id + ".elements");
+	const work = Array.isArray(root) ? root.map((_, i) => [root, i, prefix + "." + i]) : [];
+	while (work.length) {
+		const [parent, key, path] = work.pop();
+		const node = parent[key];
+		if (node === target) return {parent, key, path};
+		const kind = vmfElementKind(node);
+		const base = kind === "optional" ? path : path + "." + kind;
+		for (const [container, child] of vmfChildren(node))
+			work.push([container, child, base + "." + child]);
+	}
+}
+
+function vmfMappingChoices(node, levels) {
+	const kind = vmfElementKind(node);
+	if (kind === "optional" && vmfOptionalGroup(node)) return ["vmf.group-presence"];
+	if (kind === "recurrence") return ["vmf.repeat-count"];
+	if (kind !== "field") return [];
+	const type = vmfFieldType(node);
+	const choices = [`vmf.field.${type}`];
+	if (levels.length) choices.push(`vmf.fields.${type}`);
+	return choices.filter(name => actions.has(name));
+}
+
+function vmfMappingTargets(card) {
+	const entries = new Map();
+	for (const entry of vmfLayoutEntries(card.settings?.elements)) {
+		const key = entry.node.key;
+		if (typeof key !== "string" || !key) continue;
+		entries.set(key, entries.has(key) ? undefined : entry);
+	}
+	return entries;
+}
+
+function mappingTarget(mapping, targets) {
+	const entry = targets.get(mapping.settings?.key);
+	return entry && vmfMappingChoices(entry.node, entry.levels).includes(mapping.action) ?
+		entry.node : undefined;
+}
+
+const mappingPorts = mapping => ports(mapping).filter(port => port.name !== "layout");
+
+function mappingCaption(mapping) {
+	if (mapping.action.startsWith("vmf.fields.")) return "Batch";
+	if (mapping.inputs?.occurrence?.node || mapping.inputs?.occurrence?.var) return "Wired occurrence";
+	const path = mapping.inputs?.occurrence?.value ?? mapping.settings?.occurrence;
+	if (Array.isArray(path) && path.length) return `Occurrence ${JSON.stringify(path)}`;
+	if (mapping.action === "vmf.group-presence") return "Presence";
+	if (mapping.action === "vmf.repeat-count") return "Count";
+	return "Value";
+}
+
+function selectVmfElement(card, node, mapping) {
+	selected = card.id;
+	selectedVmfElement = node;
+	selectedVmfMapping = mapping;
+	panelMode = node ? "vmf-element" : "vmf-orphans";
+	render();
+}
+
+function boardMapping(card, node, mapping) {
+	const row = button("", () => selectVmfElement(card, node, mapping),
+		`Configure ${node?.key || "unresolved mapping"} ${mappingCaption(mapping)}`);
+	row.className = "vmf-mapping-row";
+	row.dataset.mapping = mapping.id;
+	row.append(element("small", mappingCaption(mapping)));
+	const anchors = new Map();
+	for (const port of mappingPorts(mapping)) {
+		const binding = mapping.inputs?.[port.name];
+		if (port.name === "occurrence" && !binding) continue;
+		const point = boardInput(port, mapping, binding, true);
+		point.dataset.mapping = mapping.id;
+		row.append(point);
+		anchors.set(port.name, point);
+	}
+	mappingAnchors.set(mapping, anchors);
+	return row;
+}
+
+function renderVmfBoard(cluster, card) {
+	const root = element("div", undefined, "vmf-cluster-fields");
+	const descriptor = cardDefinition(card)?.subcards?.find(item => item.editor === "vmf-layout");
+	root.append(element("div", descriptor?.label || "Message fields", "vmf-cluster-label"));
+	cluster.append(root);
+	const targets = vmfMappingTargets(card);
+	const attached = new Map();
+	const orphaned = [];
+	for (const mapping of vmfMappings(card)) {
+		const node = mappingTarget(mapping, targets);
+		if (!node) orphaned.push(mapping);
+		else {
+			if (!attached.has(node)) attached.set(node, []);
+			attached.get(node).push(mapping);
+		}
+	}
+	const renderElement = (parent, node) => {
+		const kind = vmfElementKind(node);
+		const name = vmfElementName(node);
+		const key = typeof node?.key === "string" ? node.key : "";
+		const cardTitle = kind === "field" && key ? key : [name, key].filter(Boolean).join(" · ");
+		const tile = element("section", undefined, "board-subcard vmf-subcard");
+		tile.dataset.vmfKind = kind;
+		if (key) tile.dataset.vmfKey = key;
+		tile.setAttribute("aria-label", cardTitle);
+		tile.dataset.selected = selected === card.id && panelMode === "vmf-element" &&
+			node === selectedVmfElement;
+		const header = button("", () => selectVmfElement(card, node),
+			`Configure ${[vmfElementName(node, true), key].filter(Boolean).join(" ")}`);
+		header.className = "vmf-subcard-heading";
+		header.append(element("b", cardTitle));
+		if (kind === "field") {
+			const width = (node.type === "bool" ? 1 : node.number_of_bits);
+			const bits = width === undefined ? "" : ` · ${JSON.stringify(width)} bits`;
+			header.append(element("small", `${node.type || "unsigned"}${bits}`));
+		} else if (kind === "repeat" || kind === "recurrence") {
+			const rule = node[kind];
+			const summary = rule?.count !== undefined ? `Count ${JSON.stringify(rule.count)}` :
+				rule?.maximum !== undefined ? [rule.count_from, `Max ${JSON.stringify(rule.maximum)}`]
+					.filter(Boolean).join(" · ") : "";
+			if (summary) header.append(element("small", summary));
+		}
+		tile.append(header);
+		for (const mapping of attached.get(node) || []) tile.append(boardMapping(card, node, mapping));
+		if (kind === "field" && !attached.has(node))
+			tile.append(element("span", `value · ${vmfFieldType(node)} · unbound`, "port"));
+		const children = vmfChildren(node);
+		if (children.length) {
+			const group = element("div", undefined, "vmf-board-children");
+			for (const [container, child] of children) renderElement(group, container[child]);
+			tile.append(group);
+		}
+		parent.append(tile);
+	};
+	const elements = card.settings?.elements;
+	if (!Array.isArray(elements) || !elements.length)
+		root.append(element("small", "Add fields in the message settings."));
+	if (Array.isArray(elements))
+		for (const item of elements) renderElement(root, item);
+	if (orphaned.length) {
+		const repair = element("section", undefined, "board-subcard vmf-orphans");
+		repair.append(element("b", "Mappings to resolve"));
+		for (const mapping of orphaned) repair.append(boardMapping(card, undefined, mapping));
+		root.append(repair);
+	}
+}
+
+function vmfLayoutFor(card, owner) {
+	if (owner) return owner.settings?.elements;
 	const binding = card.inputs?.layout;
 	const producer = binding?.node ? cardById(binding.node) : undefined;
 	if (producer?.action === "vmf.layout") return producer.settings?.elements;
@@ -588,19 +834,15 @@ function vmfLayoutFor(card) {
 	return layouts.length === 1 ? layouts[0].settings?.elements : undefined;
 }
 
-function vmfAddressChoices(card) {
+function vmfAddressChoices(card, owner) {
 	const kind = card.action === "vmf.group-presence" ? "optional" :
 		card.action === "vmf.repeat-count" ? "recurrence" : "field";
 	const type = ["vmf.field", "vmf.select-field"].includes(card.action) ? card.settings.type :
 		card.action.split(".").pop();
-	return vmfLayoutEntries(vmfLayoutFor(card)).filter(({node, kind: entry}) => {
+	return vmfLayoutEntries(vmfLayoutFor(card, owner)).filter(({node, kind: entry}) => {
 		if (entry !== kind || typeof node.key !== "string" || !node.key) return false;
 		if (kind !== "field") return true;
-		const wire = node.type || "unsigned";
-		const actual = node.scale || wire === "unsigned" || wire === "enum" ? "u64" :
-			["twos_complement", "ones_complement", "sign_magnitude"].includes(wire) ? "i64" :
-			wire === "literal" ? "text" : wire;
-		return !type || type === actual;
+		return !type || type === vmfFieldType(node);
 	});
 }
 
@@ -610,8 +852,8 @@ function vmfAddressCard(card) {
 		["vmf.group-presence", "vmf.repeat-count", "vmf.select-field"].includes(card.action));
 }
 
-function vmfOccurrenceLevels(card) {
-	return vmfAddressChoices(card).find(({node}) => node.key === card.settings.key)?.levels;
+function vmfOccurrenceLevels(card, owner) {
+	return vmfAddressChoices(card, owner).find(({node}) => node.key === card.settings.key)?.levels;
 }
 
 function suggestedText(parent, label, key, value, change, choices) {
@@ -645,7 +887,7 @@ function vmfDependencyChoices(card, consumer) {
 		.map(({node}) => node.key);
 }
 
-function addSetting(form, card, setting) {
+function addSetting(form, card, setting, owner) {
 	const key = setting.name;
 	const value = card.settings[key];
 	const change = next => setEntry(card.settings, key, next);
@@ -705,10 +947,10 @@ function addSetting(form, card, setting) {
 			next => { setEntry(card.settings, key, next || undefined); edit(); });
 		return;
 	}
-	const draft = draftKey(card.id + ".settings." + key);
+	const draft = draftKey(mappingDraftName(card, owner) + ".settings." + key);
 	if (key === "key" && vmfAddressCard(card)) {
 		suggestedText(form, key, draft, value, change,
-			() => vmfAddressChoices(card).map(({node}) => node.key));
+			() => vmfAddressChoices(card, owner).map(({node}) => node.key));
 		return;
 	}
 	if (key === "raw_precedence" && card.action === "vmf.header") {
@@ -723,8 +965,10 @@ function addSetting(form, card, setting) {
 		return;
 	}
 	if (key === "occurrence" && setting.type === "u64[]") {
-		occurrenceInput(form, key, draft, value, change,
-			vmfAddressCard(card) ? vmfOccurrenceLevels(card) : []);
+		occurrenceInput(form, key, draft, value, next => {
+			change(next);
+			if (owner) board();
+		}, vmfAddressCard(card) ? vmfOccurrenceLevels(card, owner) : []);
 		return;
 	}
 	const input = field(form, key, draft, setting.type, value, change);
@@ -741,12 +985,13 @@ function defaultLiteral(type) {
 	return "";
 }
 
-function bindingRow(container, port, binding, change, card) {
+function bindingRow(container, port, binding, change, card, owner) {
 	const row = element("div", undefined, "input-row");
 	const type = concrete(port.type, card);
 	const list = listParts(type);
 	const generic = exactLists() && list && (list[2] === undefined || list[2] === "N");
-	const key = draftKey(card ? card.id + ".inputs." + port.name : "clause." + port.name);
+	const key = draftKey(card ? mappingDraftName(card, owner) + ".inputs." + port.name :
+		"clause." + port.name);
 	row.append(element("h4", `${port.name} · ${type}${port.optional ? " · optional" : ""}`));
 	const candidates = new Map(port.family ? [] : [["", ["Unbound", undefined]]]);
 	if (port.allowAbsent) candidates.set("absent", ["Absent", {absent: true}]);
@@ -756,7 +1001,8 @@ function bindingRow(container, port, binding, change, card) {
 	}
 	for (const source of nodes()) {
 		const def = cardDefinition(source);
-		if (source === card || (card && cardDefinition(card)?.startup && !def?.startup)) continue;
+		if (source === card || source === owner ||
+			(card && cardDefinition(card)?.startup && !def?.startup)) continue;
 		for (const output of def?.outputs || []) {
 			const actual = concrete(output.type, source);
 			if (!compatible(type, actual)) continue;
@@ -803,10 +1049,16 @@ function bindingRow(container, port, binding, change, card) {
 			if (exactLists()) listTypeEditor(row, `${port.name} literal type`, binding.type,
 				next => names.includes(listBase(next)) && (!generic || compatible(type, next)), setType);
 		}
-		const changeLiteral = next => setEntry(binding, "value", next);
-		if (port.name === "occurrence" && binding.type === "u64[]" && vmfAddressCard(card))
+		const changeLiteral = next => {
+			if (port.name === "occurrence" && Array.isArray(next) && generic)
+				binding.type = `u64[${next.length}]`;
+			setEntry(binding, "value", next);
+			if (owner || card?.action === "core.constant") board();
+		};
+		if (port.name === "occurrence" && listParts(binding.type)?.[1] === "u64" &&
+			vmfAddressCard(card))
 			occurrenceInput(row, `${port.name} literal`, key, binding.value, changeLiteral,
-				vmfOccurrenceLevels(card));
+				vmfOccurrenceLevels(card, owner));
 		else
 			field(row, `${port.name} literal`, key, binding.type, binding.value, changeLiteral);
 	}
@@ -814,19 +1066,58 @@ function bindingRow(container, port, binding, change, card) {
 	return row;
 }
 
-function bindRow(container, card, port) {
+function bindRow(container, card, port, owner) {
 	const row = bindingRow(container, port, owns(card.inputs, port.name),
-		value => setEntry(card.inputs, port.name, value), card);
+		value => setEntry(card.inputs, port.name, value), card, owner);
 	if (port.family) row.append(button("Remove input", () => {
 		const current = ports(card).filter(item => item.family === port.family);
 		const remaining = current.filter(item => item.name !== port.name).map(item => card.inputs[item.name]);
 		for (const item of current) {
 			delete card.inputs[item.name];
-			drafts.delete(draftKey(card.id + ".inputs." + item.name));
+			drafts.delete(draftKey(mappingDraftName(card, owner) + ".inputs." + item.name));
 		}
 		remaining.forEach((value, index) => { card.inputs[`${port.family}.${index}`] = value; });
 		edit(); render();
 	}, `Remove ${port.name}`));
+}
+
+function changeVmfStructure(card, change) {
+	const before = vmfBoardCard(card) ? vmfMappingTargets(card) : new Map();
+	change();
+	if (vmfBoardCard(card)) {
+		const remaining = new Set(vmfLayoutEntries(card.settings.elements).map(entry => entry.node));
+		for (const mapping of vmfMappings(card)) {
+			const old = before.get(mapping.settings?.key)?.node;
+			if (old && !remaining.has(old)) delete mapping.settings.key;
+		}
+	}
+	edit();
+	render();
+}
+
+function vmfKeyEditor(card, node) {
+	const key = node.key;
+	const entries = vmfLayoutEntries(card.settings.elements);
+	const unique = typeof key === "string" && key &&
+		entries.filter(entry => entry.node.key === key).length === 1;
+	const mappings = unique && vmfBoardCard(card) ? vmfMappings(card)
+		.filter(mapping => mapping.settings?.key === key) : [];
+	const references = [];
+	if (unique && vmfBoardCard(card)) {
+		for (const {node: current} of entries) {
+			if (current.length_from === key) references.push([current, "length_from"]);
+			if (current.repeat?.count_from === key) references.push([current.repeat, "count_from"]);
+			for (const terms of [current.when?.all, current.when?.any])
+				if (Array.isArray(terms))
+					for (const term of terms) if (term?.field === key) references.push([term, "field"]);
+		}
+	}
+	return next => {
+		setEntry(node, "key", next || undefined);
+		for (const mapping of mappings) setEntry(mapping.settings, "key", next || undefined);
+		for (const [target, property] of references) target[property] = next;
+		if (vmfBoardCard(card)) board();
+	};
 }
 
 function layoutFields(parent, card, values, prefix) {
@@ -845,7 +1136,10 @@ function layoutFields(parent, card, values, prefix) {
 			for (const draft of drafts.keys())
 				if (draft.startsWith(prefix + ".")) drafts.delete(draft);
 		};
-		const wrap = next => { clearDrafts(); values[index] = next; edit(); render(); };
+		const wrap = next => {
+			clearDrafts();
+			changeVmfStructure(card, () => { values[index] = next; });
+		};
 		const move = offset => {
 			const other = index + offset;
 			clearDrafts();
@@ -855,7 +1149,10 @@ function layoutFields(parent, card, values, prefix) {
 		head.append(element("span", `Element ${index + 1}`));
 		if (index) head.append(button("↑", () => move(-1), "Move element up"));
 		if (index < values.length - 1) head.append(button("↓", () => move(1), "Move element down"));
-		head.append(button("Remove", () => { clearDrafts(); values.splice(index, 1); edit(); render(); }, "Remove element"));
+		head.append(button("Remove", () => {
+			clearDrafts();
+			changeVmfStructure(card, () => { values.splice(index, 1); });
+		}, "Remove element"));
 		row.append(head);
 		const options = element("div", undefined, "layout-tools");
 		options.append(button("Wrap optional", () => wrap({optional: value})),
@@ -868,12 +1165,12 @@ function layoutFields(parent, card, values, prefix) {
 	});
 }
 
-function layoutElement(parent, card, value, path, replace) {
+function layoutElement(parent, card, value, path, replace, showChildren = true) {
 	const body = element("div", undefined, "element-body");
 	parent.append(body);
 	if (Array.isArray(value)) {
 		body.append(element("h4", "Group"));
-		layoutFields(body, card, value, path + ".group");
+		if (showChildren) layoutFields(body, card, value, path + ".group");
 		return;
 	}
 	if (!value || typeof value !== "object") {
@@ -888,9 +1185,9 @@ function layoutElement(parent, card, value, path, replace) {
 			(optional && typeof optional === "object" &&
 			["repeat", "recurrence", "optional"].some(key => Object.hasOwn(optional, key))))
 			field(body, "Group key", path + ".key", "text", value.key,
-				next => setEntry(value, "key", next || undefined));
-		layoutElement(body, card, value.optional, path + ".optional",
-			next => { value.optional = next; edit(); render(); });
+				vmfKeyEditor(card, value));
+		if (showChildren) layoutElement(body, card, value.optional, path + ".optional",
+			next => changeVmfStructure(card, () => { value.optional = next; }));
 		return;
 	}
 	const wrapper = value.recurrence && typeof value.recurrence === "object" ?
@@ -902,7 +1199,7 @@ function layoutElement(parent, card, value, path, replace) {
 		body.append(element("h4", title),
 			button(recurrence ? "Unwrap recurrence" : "Unwrap repeat", () => replace(repeat.body)));
 		field(body, "Repeat key", path + ".key", "text", value.key,
-			next => setEntry(value, "key", next || undefined));
+			vmfKeyEditor(card, value));
 		const fixed = Object.hasOwn(repeat, "count");
 		const keys = recurrence ? ["maximum"] : fixed ? ["count"] :
 			["count_from", "maximum", "minimum", "bias"];
@@ -915,10 +1212,13 @@ function layoutElement(parent, card, value, path, replace) {
 			}
 			field(body, key, path + "." + wrapper + "." + key,
 				key === "bias" ? "i64" : "u64",
-				repeat[key], next => setEntry(repeat, key, next));
+				repeat[key], next => {
+					setEntry(repeat, key, next);
+					if (vmfBoardCard(card)) board();
+				});
 		}
-		layoutElement(body, card, repeat.body, path + "." + wrapper + ".body",
-			next => { repeat.body = next; edit(); render(); });
+		if (showChildren) layoutElement(body, card, repeat.body, path + "." + wrapper + ".body",
+			next => changeVmfStructure(card, () => { repeat.body = next; }));
 		return;
 	}
 	if (Object.hasOwn(value, "recurrence") || Object.hasOwn(value, "repeat")) {
@@ -927,7 +1227,7 @@ function layoutElement(parent, card, value, path, replace) {
 	}
 	const types = ["unsigned", "bool", "twos_complement", "ones_complement", "sign_magnitude",
 		"enum", "bits", "octets", "text", "literal"];
-	field(body, "Field key", path + ".key", "text", value.key, next => { value.key = next; });
+	field(body, "Field key", path + ".key", "text", value.key, vmfKeyEditor(card, value));
 	const variableTypes = ["text", "bits", "octets"];
 	const literalEncodings = ["default", "ascii_7"];
 	picker(body, "Wire type", types.map(type => [type, type]), value.type || "unsigned",
@@ -948,7 +1248,10 @@ function layoutElement(parent, card, value, path, replace) {
 			render();
 		});
 	const width = field(body, "Width in bits", path + ".number_of_bits", "u64", value.number_of_bits,
-		next => setEntry(value, "number_of_bits", next));
+		next => {
+			setEntry(value, "number_of_bits", next);
+			if (vmfBoardCard(card)) board();
+		});
 	const textStep = () => value.text_encoding && !literalEncodings.includes(value.text_encoding) ? "8" : "7";
 	if (value.type === "text" || value.type === "literal") {
 		const encodings = value.type === "literal" ? literalEncodings :
@@ -1345,6 +1648,154 @@ function clearDrafts(prefix) {
 	for (const key of drafts.keys()) if (key.startsWith(prefix)) drafts.delete(key);
 }
 
+function nextVmfOccurrence(card, key, action, levels) {
+	const occupied = new Set(vmfMappings(card)
+		.filter(mapping => mapping.settings?.key === key && mapping.action === action &&
+			!mapping.inputs?.occurrence)
+		.map(mapping => JSON.stringify(mapping.settings.occurrence)));
+	const path = levels.map(() => 0);
+	while (occupied.has(JSON.stringify(path))) {
+		let i = path.length - 1;
+		while (i >= 0 && BigInt(path[i] + 1) >= levels[i].maximum)
+			path[i--] = 0;
+		if (i < 0) break;
+		path[i]++;
+	}
+	return path;
+}
+
+function addVmfMapping(card, entry, action, batch) {
+	const mappings = card.subcards ||= [];
+	if (mappings.length >= 63) return;
+	let next = 1;
+	while (mappings.some(mapping => mapping.id === `mapping-${next}`)) ++next;
+	const settings = {key: entry.node.key};
+	if (batch) settings.max_items = 1;
+	else if (entry.levels.length)
+		settings.occurrence = nextVmfOccurrence(card, settings.key, action, entry.levels);
+	const mapping = {id: `mapping-${next}`, action, settings, inputs: {}};
+	mappings.push(mapping);
+	selectedVmfMapping = mapping;
+	edit();
+	render();
+	byId("inspector").querySelector('[data-selected="true"] select')?.focus();
+}
+
+function vmfMappingInspector(parent, card, mapping, unresolved) {
+	const row = element("section", undefined, "input-row vmf-mapping-editor");
+	row.dataset.mapping = mapping.id;
+	row.dataset.selected = selectedVmfMapping === mapping;
+	const def = cardDefinition(mapping);
+	row.append(element("h4", mappingCaption(mapping)), element("small", def?.label || mapping.action));
+	mapping.settings ||= {};
+	mapping.inputs ||= {};
+	if (unresolved) {
+		const targets = [...vmfMappingTargets(card)].filter(([, entry]) =>
+			entry && vmfMappingChoices(entry.node, entry.levels).includes(mapping.action));
+		const previous = mapping.settings.key;
+		picker(row, "Target key", [["", previous ? `Choose a target for ${previous}` : "Choose a target"],
+			...targets.map(([key]) => [key, key])], "", next => {
+			const target = targets.find(([key]) => key === next)?.[1];
+			if (!target) return;
+			mapping.settings.key = next;
+			edit(); selectVmfElement(card, target.node, mapping);
+		});
+	}
+	for (const setting of def?.settings || [])
+		if (setting.name !== "key") addSetting(row, mapping, setting, card);
+	for (const port of mappingPorts(mapping)) bindRow(row, mapping, port, card);
+	row.append(button("Remove mapping", () => {
+		const mappings = vmfMappings(card);
+		mappings.splice(mappings.indexOf(mapping), 1);
+		clearDrafts(draftKey(mappingDraftName(mapping, card) + "."));
+		if (selectedVmfMapping === mapping) selectedVmfMapping = undefined;
+		edit(); render();
+	}));
+	parent.append(row);
+}
+
+function vmfSubcardInspector(panel, card) {
+	const node = panelMode === "vmf-element" ? selectedVmfElement : undefined;
+	const slot = node && vmfElementSlot(card, node);
+	if (node && !slot) {
+		panelMode = "card";
+		return false;
+	}
+	const name = node ? [vmfElementName(node), node.key].filter(Boolean).join(" · ") :
+		"Mappings to resolve";
+	const heading = element("div", undefined, "config-heading");
+	heading.append(element("h2", name), button("Back to message", () => {
+		panelMode = "card";
+		render();
+	}));
+	panel.append(heading, element("small", cardReference(card.id, customName(card))));
+	const targets = vmfMappingTargets(card);
+	if (slot) {
+		layoutElement(panel, card, node, slot.path, next =>
+			changeVmfStructure(card, () => { slot.parent[slot.key] = next; }), false);
+		const entry = targets.get(node.key);
+		const choices = entry?.node === node ? vmfMappingChoices(node, entry.levels) : [];
+		if (choices.length) {
+			panel.append(element("h3", "Inputs"));
+			const add = element("div", undefined, "layout-tools");
+			for (const action of choices) {
+				const batch = action.startsWith("vmf.fields.");
+				const control = button(batch ? "Add batch" : "Add mapping", () =>
+					addVmfMapping(card, entry, action, batch));
+				control.disabled = vmfMappings(card).length >= 63;
+				add.append(control);
+			}
+			panel.append(add);
+		} else if (vmfElementKind(node) === "field" && !node.key) {
+			panel.append(element("p", "Set a field key to add mappings."));
+		}
+	}
+	for (const mapping of vmfMappings(card))
+		if (mappingTarget(mapping, targets) === node)
+			vmfMappingInspector(panel, card, mapping, !node);
+	return true;
+}
+
+function formSubcardInspector(panel, card, descriptor) {
+	const heading = element("div", undefined, "config-heading");
+	heading.append(element("h2", descriptor.label), button("Back to card", () => {
+		panelMode = "card";
+		render();
+	}));
+	panel.append(heading, element("small", cardReference(card.id, customName(card))));
+	card.settings ||= {};
+	card.inputs ||= {};
+	const settings = cardDefinition(card)?.settings || [];
+	for (const name of descriptor.settings) {
+		const setting = settings.find(item => item.name === name);
+		if (setting) addSetting(panel, card, setting);
+	}
+	cardInputForm(panel, card, name => descriptor.inputs.includes(name));
+}
+
+function cardInputForm(panel, card, include) {
+	const defs = (cardDefinition(card)?.inputs || []).filter(port => include(port.name));
+	if (!defs.length) return;
+	panel.append(element("h3", "Inputs"));
+	const form = element("form");
+	form.addEventListener("submit", event => event.preventDefault());
+	for (const port of ports(card))
+		if (include(port.family || port.name)) bindRow(form, card, port);
+	for (const port of defs.filter(port => port.indexed)) {
+		const type = concrete(port.type, card);
+		const addInput = button("Add input", () => {
+			let index = 0;
+			while (Object.hasOwn(card.inputs, `${port.name}.${index}`)) ++index;
+			card.inputs[`${port.name}.${index}`] = {type: type === "any" ? "text" : type,
+				value: defaultLiteral(type)};
+			edit(); render();
+		}, `Add ${port.name} input`);
+		addInput.disabled = type.startsWith("?");
+		form.append(addInput);
+	}
+	panel.append(form);
+}
+
 function inspector() {
 	const panel = byId("inspector");
 	const card = cardById(selected);
@@ -1360,20 +1811,28 @@ function inspector() {
 		panel.append(element("h2", "Card configuration"), element("p", "Select a card to edit its settings and connections."));
 		return;
 	}
+	if (vmfBoardCard(card) && ["vmf-element", "vmf-orphans"].includes(panelMode) &&
+		vmfSubcardInspector(panel, card)) return;
+	const forms = formSubcards(card);
+	const activeForm = panelMode === "form-subcard" && forms.find(form => form.id === selectedForm);
+	if (activeForm) return formSubcardInspector(panel, card, activeForm);
 	const heading = element("div", undefined, "config-heading");
 	const def = cardDefinition(card);
 	const actionName = def?.label || cardAction(card);
 	heading.append(element("h2", actionName), button("Delete card", () => {
 		graph().nodes = nodes().filter(node => node !== card);
 		for (const other of nodes()) {
-			for (const [name, binding] of Object.entries(other.inputs || {}))
-				if (binding?.node === card.id) delete other.inputs[name];
+			for (const child of [other, ...vmfMappings(other)])
+				for (const [name, binding] of Object.entries(child.inputs || {}))
+					if (binding?.node === card.id) delete child.inputs[name];
 		}
 		const clause = clauseHere();
 		if (clause?.return?.node === card.id) delete clause.return;
 		for (const [name, binding] of Object.entries(clause?.tailcall?.inputs || {}))
 			if (binding?.node === card.id) delete clause.tailcall.inputs[name];
-		for (const key of drafts.keys()) if (key.startsWith(draftKey(card.id + "."))) drafts.delete(key);
+		clearDrafts(draftKey(card.id + "."));
+		for (const child of vmfMappings(card))
+			clearDrafts(draftKey(mappingDraftName(child, card) + "."));
 		selected = undefined; edit(); render();
 	}));
 	panel.append(heading, element("small", card.id));
@@ -1387,15 +1846,18 @@ function inspector() {
 	if (!def) return;
 	if (!card.call) card.settings ||= {};
 	card.inputs ||= {};
-	if (def.settings.length) {
+	const layoutEditor = card.action === "vmf.layout" || vmfBoardCard(card);
+	const childSettings = new Set(forms.flatMap(form => form.settings));
+	const visibleSettings = def.settings.filter(setting => !childSettings.has(setting.name) &&
+		!(layoutEditor && setting.name === "elements"));
+	if (visibleSettings.length) {
 		panel.append(element("h3", "Settings"));
 		const settings = element("form");
 		settings.addEventListener("submit", event => event.preventDefault());
-		for (const setting of def.settings)
-			if (!(card.action === "vmf.layout" && setting.name === "elements")) addSetting(settings, card, setting);
+		for (const setting of visibleSettings) addSetting(settings, card, setting);
 		panel.append(settings);
 	}
-	if (card.action === "vmf.layout") {
+	if (layoutEditor) {
 		panel.append(element("h3", "Wire order"));
 		if (!Array.isArray(card.settings.elements)) {
 			field(panel, "Elements JSON", draftKey(card.id + ".elements"), "json", card.settings.elements,
@@ -1403,25 +1865,8 @@ function inspector() {
 			panel.append(button("Refresh layout", render));
 		} else layoutFields(panel, card, card.settings.elements, draftKey(card.id + ".elements"));
 	}
-	if (def.inputs.length) {
-		panel.append(element("h3", "Inputs"));
-		const form = element("form");
-		form.addEventListener("submit", event => event.preventDefault());
-		for (const port of ports(card)) bindRow(form, card, port);
-		for (const port of def.inputs.filter(port => port.indexed)) {
-			const type = concrete(port.type, card);
-			const addInput = button("Add input", () => {
-				let index = 0;
-				while (Object.hasOwn(card.inputs, `${port.name}.${index}`)) ++index;
-				card.inputs[`${port.name}.${index}`] = {type: type === "any" ? "text" : type,
-					value: defaultLiteral(type)};
-				edit(); render();
-			}, `Add ${port.name} input`);
-			addInput.disabled = type.startsWith("?");
-			form.append(addInput);
-		}
-		panel.append(form);
-	}
+	const childInputs = new Set(forms.flatMap(form => form.inputs));
+	cardInputForm(panel, card, name => !childInputs.has(name));
 }
 
 function render() {
@@ -1459,20 +1904,31 @@ async function refreshRun() {
 }
 
 const dictionary = value => value && typeof value === "object" && !Array.isArray(value);
-const validNodes = (list, version2) => Array.isArray(list) && list.length <= 256 &&
+const mappingAction = name => typeof name === "string" &&
+	(/^vmf\.fields?\.(bool|u64|i64|text|bits|octets)$/.test(name) ||
+		["vmf.group-presence", "vmf.repeat-count"].includes(name));
+const validSubcards = list => Array.isArray(list) && list.length <= 63 &&
+	list.every(card => typeof card?.id === "string" && card.id && mappingAction(card.action) &&
+		["settings", "inputs"].every(key => card[key] === undefined || dictionary(card[key]))) &&
+	new Set(list.map(card => card.id)).size === list.length;
+const validNodes = (list, project, mapped = false) => Array.isArray(list) && list.length <= 256 &&
 	list.every(card => typeof card?.id === "string" &&
-		(typeof card.action === "string" || (version2 && typeof card.call === "string")) &&
-		["settings", "inputs"].every(key => card[key] === undefined || dictionary(card[key])));
+		(typeof card.action === "string" || (project && typeof card.call === "string")) &&
+		["settings", "inputs"].every(key => card[key] === undefined || dictionary(card[key])) &&
+		(card.action !== "vmf.message" || mapped) &&
+		(card.subcards === undefined || (mapped && card.action === "vmf.message" &&
+			validSubcards(card.subcards))));
 
 function validProject(value) {
+	const mapped = value.format === "stream-pipeline/3";
 	const typedDictionary = map => dictionary(map) && Object.values(map)
 		.every(value => typeof value?.type === "string");
-	return typeof value.entry?.name === "string" && validNodes(value.entry.nodes, true) &&
+	return typeof value.entry?.name === "string" && validNodes(value.entry.nodes, true, mapped) &&
 		dictionary(value.records) && Object.values(value.records).every(typedDictionary) &&
 		dictionary(value.pipelines) && Object.values(value.pipelines).every(define =>
 			typedDictionary(define?.inputs) && typeof define.result?.type === "string" &&
 			Array.isArray(define.clauses) && define.clauses.every(clause =>
-				validNodes(clause?.nodes, true) &&
+				validNodes(clause?.nodes, true, mapped) &&
 				(clause.patterns === undefined || dictionary(clause.patterns)) &&
 				(clause.tailcall === undefined || dictionary(clause.tailcall))));
 }

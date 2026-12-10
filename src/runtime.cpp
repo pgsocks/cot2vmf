@@ -63,6 +63,18 @@ sp_status sp_runtime_register_v5(sp_runtime *runtime, sp_register_fn_v5 entry,
 	return sp_registry_register_v5(&runtime->registry, entry, diag);
 }
 
+sp_status sp_runtime_register_v5_with_subcards(sp_runtime *runtime,
+	sp_register_fn_v5 entry, sp_register_subcards_fn_v1 subcards,
+	sp_diagnostic *diag)
+{
+	if (!registration_open(runtime))
+		return sp_fail(diag, "runtime registration is closed");
+	if (!subcards)
+		return sp_fail(diag, "sub-card registration callback required");
+	return sp_registry_register_v5_with_subcards(&runtime->registry, entry,
+		subcards, diag);
+}
+
 sp_status sp_runtime_load_module(
 	sp_runtime *runtime, const char *path, sp_diagnostic *diag)
 {

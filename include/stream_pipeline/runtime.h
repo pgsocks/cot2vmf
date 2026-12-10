@@ -56,7 +56,8 @@ sp_status sp_runtime_create(
 /* Register trusted native modules before the first compilation attempt.
  * Serialize registration and loading with all use of the runtime. The host
  * borrows static descriptors and their code for the runtime's lifetime.
- * Load explicitly named, trusted shared modules using ABI v3 or v2.
+ * Shared modules are loaded by explicit path with
+ * sp_runtime_load_module.
  */
 sp_status sp_runtime_register(sp_runtime *runtime, sp_register_fn_v3 entry,
 	sp_diagnostic *diagnostic);
@@ -66,10 +67,20 @@ sp_status sp_runtime_register_v4(sp_runtime *runtime, sp_register_fn_v4 entry,
 	sp_diagnostic *diagnostic);
 sp_status sp_runtime_register_v5(sp_runtime *runtime, sp_register_fn_v5 entry,
 	sp_diagnostic *diagnostic);
+
+/* Register an ABI v5 static module and its editor views atomically.
+ * Both entry points are required. The registration lifetime and ordering
+ * rules are the same as for sp_runtime_register_v5.
+ */
+sp_status sp_runtime_register_v5_with_subcards(sp_runtime *runtime,
+	sp_register_fn_v5 entry, sp_register_subcards_fn_v1 subcards,
+	sp_diagnostic *diagnostic);
 sp_status sp_runtime_load_module(sp_runtime *runtime, const char *path,
 	sp_diagnostic *diagnostic);
 
 /* Owned UTF-8 JSON arrays of action descriptors or registered type metadata.
+ * Actions with editor views include a subcards array with id, label, editor,
+ * settings and inputs. An editor is form or vmf-layout.
  * NULL indicates failure. Release them with sp_runtime_free.
  */
 char *sp_runtime_catalog(const sp_runtime *runtime);

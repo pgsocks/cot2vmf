@@ -305,6 +305,83 @@ def vmf_layouts(runner, root):
     assert report["identity"]["number"] == 2, report
 
 
+def vmf_message(runner, root):
+    def literal(type_, value):
+        return {"type": type_, "value": value}
+
+    def exercise(elements, mappings, fields, profiles, constants=(), suffix=None):
+        settings = {"message_number": "K01.1",
+                    "message_standard": "MIL-STD-6017B", "elements": elements}
+        message = card("message", "vmf.message",
+                       {**settings, "max_working_bytes": 65536})
+        message["subcards"] = mappings
+        layout = card("schema", "vmf.layout", settings)
+        for profile in profiles:
+            packet = root / f"message-{profile}.bin"
+            flow = flow_file(root, [
+                card("read", "file.read",
+                     {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}),
+                *constants, message,
+                card("encode", f"vmf.encode-{profile.lower()}",
+                     {"max_encoded_bytes": 1024, "max_json_bytes": 4096,
+                      "max_working_bytes": 2097152, "unused_fields": "error"},
+                     payload=output("message", "payload")),
+                card("write", "file.write", {"path": str(packet)},
+                     data=output("encode", "data")),
+            ], native=True)
+            run(runner, "validate", flow)
+            events = logged(run(runner, "run", flow))
+            assert any(row["node"] == "message" and row["status"] == "ok"
+                       for row in events), events
+            wire = packet.read_bytes()
+            if suffix:
+                assert wire.endswith(suffix), wire.hex()
+            report = decoded(runner, root, layout, profile, wire)
+            assert report["fields"] == fields, report
+        return flow
+
+    exercise(
+        [{"key": "code", "number_of_bits": 5},
+         {"key": "value", "number_of_bits": 13}],
+        [card(key, "vmf.field.u64", {"key": key},
+              value=output(f"constant-{key}", "value"))
+         for key in ("code", "value")],
+        [{"key": key, "occurrence": [], "type": "u64", "value": value}
+         for key, value in (("code", 3), ("value", 4660))],
+        ("C", "D"),
+        [card(f"constant-{key}", "core.constant", {"type": "u64"},
+              value=literal("u64", value))
+         for key, value in (("code", 3), ("value", 4660))],
+        bytes.fromhex("834602"),
+    )
+    nested = exercise(
+        [{"key": "details", "optional": [
+            {"key": "samples", "recurrence": {"maximum": 4, "body":
+                {"key": "reading", "number_of_bits": 6}}},
+        ]}],
+        [
+            card("presence", "vmf.group-presence", {"key": "details"},
+                 value=literal("bool", True)),
+            card("count", "vmf.repeat-count", {"key": "samples"},
+                 value=literal("u64", 3)),
+            card("batch", "vmf.fields.u64", {"key": "reading", "max_items": 2},
+                 values=literal("u64[2]", [7, 25]),
+                 occurrences=literal("u64[1][2]", [[0], [1]])),
+            card("third", "vmf.field.u64", {"key": "reading", "occurrence": [2]},
+                 value=literal("u64", 33)),
+        ],
+        [{"key": "reading", "occurrence": [index], "type": "u64", "value": value}
+         for index, value in enumerate((7, 25, 33))],
+        ("D",),
+    )
+    limited = json.loads(nested.read_text())
+    limited["entry"]["nodes"][1]["settings"]["max_working_bytes"] = 1
+    nested.write_text(json.dumps(limited))
+    failed = subprocess.run([runner, "run", nested], cwd=ROOT, text=True,
+                            capture_output=True, timeout=TIMEOUT)
+    assert failed.returncode and "VMF" in (failed.stdout + failed.stderr), failed
+
+
 def vmf_controls(runner, root):
     def literal(type_, value):
         return {"type": type_, "value": value}
@@ -1060,6 +1137,7 @@ def run_scenario(scenario, runner, module, encoder, consumer, lattice_events_mod
             "udp": lambda: translate(runner, root, udp=True),
             "named-pipelines": lambda: named_pipelines(runner, root),
             "vmf-layouts": lambda: vmf_layouts(runner, root),
+            "vmf-message": lambda: vmf_message(runner, root),
             "vmf-controls": lambda: vmf_controls(runner, root),
             "vmf-typed-decode": lambda: vmf_typed_decode(runner, root),
             "vmf-precedence": lambda: vmf_precedence(runner, root),

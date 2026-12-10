@@ -17,6 +17,8 @@ extern "C" {
 #define SP_MODULE_ENTRY_V4 "sp_register_v4"
 #define SP_ABI_V5 5u
 #define SP_MODULE_ENTRY_V5 "sp_register_v5"
+#define SP_SUBCARD_ABI_V1 1u
+#define SP_SUBCARD_MODULE_ENTRY_V1 "sp_register_subcards_v1"
 #define SP_ALLOCATION_CLASS_LIMIT 32u
 
 /* Default limits used by existing cards, type names, and nesting. */
@@ -578,6 +580,48 @@ typedef struct sp_host_v5 {
 
 typedef sp_status (*sp_register_fn_v5)(const sp_host_v5 *host);
 sp_status sp_register_v5(const sp_host_v5 *host);
+
+/* FORM presents declared settings and inputs. VMF_LAYOUT is the host's
+ * schema editor for the built-in VMF Message action.
+ */
+typedef enum sp_subcard_editor {
+	SP_SUBCARD_FORM,
+	SP_SUBCARD_VMF_LAYOUT
+} sp_subcard_editor;
+
+/* An editor view of an action registered in the same transaction. An id
+ * is unique within the action and matches [a-z][a-z0-9_-]{0,62}. The
+ * label is nonempty. Settings and inputs are ordered arrays of declared
+ * names. A setting or input can belong to only one view. A NULL array
+ * must have a zero count. The descriptor and referenced data must remain
+ * valid for the lifetime of the runtime, including its compiled flows.
+ */
+typedef struct sp_subcard {
+	const char *action;
+	const char *id;
+	const char *label;
+	sp_subcard_editor editor;
+	const char *const *settings;
+	size_t setting_count;
+	const char *const *inputs;
+	size_t input_count;
+} sp_subcard;
+
+/* Check abi_version before use. The host and context expire when the
+ * entry returns. The runtime rolls back the entire module registration
+ * if the entry fails or the host rejects any sub-card descriptor.
+ */
+typedef struct sp_host_subcards_v1 {
+	uint32_t abi_version;
+	void *context;
+	sp_status (*add_subcard)(void *context, const sp_subcard *subcard);
+} sp_host_subcards_v1;
+
+typedef sp_status (*sp_register_subcards_fn_v1)(
+	const sp_host_subcards_v1 *host);
+
+/* Optional shared module entry point, called after action registration. */
+sp_status sp_register_subcards_v1(const sp_host_subcards_v1 *host);
 
 #ifdef __cplusplus
 }

@@ -156,5 +156,15 @@ sp_status sp_register_v5(const sp_host_v5 *host)
 		return SP_ERROR;
 	return SP_OK;
 }
+
+sp_status sp_register_subcards_v1(const sp_host_subcards_v1 *host)
+{
+	static const char *const ports[] = {"reading"};
+	static const sp_subcard form = {"fixture.read", "reading", "Reading",
+		SP_SUBCARD_FORM, NULL, 0, ports, 1};
+	if (host->abi_version != SP_SUBCARD_ABI_V1)
+		return SP_ERROR;
+	return host->add_subcard(host->context, &form);
+}
 #endif
 #endif

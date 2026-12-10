@@ -418,6 +418,135 @@ static sp_status add_legacy_action(void *context, const sp_action *action)
 	return ok ? SP_OK : SP_ERROR;
 }
 
+static bool subcard_id_valid(const char *id)
+{
+	if (!id || *id < 'a' || *id > 'z' || strlen(id) > 63)
+		return false;
+	for (const char *ch = id + 1; *ch; ++ch)
+		if ((*ch < 'a' || *ch > 'z') && (*ch < '0' || *ch > '9') &&
+			*ch != '_' && *ch != '-')
+			return false;
+	return true;
+}
+
+static bool has_name(const char *const *names, size_t count, const char *name)
+{
+	for (size_t i = 0; i < count; ++i)
+		if (!strcmp(names[i], name))
+			return true;
+	return false;
+}
+
+static bool subcard_names_valid(const sp_action *action,
+	const char *const *names, size_t count, bool input)
+{
+	size_t declared = input ? action->input_count : action->setting_count;
+	if (count > declared || (count && !names))
+		return false;
+	for (size_t i = 0; i < count; ++i) {
+		if (!names[i] || has_name(names, i, names[i]))
+			return false;
+		size_t j = 0;
+		for (; j < declared; ++j) {
+			const char *name = input ? action->inputs[j].name :
+				action->settings[j].name;
+			if (!strcmp(name, names[i]))
+				break;
+		}
+		if (j == declared)
+			return false;
+	}
+	return true;
+}
+
+static bool names_overlap(const char *const *left, size_t left_count,
+	const char *const *right, size_t right_count)
+{
+	for (size_t i = 0; i < left_count; ++i)
+		if (has_name(right, right_count, left[i]))
+			return true;
+	return false;
+}
+
+static const char *const subcard_editors[] = {
+	"form", "vmf-layout"
+};
+
+static bool subcard_editor_valid(const sp_subcard *subcard)
+{
+	switch (subcard->editor) {
+	case SP_SUBCARD_FORM:
+		return true;
+	case SP_SUBCARD_VMF_LAYOUT:
+		return !strcmp(subcard->action, "vmf.message");
+	}
+	return false;
+}
+
+static sp_status record_subcard(registration *transaction,
+	const sp_subcard *subcard)
+{
+	sp_registry *registry = transaction->registry;
+	if (!subcard || !subcard->action || !subcard_id_valid(subcard->id) ||
+		!subcard->label || !*subcard->label ||
+		!subcard_editor_valid(subcard) ||
+		registry->subcard_count == SP_COUNT(registry->subcards))
+		return SP_ERROR;
+	const sp_action *action = nullptr;
+	for (size_t i = transaction->first_action; i < registry->count; ++i) {
+		if (!strcmp(registry->actions[i]->name, subcard->action)) {
+			action = registry->actions[i];
+			break;
+		}
+	}
+	if (!action || !subcard_names_valid(action, subcard->settings,
+			subcard->setting_count, false) ||
+		!subcard_names_valid(action, subcard->inputs,
+			subcard->input_count, true))
+		return SP_ERROR;
+	for (size_t i = 0; i < registry->subcard_count; ++i) {
+		const sp_subcard *other = registry->subcards[i];
+		if (strcmp(other->action, action->name))
+			continue;
+		if (!strcmp(other->id, subcard->id) ||
+			names_overlap(other->settings, other->setting_count,
+				subcard->settings, subcard->setting_count) ||
+			names_overlap(other->inputs, other->input_count,
+				subcard->inputs, subcard->input_count))
+			return SP_ERROR;
+	}
+	registry->subcards[registry->subcard_count++] = subcard;
+	return SP_OK;
+}
+
+static sp_status add_subcard(void *context, const sp_subcard *subcard)
+{
+	auto *transaction = static_cast<registration *>(context);
+	if (transaction->failed)
+		return SP_ERROR;
+	sp_status status = record_subcard(transaction, subcard);
+	transaction->failed = status != SP_OK;
+	return status;
+}
+
+static sp_status register_subcards(registration *transaction,
+	sp_register_subcards_fn_v1 entry)
+{
+	const sp_host_subcards_v1 host = {
+		SP_SUBCARD_ABI_V1, transaction, add_subcard
+	};
+	return entry(&host);
+}
+
+static sp_status register_vmf_subcards(registration *transaction)
+{
+	static const char *const settings[] = {"elements"};
+	static const sp_subcard layout = {
+		"vmf.message", "layout", "Message fields", SP_SUBCARD_VMF_LAYOUT,
+		settings, SP_COUNT(settings), nullptr, 0};
+	return add_subcard(transaction, &layout);
+}
+
 static sp_host_v4 host_v4(registration *transaction)
 {
 	return {SP_ABI_V4, transaction, add_action, add_type, add_producer,
@@ -483,6 +612,7 @@ sp_status sp_registry_init(
 		sp_tak_register(&bounded) != SP_OK ||
 		sp_xml_register(&host) != SP_OK ||
 		sp_vmf_register_v5(&planned) != SP_OK ||
+		register_vmf_subcards(&transaction) != SP_OK ||
 		(json && sp_json_register_v5(&planned) != SP_OK) ||
 		transaction.failed) {
 		sp_registry_destroy(registry);
@@ -498,12 +628,14 @@ sp_status sp_registry_init(
 
 static sp_status register_module(sp_registry *registry, sp_register_fn_v5 v5,
 	sp_register_fn_v4 v4,
-	sp_register_fn_v3 entry, sp_register_fn legacy)
+	sp_register_fn_v3 entry, sp_register_fn legacy,
+	sp_register_subcards_fn_v1 subcards)
 {
 	const size_t action_count = registry->count;
 	const size_t type_count = registry->type_count;
 	const size_t legacy_count = registry->legacy_count;
 	const size_t backing_lease_count = registry->backing_lease_count;
+	const size_t subcard_count = registry->subcard_count;
 	registration transaction = {registry, action_count, type_count, false};
 	sp_status result;
 	if (v5) {
@@ -536,6 +668,8 @@ static sp_status register_module(sp_registry *registry, sp_register_fn_v5 v5,
 			if (!registry->has_type_memory[i])
 				transaction.failed = true;
 	}
+	if (result == SP_OK && !transaction.failed && subcards)
+		result = register_subcards(&transaction, subcards);
 	if (result != SP_OK || transaction.failed || !changed) {
 		while (registry->backing_lease_count > backing_lease_count)
 			sp_backing_lease_release(registry->backing_leases[
@@ -543,6 +677,7 @@ static sp_status register_module(sp_registry *registry, sp_register_fn_v5 v5,
 		registry->count = action_count;
 		registry->type_count = type_count;
 		registry->legacy_count = legacy_count;
+		registry->subcard_count = subcard_count;
 		return SP_ERROR;
 	}
 	unsigned abi = v5 ? SP_ABI_V5 : v4 ? SP_ABI_V4 :
@@ -556,7 +691,7 @@ sp_status sp_registry_register(sp_registry *registry, sp_register_fn_v3 entry,
 	sp_diagnostic *diag)
 {
 	if (!entry || register_module(registry, nullptr, nullptr, entry,
-	                              nullptr) != SP_OK)
+			nullptr, nullptr) != SP_OK)
 		return sp_fail(diag, "static module registration failed");
 	return SP_OK;
 }
@@ -565,7 +700,7 @@ sp_status sp_registry_register_v4(
 	sp_registry *registry, sp_register_fn_v4 entry, sp_diagnostic *diag)
 {
 	if (!entry || register_module(registry, nullptr, entry, nullptr,
-	                              nullptr) != SP_OK)
+			nullptr, nullptr) != SP_OK)
 		return sp_fail(diag, "static module registration failed");
 	return SP_OK;
 }
@@ -573,8 +708,16 @@ sp_status sp_registry_register_v4(
 sp_status sp_registry_register_v5(
 	sp_registry *registry, sp_register_fn_v5 entry, sp_diagnostic *diag)
 {
+	return sp_registry_register_v5_with_subcards(registry, entry, nullptr,
+		diag);
+}
+
+sp_status sp_registry_register_v5_with_subcards(sp_registry *registry,
+	sp_register_fn_v5 entry, sp_register_subcards_fn_v1 subcards,
+	sp_diagnostic *diag)
+{
 	if (!entry || register_module(registry, entry, nullptr, nullptr,
-	                              nullptr) != SP_OK)
+			nullptr, subcards) != SP_OK)
 		return sp_fail(diag, "static module registration failed");
 	return SP_OK;
 }
@@ -603,7 +746,9 @@ sp_status sp_registry_load(
 		               SP_MODULE_ENTRY_V5, SP_MODULE_ENTRY_V4,
 		               SP_MODULE_ENTRY_V3, SP_MODULE_ENTRY_V2);
 	}
-	if (register_module(registry, v5, v4, entry, legacy) != SP_OK) {
+	auto subcards = reinterpret_cast<sp_register_subcards_fn_v1>(
+		dlsym(module, SP_SUBCARD_MODULE_ENTRY_V1));
+	if (register_module(registry, v5, v4, entry, legacy, subcards) != SP_OK) {
 		dlclose(module);
 		return sp_fail(diag, "registration failed for %s", path);
 	}
@@ -639,6 +784,44 @@ static void catalog_ports(yyjson_mut_doc *doc, yyjson_mut_val *array,
 	}
 }
 
+static bool catalog_names(yyjson_mut_doc *doc, yyjson_mut_val *obj,
+	const char *key, const char *const *names, size_t count)
+{
+	yyjson_mut_val *array = yyjson_mut_obj_add_arr(doc, obj, key);
+	if (!array)
+		return false;
+	for (size_t i = 0; i < count; ++i)
+		if (!yyjson_mut_arr_add_str(doc, array, names[i]))
+			return false;
+	return true;
+}
+
+static bool catalog_subcards(const sp_registry *registry, yyjson_mut_doc *doc,
+	yyjson_mut_val *obj, const sp_action *action)
+{
+	yyjson_mut_val *array = nullptr;
+	for (size_t i = 0; i < registry->subcard_count; ++i) {
+		const sp_subcard *subcard = registry->subcards[i];
+		if (strcmp(subcard->action, action->name))
+			continue;
+		if (!array)
+			array = yyjson_mut_obj_add_arr(doc, obj, "subcards");
+		yyjson_mut_val *item = yyjson_mut_obj(doc);
+		if (!array || !item || !yyjson_mut_arr_append(array, item) ||
+			!yyjson_mut_obj_add_str(doc, item, "id", subcard->id) ||
+			!yyjson_mut_obj_add_str(doc, item, "label",
+				subcard->label) ||
+			!yyjson_mut_obj_add_str(doc, item, "editor",
+				subcard_editors[subcard->editor]) ||
+			!catalog_names(doc, item, "settings", subcard->settings,
+				subcard->setting_count) ||
+			!catalog_names(doc, item, "inputs", subcard->inputs,
+				subcard->input_count))
+			return false;
+	}
+	return true;
+}
+
 char *sp_catalog(const sp_registry *registry)
 {
 	yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
@@ -648,6 +831,8 @@ char *sp_catalog(const sp_registry *registry)
 	yyjson_mut_doc_set_root(doc, array);
 	for (size_t i = 0; i < registry->count; ++i) {
 		const sp_action *action = registry->actions[i];
+		if (sp_vmf_internal_action(action))
+			continue;
 		yyjson_mut_val *obj = yyjson_mut_obj(doc);
 		yyjson_mut_arr_append(array, obj);
 		yyjson_mut_obj_add_str(doc, obj, "name", action->name);
@@ -676,6 +861,10 @@ char *sp_catalog(const sp_registry *registry)
 				doc, item, "type", setting->type);
 			yyjson_mut_obj_add_bool(
 				doc, item, "required", setting->required);
+		}
+		if (!catalog_subcards(registry, doc, obj, action)) {
+			yyjson_mut_doc_free(doc);
+			return nullptr;
 		}
 	}
 	char *text = yyjson_mut_write(doc, 0, nullptr);

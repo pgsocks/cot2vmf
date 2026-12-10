@@ -345,6 +345,63 @@ TEST(Registry, MaterializesRegisteredValuesThroughNestedLiterals)
 	}
 }
 
+TEST(Registry, ListsViewsFromBuiltInAndSharedModuleInCatalog)
+{
+	sp_registry registry;
+	sp_diagnostic diag = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, true, &diag)) << diag.text;
+	EXPECT_EQ(SP_OK, sp_registry_load(&registry, TYPE_MODULE, &diag))
+		<< diag.text;
+	char *catalog = sp_catalog(&registry);
+	EXPECT_NE(nullptr, catalog);
+	if (catalog) {
+		EXPECT_NE(nullptr, std::strstr(catalog,
+			R"("editor":"form","settings":[],"inputs":["reading"])"));
+		EXPECT_NE(nullptr, std::strstr(catalog,
+			R"("editor":"vmf-layout","settings":["elements"])"));
+		EXPECT_EQ(nullptr, std::strstr(catalog, "vmf.message-assembly"));
+	}
+	free(catalog);
+	sp_registry_destroy(&registry);
+}
+
+static const sp_subcard probe_form = {
+	"test.probe", "inspect", "Inspect input", SP_SUBCARD_FORM,
+	nullptr, 0, nullptr, 0};
+
+sp_status register_probe_form(const sp_host_subcards_v1 *host)
+{
+	return host->add_subcard(host->context, &probe_form);
+}
+
+sp_status register_duplicate_probe_form(const sp_host_subcards_v1 *host)
+{
+	if (register_probe_form(host) != SP_OK)
+		return SP_ERROR;
+	/* Report success despite a rejected descriptor to test rollback. */
+	register_probe_form(host);
+	return SP_OK;
+}
+
+TEST(Registry, RejectsInvalidViewAndRollsBackStaticModule)
+{
+	sp_registry registry;
+	sp_diagnostic diag = {};
+	ASSERT_EQ(SP_OK, sp_registry_init(&registry, true, &diag)) << diag.text;
+	EXPECT_EQ(SP_ERROR, sp_registry_register_v5_with_subcards(&registry,
+		register_fixtures, register_duplicate_probe_form, &diag));
+	char *catalog = sp_catalog(&registry);
+	EXPECT_NE(nullptr, catalog);
+	if (catalog) {
+		EXPECT_EQ(nullptr, std::strstr(catalog, "test.probe"));
+		EXPECT_EQ(nullptr, std::strstr(catalog, "Inspect input"));
+	}
+	free(catalog);
+	EXPECT_EQ(SP_OK, sp_registry_register_v5_with_subcards(&registry,
+		register_fixtures, register_probe_form, &diag)) << diag.text;
+	sp_registry_destroy(&registry);
+}
+
 TEST(Registry, RollsBackActionsAndTypesOnConflict)
 {
 	Graph run;

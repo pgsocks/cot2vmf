@@ -11,6 +11,9 @@ Feature: Run a typed stream pipeline
   Scenario: Author a nested VMF layout or bind an equivalent schema literal
     Then the "vmf-layouts" pipeline check succeeds
 
+  Scenario: Encode a VMF Message from its own field and control mappings
+    Then the "vmf-message" pipeline check succeeds
+
   Scenario: Resolve routine and explicit precedence on VMF C and D wire headers
     Then the "vmf-precedence" pipeline check succeeds
 

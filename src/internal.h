@@ -31,6 +31,8 @@ struct sp_registry {
 	size_t module_count;
 	sp_backing_lease *backing_leases[256];
 	size_t backing_lease_count;
+	const sp_subcard *subcards[256];
+	size_t subcard_count;
 };
 
 struct sp_graph;
@@ -78,6 +80,9 @@ sp_status sp_registry_register_v4(
 	sp_registry *registry, sp_register_fn_v4 entry, sp_diagnostic *diag);
 sp_status sp_registry_register_v5(
 	sp_registry *registry, sp_register_fn_v5 entry, sp_diagnostic *diag);
+sp_status sp_registry_register_v5_with_subcards(sp_registry *registry,
+	sp_register_fn_v5 entry, sp_register_subcards_fn_v1 subcards,
+	sp_diagnostic *diag);
 sp_status sp_registry_load(
 	sp_registry *registry, const char *path, sp_diagnostic *diag);
 void sp_registry_destroy(sp_registry *registry);

@@ -180,6 +180,107 @@ string text(const sp_value *value)
 			 : string();
 }
 
+string vmf_message(const char *mappings)
+{
+	return R"({"id":"message","action":"vmf.message","settings":{
+		"message_number":"K01.1","message_standard":"MIL-STD-6017B",
+		"max_working_bytes":65536,"elements":[
+		{"key":"code","number_of_bits":5},
+		{"key":"note","type":"text","text_encoding":"ascii_8",
+		 "number_of_bits":24}]},"subcards":)" + string(mappings) + "}";
+}
+
+TEST(ProjectCompiler, RejectsInvalidVmfMessageMappingsBeforeOpening)
+{
+	ProjectRun run;
+	const char *const invalid[][2] = {
+		{R"([{"id":"map","action":"vmf.field.u64",
+		 "settings":{"key":"code"}},
+		 {"id":"map","action":"vmf.field.text",
+		 "settings":{"key":"note"}}])", "duplicate sub-card ID"},
+		{R"([{"id":"map","action":"vmf.field.u64",
+		 "settings":{"key":"code"},"inputs":{"value":{
+		 "node":"source","output":"text"}}}])", "expected u64, got text"},
+		{R"([{"id":"map","action":"vmf.field.u64",
+		 "settings":{"key":"note"}}])", "expects text"},
+		{R"([{"id":"map","action":"vmf.group-presence",
+		 "settings":{"key":"unknown"}}])", "needs a matching scope"},
+		{R"([{"id":"map","action":"vmf.fields.u64",
+		 "settings":{"key":"unknown","max_items":1},"inputs":{
+		 "values":{"type":"u64[1]","value":[1]},
+		 "occurrences":{"type":"u64[1][1]","value":[[0]]}}}])",
+		 "outside the layout"},
+		{R"([{"id":"map","action":"vmf.field.u64",
+		 "settings":{"key":"code","occurrence":[0]}}])",
+		 "needs 0 occurrence indexes"},
+	};
+	for (const auto &test : invalid) {
+		SCOPED_TRACE(test[0]);
+		EXPECT_EQ(SP_ERROR,
+			run.compile(project("{}", "," + vmf_message(test[0]),
+				"{}", true)));
+		const string detail = run.diag.text;
+		EXPECT_NE(string::npos, detail.find("message/subcard/map"))
+			<< detail;
+		EXPECT_NE(string::npos, detail.find(test[1])) << detail;
+	}
+	EXPECT_EQ(0u, opened);
+}
+
+TEST(ProjectCompiler, RejectsVmfMessageCyclesAndPrivateActions)
+{
+	ProjectRun run;
+	const string mapping = vmf_message(R"([{"id":"map",
+		"action":"vmf.field.u64","settings":{"key":"code"},
+		"inputs":{"value":{"node":"cycle","output":"value"}}}])");
+	const string cycle = "," + mapping + R"(,{"id":"cycle",
+		"action":"core.cast","settings":{"type":"u64"},
+		"inputs":{"value":{"node":"message","output":"payload"}}})";
+	EXPECT_EQ(SP_ERROR, run.compile(project("{}", cycle, "{}", true)));
+	EXPECT_NE(string::npos, string(run.diag.text).find("dependency cycle"))
+		<< run.diag.text;
+	EXPECT_EQ(SP_ERROR, run.compile(project("{}",
+		R"(,{"id":"raw","action":"vmf.message-assembly"})", "{}", true)));
+	EXPECT_NE(string::npos, string(run.diag.text).find("unknown action"))
+		<< run.diag.text;
+	const char *encoder = R"(,{"id":"encode","action":"vmf.encode-c",
+		"settings":{"max_encoded_bytes":1024,"max_json_bytes":4096,
+		"max_working_bytes":2097152}})";
+	EXPECT_EQ(SP_ERROR, run.compile(project("{}", encoder, "{}", true)));
+	EXPECT_NE(string::npos,
+		string(run.diag.text).find("provide a layout or payload"))
+		<< run.diag.text;
+	EXPECT_EQ(0u, opened);
+}
+
+TEST(ProjectRunner, EncodesPayloadFromNamedVmfMessagePipeline)
+{
+	ProjectRun run;
+	const string mapping = vmf_message(R"([{"id":"code",
+		"action":"vmf.field.u64","settings":{"key":"code"},
+		"inputs":{"value":{"type":"u64","value":3}}},
+		{"id":"note","action":"vmf.field.text",
+		 "settings":{"key":"note"},"inputs":{"value":{"var":"note"}}}])");
+	const string definitions = R"({"compose":{
+		"inputs":{"note":{"type":"text"}},"result":{"type":"payload"},
+		"clauses":[{"nodes":[)" + mapping + R"(],
+		"return":{"node":"message","output":"payload"}}]}})";
+	const char *cards = R"(,{"id":"compose","call":"compose",
+		"inputs":{"note":{"node":"source","output":"text"}}},
+		{"id":"encode","action":"vmf.encode-c","settings":{
+		"max_encoded_bytes":1024,"max_json_bytes":4096,
+		"max_working_bytes":2097152},"inputs":{"payload":{
+		"node":"compose","output":"value"}}},
+		{"id":"probe","action":"project.probe","inputs":{"in":{
+		"node":"encode","output":"data"}}})";
+	ASSERT_EQ(SP_OK, run.compile(project(definitions, cards, "{}", true)))
+		<< run.diag.text;
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(1u, samples.size());
+	EXPECT_STREQ("octets", sp_value_type(samples[0].value));
+	EXPECT_GT(sp_get_span(samples[0].value).size, 4u);
+}
+
 TEST(ProjectCompiler, ChecksCoverageOfMultiArgumentPatterns)
 {
 	ProjectRun run;

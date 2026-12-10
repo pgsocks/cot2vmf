@@ -1,5 +1,6 @@
 #include "vmf_plugin.h"
 
+#include "../../internal.h"
 #include "decode_cards.h"
 #include "header_card.h"
 #include "json_value.h"
@@ -895,6 +896,13 @@ struct payload_value {
 	assignments entries;
 };
 
+const sp_value *sp_vmf_payload_layout(const sp_value *value)
+{
+	const auto *payload = static_cast<const payload_value *>(
+		sp_unsafe_get_backing(value, "payload"));
+	return payload ? payload->layout : nullptr;
+}
+
 static void payload_destroy(void *object)
 {
 	auto *payload = static_cast<payload_value *>(object);
@@ -934,6 +942,111 @@ static sp_status assemble(void *state, uint64_t, const sp_value *const *in,
 {
 	return sp_emit_owned(emit, context, 0, make_payload(in[0], in + 1,
 		*static_cast<const size_t *>(state), diag, true));
+}
+
+static bool field_collection(const char *type, size_t *length)
+{
+	char element[SP_TYPE_MAX_BYTES + 1];
+	return sp_list_type(type, element, sizeof(element), length) &&
+	       !strcmp(element, "field");
+}
+
+static size_t message_entry_limit(size_t bytes)
+{
+	constexpr size_t smallest = sizeof(vmf_author_field) <
+					    sizeof(vmf_author_control) ?
+					    sizeof(vmf_author_field) :
+					    sizeof(vmf_author_control);
+	return bytes / smallest;
+}
+
+static bool count_mappings(const sp_value *const *in, size_t count,
+	size_t limit, size_t *fields, size_t *controls)
+{
+	for (size_t i = 1; i < count; ++i) {
+		const sp_value *item = in[i];
+		if (!item)
+			continue;
+		const char *type = sp_value_type(item);
+		size_t entries = 1;
+		bool control = !strcmp(type, "vmf.control");
+		if (!control && strcmp(type, "field")) {
+			if (!field_collection(type, &entries))
+				return false;
+			entries = sp_get_count(item);
+		}
+		if (entries > limit - *fields - *controls)
+			return false;
+		if (control)
+			++*controls;
+		else
+			*fields += entries;
+	}
+	return true;
+}
+
+static void flatten_mappings(const sp_value *const *in, size_t count,
+	const sp_value **items, size_t fields)
+{
+	size_t field = 0;
+	size_t control = fields;
+	for (size_t i = 1; i < count; ++i) {
+		const sp_value *item = in[i];
+		const char *type = sp_value_type(item);
+		if (!type)
+			continue;
+		if (!strcmp(type, "field"))
+			items[field++] = item;
+		else if (!strcmp(type, "vmf.control"))
+			items[control++] = item;
+		else
+			for (size_t j = 0; j < sp_get_count(item); ++j)
+				items[field++] = sp_get_item(item, j);
+	}
+}
+
+enum { MESSAGE_MAPPING_CLASS = 5 };
+
+static sp_status assemble_message(void *state, uint64_t,
+	const sp_value *const *in, size_t count, sp_emit emit, void *context,
+	sp_diagnostic *diag)
+{
+	const vmf_schema_set *set = sp_vmf_layout_schema(in[0]);
+	if (!set)
+		return sp_fail(diag, "invalid VMF message layout");
+	const size_t working = *static_cast<const size_t *>(state);
+	size_t limit = message_entry_limit(working);
+	size_t max_entries = vmf_author_options_for_schemas(set).max_entries;
+	if (limit > max_entries)
+		limit = max_entries;
+	size_t fields = 0, controls = 0;
+	if (!count_mappings(in, count, limit, &fields, &controls))
+		return sp_fail(diag, "VMF message mapping exceeds entry limits");
+	const sp_value *sources[3] = {};
+	if (!fields && !controls)
+		return sp_emit_owned(emit, context, 0,
+			make_payload(in[0], sources, working, diag, true));
+
+	auto **items = static_cast<const sp_value **>(sp_allocate_class(
+		MESSAGE_MAPPING_CLASS, (fields + controls) * sizeof(sp_value *)));
+	if (!items)
+		return sp_fail(diag, "could not allocate VMF message mapping table");
+	flatten_mappings(in, count, items, fields);
+	if (fields)
+		sources[0] = sp_internal_make_sequence_class("tuple", items,
+			fields, MESSAGE_MAPPING_CLASS);
+	if (controls)
+		sources[2] = sp_internal_make_sequence_class("tuple",
+			items + fields, controls, MESSAGE_MAPPING_CLASS);
+	sp_deallocate(items);
+	bool ready = (!fields || sources[0]) && (!controls || sources[2]);
+	sp_value *result = ready ?
+		make_payload(in[0], sources, working, diag, true) : nullptr;
+	sp_value_release(sources[0]);
+	sp_value_release(sources[2]);
+	if (!ready)
+		return sp_fail(diag, "could not retain VMF message mappings");
+	return sp_emit_owned(emit, context, 0, result);
 }
 
 static sp_status rebind_payload(void *state, uint64_t,
@@ -1197,11 +1310,19 @@ static sp_status encode(void *state, uint64_t, const sp_value *const *in,
 {
 	auto *codec = static_cast<codec_state *>(state);
 	auto profile = codec->profile;
-	if (bind_codec(codec, in[0], true, diag) != SP_OK)
-		return SP_ERROR;
-	const vmf_schema_set *set = sp_vmf_layout_schema(in[0]);
 	const auto *payload = static_cast<const payload_value *>(
 		sp_unsafe_get_backing(in[1], "payload"));
+	const sp_value *layout = in[0];
+	if (!layout) {
+		if (!in[1])
+			return SP_OK;
+		layout = payload ? payload->layout : nullptr;
+		if (!layout)
+			return sp_fail(diag, "VMF payload needs a bound layout");
+	}
+	if (bind_codec(codec, layout, true, diag) != SP_OK)
+		return SP_ERROR;
+	const vmf_schema_set *set = sp_vmf_layout_schema(layout);
 	packet_header packet = {};
 	if (build_header(set, profile, in[2], &packet, diag) != SP_OK)
 		return SP_ERROR;
@@ -1212,11 +1333,11 @@ static sp_status encode(void *state, uint64_t, const sp_value *const *in,
 	assignments rebound = {};
 	const assignments *entries = payload ? &payload->entries : &rebound;
 	sp_status status = SP_OK;
-	if (payload && payload->layout && payload->layout != in[0])
+	if (payload && payload->layout && payload->layout != layout)
 		return sp_fail(diag,
 			"VMF payload needs explicit layout rebinding");
 	if (payload && !payload->layout) {
-		status = assign_payload(in[0], payload->sources, &rebound,
+		status = assign_payload(layout, payload->sources, &rebound,
 			codec->max_working_bytes, diag, 4);
 		entries = &rebound;
 	}
@@ -1450,7 +1571,7 @@ static const sp_port assembly[] = {
 	{"field_array", "field[]", SP_OPTIONAL},
 	{"controls", "vmf.control[]", SP_OPTIONAL}};
 static const sp_port encode_in[] = {
-	{"layout", "layout", 0}, {"payload", "payload", SP_OPTIONAL},
+	{"layout", "layout", SP_OPTIONAL}, {"payload", "payload", SP_OPTIONAL},
 	{"header", "vmf.header", SP_OPTIONAL}};
 static const sp_port rebind_in[] = {
 	{"layout", "layout", 0}, {"payload", "payload", 0}};
@@ -1468,6 +1589,29 @@ static const sp_setting encode_settings[] = {{"unused_fields", "text", 0},
 	{"max_encoded_bytes", "u64", 1}, {"max_json_bytes", "u64", 1},
 	{"max_working_bytes", "u64", 1}};
 static const sp_setting payload_settings[] = {{"max_working_bytes", "u64", 1}};
+static const sp_setting message_settings[] = {
+	{"message_number", "text", 1}, {"message_standard", "text", 1},
+	{"elements", "json", 1}, {"subtype", "u64", 0},
+	{"max_working_bytes", "u64", 1}};
+static const sp_port message_mapping[] = {
+	{"layout", "layout", 0}, {"mapping", "any", SP_OPTIONAL | SP_INDEXED}};
+
+static sp_status unlowered_message(void *, uint64_t,
+	const sp_value *const *, size_t, sp_emit, void *, sp_diagnostic *diag)
+{
+	return sp_fail(diag, "VMF Message requires project compilation");
+}
+
+static const sp_action message_action = {
+	"vmf.message", "VMF Message", nullptr, 0, payload, 1, message_settings,
+	SP_COUNT(message_settings), 0, nullptr, nullptr, unlowered_message,
+	nullptr};
+static const sp_action message_assembly_action = {
+	"vmf.message-assembly", "VMF Message Assembly", message_mapping,
+	SP_COUNT(message_mapping), payload, 1, payload_settings,
+	SP_COUNT(payload_settings), 0, payload_prepare, nullptr, assemble_message,
+	sp_deallocate};
+
 static const sp_action actions[] = {
 	{"vmf.layout", "VMF Layout", nullptr, 0, layout, 1, layout_settings,
 		SP_COUNT(layout_settings), SP_STARTUP, layout_prepare, nullptr,
@@ -1544,13 +1688,159 @@ bool sp_vmf_field_batch(const sp_action *action)
 	return action->invoke == field_batch;
 }
 
+bool sp_vmf_subcard_action(const sp_action *action)
+{
+	return action && (action->invoke == control_value ||
+		sp_vmf_field_batch(action) ||
+		(action->invoke == field_value && action->input_count == 3));
+}
+
+bool sp_vmf_internal_action(const sp_action *action)
+{
+	return action == &message_assembly_action;
+}
+
+bool sp_vmf_is_encoder(const sp_action *action)
+{
+	return action && action->invoke == encode;
+}
+
+bool sp_vmf_payload_takes_layout(const sp_action *action)
+{
+	return action && (action->invoke == assemble ||
+		action->invoke == assemble_message || action->invoke == rebind_payload);
+}
+
+static bool subcard_path(vmf_repeat_path ancestry, const sp_value *input,
+	yyjson_val *literal, vmf_repeat_occurrence *path)
+{
+	if (ancestry.count > VMF_AUTHOR_ERROR_PATH_CAPACITY)
+		return false;
+	if (input) {
+		if (sp_get_count(input) != ancestry.count)
+			return false;
+	} else if (literal) {
+		if (!yyjson_is_arr(literal) ||
+			yyjson_arr_size(literal) != ancestry.count)
+			return false;
+	} else if (ancestry.count) {
+		return false;
+	}
+	for (size_t i = 0; i < ancestry.count; ++i) {
+		const sp_value *value = input ? sp_get_item(input, i) : nullptr;
+		yyjson_val *item = literal ? yyjson_arr_get(literal, i) : nullptr;
+		if (input ? !value : !yyjson_is_uint(item))
+			return false;
+		path[i] = {ancestry.parts[i].id,
+			input ? sp_get_u64(value) : yyjson_get_uint(item)};
+	}
+	return true;
+}
+
+static sp_status validate_batch_target(const sp_action *action,
+	const vmf_schema_set *set, const char *key, yyjson_val *settings,
+	const sp_value *const *in, sp_diagnostic *diag)
+{
+	const vmf_message_schema *message = set->messages;
+	const vmf_index_schema *index = vmf_schema_find_key(message,
+		{key, strlen(key)});
+	vmf_index_info info = {};
+	if (!index || vmf_schema_index_info(set, message, index, &info) != VMF_OK)
+		return sp_fail(diag, "VMF field %s is outside the layout", key);
+	char type[SP_TYPE_MAX_BYTES + 1];
+	size_t length = 0;
+	if (!sp_list_type(action->inputs[0].type, type, sizeof(type), &length) ||
+		strcmp(type, field_type(info.kind)))
+		return sp_fail(diag, "VMF field %s expects %s", key,
+			field_type(info.kind));
+	if (!in[1])
+		return SP_OK;
+	size_t count = sp_get_count(in[1]);
+	yyjson_val *limit = yyjson_obj_get(settings, "max_items");
+	if (!yyjson_is_uint(limit) || count > yyjson_get_uint(limit) ||
+		(in[0] && sp_get_count(in[0]) != count))
+		return sp_fail(diag,
+			"VMF values and occurrences must match and fit max_items");
+	for (size_t i = 0; i < count; ++i) {
+		vmf_repeat_occurrence path[VMF_AUTHOR_ERROR_PATH_CAPACITY];
+		if (!subcard_path(index->repeat_code, sp_get_item(in[1], i),
+			    nullptr, path))
+			return sp_fail(diag, "VMF field %s has invalid occurrence",
+				key);
+		const vmf_author_address address = {0, message, index, {}, path,
+			index->repeat_code.count};
+		vmf_status status = vmf_author_validate_address(set, &address);
+		if (status != VMF_OK)
+			return sp_fail(diag, "VMF field %s: %s", key,
+				vmf_status_string(status));
+	}
+	return SP_OK;
+}
+
+static sp_status validate_control_target(const sp_action *action,
+	const sp_value *layout, const vmf_schema_set *set, const char *key,
+	yyjson_val *settings, const sp_value *const *in, sp_diagnostic *diag)
+{
+	const auto *document = static_cast<const vmf_schema_json_document *>(
+		sp_unsafe_get_backing(layout, "layout"));
+	vmf_scope_ref scope = {};
+	vmf_scope_info info = {};
+	bool presence = !strcmp(action->inputs[0].type, "bool");
+	if (vmf_schema_json_find_scope(document, set->messages,
+		    {key, strlen(key)}, &scope) != VMF_OK ||
+		vmf_schema_scope_info(set, set->messages, scope, &info) != VMF_OK ||
+		!info.controller ||
+		scope.kind != (presence ? VMF_SCOPE_GROUP : VMF_SCOPE_REPEAT))
+		return sp_fail(diag, "VMF control %s needs a matching scope", key);
+	if (!presence && in[0] && (sp_get_u64(in[0]) < info.minimum ||
+				   sp_get_u64(in[0]) > info.maximum))
+		return sp_fail(diag, "VMF control %s count is out of range", key);
+	yyjson_val *occurrence = yyjson_obj_get(settings, "occurrence");
+	if (!occurrence && !in[1] && info.ancestry.count)
+		return SP_OK;
+	vmf_repeat_occurrence path[VMF_AUTHOR_ERROR_PATH_CAPACITY];
+	if (!subcard_path(info.ancestry, in[1], occurrence, path))
+		return sp_fail(diag, "VMF control %s has invalid occurrence", key);
+	const vmf_author_address address = {0, set->messages, nullptr, scope,
+		path, info.ancestry.count};
+	vmf_status status = vmf_author_validate_address(set, &address);
+	return status == VMF_OK ? SP_OK : sp_fail(diag, "VMF control %s: %s",
+		key, vmf_status_string(status));
+}
+
+sp_status sp_vmf_validate_subcard(const sp_action *action,
+	const sp_value *layout, sp_settings settings,
+	const sp_value *const *inputs, size_t count, sp_diagnostic *diag)
+{
+	if (!sp_vmf_subcard_action(action))
+		return sp_fail(diag, "unsupported VMF sub-card action");
+	/* The typed field prepare hook gets its layout directly. */
+	if (action->invoke == field_value)
+		return SP_OK;
+	const vmf_schema_set *set = sp_vmf_layout_schema(layout);
+	if (!set || count < 2)
+		return sp_fail(diag, "VMF sub-card needs a startup layout");
+	yyjson_doc *doc = sp_parse(settings);
+	yyjson_val *root = yyjson_doc_get_root(doc);
+	const char *key = sp_string(yyjson_obj_get(root, "key"));
+	sp_status status;
+	if (!key || !*key)
+		status = sp_fail(diag, "invalid VMF sub-card key");
+	else if (sp_vmf_field_batch(action))
+		status = validate_batch_target(action, set, key, root, inputs,
+			diag);
+	else
+		status = validate_control_target(action, layout, set, key, root,
+			inputs, diag);
+	yyjson_doc_free(doc);
+	return status;
+}
+
 bool sp_vmf_requires_layout(const sp_action *action)
 {
 	return action->prepare == codec_prepare ||
 	       action->prepare == payload_prepare ||
-	       action->prepare == decode_prepare ||
-	       action->prepare == encode_c_prepare ||
-	       action->prepare == encode_d_prepare;
+	       action->prepare == decode_prepare || sp_vmf_is_encoder(action);
 }
 
 static bool plan_blocks(size_t size, size_t count, size_t *total)
@@ -1654,6 +1944,44 @@ static sp_status plan_payload(sp_settings settings, const char *const *,
 	return SP_OK;
 }
 
+static sp_status plan_message_assembly(sp_settings settings,
+	const char *const *types, const sp_value_bound *inputs, size_t input_count,
+	const char *const *output_types, sp_value_bound *outputs,
+	size_t output_count, sp_action_memory *memory, sp_diagnostic *diag)
+{
+	if (!input_count || plan_payload(settings, types, inputs, input_count,
+		    output_types, outputs, output_count, memory, diag) != SP_OK)
+		return SP_ERROR;
+	size_t limit = 0;
+	if (!payload_limit(settings, &limit))
+		return SP_ERROR;
+	limit = message_entry_limit(limit);
+	size_t total = 0;
+	for (size_t i = 1; i < input_count; ++i) {
+		const char *type = types[i];
+		size_t count = 1;
+		if (strcmp(type, "field") && strcmp(type, "vmf.control")) {
+			if (!field_collection(type, &count))
+				return sp_fail(diag, "invalid VMF mapping input %zu",
+					i - 1);
+			if (count == SP_LIST_DYNAMIC) {
+				if (!inputs[i].bounded ||
+					inputs[i].bytes % sizeof(sp_value *))
+					return sp_fail(diag,
+						"VMF message batch needs a finite bound");
+				count = inputs[i].bytes / sizeof(sp_value *);
+			}
+		}
+		total += count > limit - total ? limit - total : count;
+	}
+	if (total > SIZE_MAX / sizeof(sp_value *))
+		return sp_fail(diag, "VMF message mapping table exceeds limits");
+	memory->scratch_bytes = sp_value_allocation_size(
+		total * sizeof(sp_value *));
+	return memory->scratch_bytes ? SP_OK :
+		sp_fail(diag, "VMF message mapping table exceeds limits");
+}
+
 static sp_status plan_encode(sp_settings settings, const char *const *,
 	const sp_value_bound *, size_t input_count, const char *const *,
 	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
@@ -1711,6 +2039,8 @@ sp_status sp_vmf_register_v5(const sp_host_v5 *host)
 	const sp_host_v3 legacy = {SP_ABI_V3, host->context, host->add_action,
 		host->add_type};
 	if (sp_vmf_register(&legacy) != SP_OK ||
+		host->add_action(host->context, &message_action) != SP_OK ||
+		host->add_action(host->context, &message_assembly_action) != SP_OK ||
 		sp_vmf_header_plans(host) != SP_OK ||
 		sp_vmf_decode_plans(host) != SP_OK)
 		return SP_ERROR;
@@ -1782,6 +2112,19 @@ sp_status sp_vmf_register_v5(const sp_host_v5 *host)
 			host->require_class_outputs(host->context, &actions[i]) != SP_OK ||
 			host->require_class_allocations(host->context, &actions[i]) != SP_OK)
 			return SP_ERROR;
+	static const sp_allocation_class message_classes[] = {
+		payload_classes[0], payload_classes[1], payload_classes[2],
+		payload_classes[3], payload_classes[4],
+		{SP_ALLOCATION_CLASS_SCRATCH, 0, 3}};
+	if (host->add_memory_plan(host->context, &message_assembly_action,
+			plan_message_assembly) != SP_OK ||
+		host->add_allocation_classes(host->context, &message_assembly_action,
+			message_classes, SP_COUNT(message_classes)) != SP_OK ||
+		host->require_class_outputs(host->context,
+			&message_assembly_action) != SP_OK ||
+		host->require_class_allocations(host->context,
+			&message_assembly_action) != SP_OK)
+		return SP_ERROR;
 	static const sp_allocation_class decoder_classes[] = {
 		{sp_backing_allocation_size(), 0, 1},
 		{sp_json_view_allocation_size(), 0, 1},

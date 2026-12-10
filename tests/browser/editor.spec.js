@@ -631,6 +631,144 @@ test("stream JSON array items through the saved event queue", async ({page}) => 
 	}
 });
 
+test("wire VMF field cards on the board and reopen their mappings",
+	async ({page}, testInfo) => {
+		await page.setViewportSize({width: 1760, height: 1300});
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-vmf-board-"));
+		const target = path.join(dir, "flow.json");
+		const input = path.join(dir, "trigger.txt");
+		const packetPath = path.join(dir, "demo.vmf");
+		await fs.writeFile(input, "x");
+		const literal = (type, value) => ({type, value});
+		const constant = (id, label, type, value) => ({
+			id, label, action: "core.constant", settings: {type},
+			inputs: {value: literal(type, value)},
+		});
+		const source = {id: "read", action: "file.read", label: "Read demo trigger",
+			settings: {path: input, max_bytes: 1}};
+		const first = {id: "message", action: "vmf.message", label: "K01.1 library demo",
+			settings: {message_number: "K01.1", message_standard: "MIL-STD-6017B",
+				max_working_bytes: 65536, elements: [
+					{key: "code", number_of_bits: 5},
+					{key: "value", number_of_bits: 13},
+				]}, subcards: []};
+		const encoder = {id: "encoder", action: "vmf.encode-c",
+			settings: {max_working_bytes: 2097152, max_json_bytes: 4096,
+				max_encoded_bytes: 1024},
+			inputs: {payload: ref("message", "payload")}};
+		const sink = {id: "save", action: "file.write", label: "Write demo packet",
+			settings: {path: packetPath}, inputs: {data: ref("encoder", "data")}};
+		const project = nodes => ({format: "stream-pipeline/3", entry: {name: "main", nodes},
+			records: {}, pipelines: {}});
+		await fs.writeFile(target, JSON.stringify(project([
+			source, constant("code-source", "Code · 3", "u64", 3),
+			constant("value-source", "Value · 4660", "u64", 4660),
+			first, encoder, sink,
+		])));
+		const port = await freeHttp();
+		const service = spawn(path.resolve(runner), ["serve", target, "--port", String(port)],
+			{stdio: ["ignore", "ignore", "inherit"]});
+		try {
+			const url = `http://${host}:${port}`;
+			await waitHttp(url, service);
+			await page.goto(url);
+			const config = page.getByRole("complementary", {name: "Card configuration"});
+			const cluster = page.locator('.vmf-cluster[data-owner="message"]');
+			const field = key => cluster.locator(`.vmf-subcard[data-vmf-key="${key}"]`);
+			const selectField = key => field(key).getByRole("button",
+				{name: "Configure field " + key, exact: true}).click();
+			for (const key of ["code", "value"]) {
+				await selectField(key);
+				await config.getByRole("button", {name: "Add mapping", exact: true}).click();
+				await config.getByLabel("value binding", {exact: true})
+					.selectOption(JSON.stringify(ref(key + "-source", "value")));
+				await expect(field(key).locator('[data-mapping][data-input="value"]'))
+					.toHaveAttribute("title", key + "-source.value");
+			}
+			const save = page.getByRole("button", {name: "Save flow", exact: true});
+			await save.click();
+			await expect(page.getByRole("status")).toHaveText("Flow saved");
+			const saved = JSON.parse(await fs.readFile(target, "utf8"));
+			expect(saved.entry.nodes.find(node => node.id === "message").subcards
+				.map(item => item.inputs.value)).toEqual([
+				ref("code-source", "value"), ref("value-source", "value"),
+			]);
+			await page.reload();
+			await expect(field("code").locator('[data-mapping][data-input="value"]'))
+				.toHaveAttribute("title", "code-source.value");
+			await expect(field("value").locator('[data-mapping][data-input="value"]'))
+				.toHaveAttribute("title", "value-source.value");
+			await expect(cluster.locator(".port.output")).toHaveCount(1);
+			const shot = async name => {
+				const hideLog = page.getByRole("button", {name: "Hide event log"});
+				if (await hideLog.isVisible()) await hideLog.click();
+				const image = testInfo.outputPath(name + ".png");
+				await page.screenshot({path: image, fullPage: true});
+				await testInfo.attach(name, {path: image, contentType: "image/png"});
+			};
+			await page.getByRole("button", {name: "Configure message", exact: true}).click();
+			await shot("vmf-library-demo");
+			await run(runner, ["run", target], {timeout: 7000});
+			const encoded = await fs.readFile(packetPath);
+			expect(encoded.subarray(-3).toString("hex")).toBe("834602");
+
+			await selectField("value");
+			await config.getByLabel("Field key", {exact: true}).fill("renamed_value");
+			const valueInput = key => field(key).locator('[data-mapping][data-input="value"]');
+			await expect(valueInput("renamed_value")).toHaveAttribute("title", "value-source.value");
+			await config.getByRole("button", {name: "Back to message"}).click();
+			await config.getByRole("button", {name: "Move element up"}).click();
+			await expect(cluster.locator(".vmf-subcard").first())
+				.toHaveAttribute("data-vmf-key", "renamed_value");
+			await expect(valueInput("renamed_value")).toHaveAttribute("title", "value-source.value");
+			await config.getByRole("button", {name: "Remove element"}).first().click();
+			const unresolved = cluster.locator(".vmf-orphans");
+			await expect(unresolved).toBeVisible();
+			await config.getByRole("button", {name: "Add field", exact: true}).click();
+			await config.getByLabel("Field key", {exact: true}).last().fill("restored_value");
+			await unresolved.getByRole("button", {name: /Configure unresolved mapping/}).click();
+			await config.getByLabel("Target key", {exact: true}).selectOption("restored_value");
+			await expect(valueInput("restored_value")).toHaveAttribute("title", "value-source.value");
+			await expect(unresolved).toHaveCount(0);
+
+			const mapping = (id, action, key, value, occurrence) => ({
+				id, action, settings: occurrence === undefined ? {key} : {key, occurrence},
+				inputs: {value: ref(value, "value")},
+			});
+			const nested = {...first, label: "Optional readings", settings: {
+				...first.settings, elements: [{key: "details", optional: [
+					{key: "samples", recurrence: {maximum: 4,
+						body: {key: "reading", number_of_bits: 6}}},
+				]}],
+			}, subcards: [
+				mapping("presence", "vmf.group-presence", "details", "presence-source"),
+				mapping("count", "vmf.repeat-count", "samples", "count-source"),
+				mapping("first", "vmf.field.u64", "reading", "first-source", [0]),
+				mapping("second", "vmf.field.u64", "reading", "second-source", [1]),
+			]};
+			await fs.writeFile(target, JSON.stringify(project([
+				source,
+				constant("presence-source", "Include details · true", "bool", true),
+				constant("count-source", "Readings · 2", "u64", 2),
+				constant("first-source", "First reading · 7", "u64", 7),
+				constant("second-source", "Second reading · 25", "u64", 25),
+				nested, {...encoder, action: "vmf.encode-d"}, sink,
+			])));
+			await page.reload();
+			await expect(field("details").locator('[data-vmf-key="samples"]')
+				.locator('[data-vmf-key="reading"]')).toHaveCount(1);
+			await expect(field("reading").locator('[data-mapping][data-input="value"]'))
+				.toHaveCount(2);
+			await selectField("reading");
+			await shot("vmf-nested-fields");
+			await page.getByRole("button", {name: "Validate", exact: true}).click();
+			await expect(page.getByRole("status")).toHaveText("Valid flow");
+		} finally {
+			await stop(service);
+			await fs.rm(dir, {recursive: true, force: true});
+		}
+	});
+
 test("author and run a typed project with a recursive pipeline", async ({page}, testInfo) => {
 	await page.setViewportSize({width: 1440, height: 1230});
 	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
