@@ -14,7 +14,13 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+
+#ifdef SP_LATTICE_TEST_EVENT_ENGINE
+#include "lattice_tick_engine.h"
+#include "src/core/lib/iomgr/timer_manager.h"
+#endif
 
 namespace em = anduril::entitymanager::v1;
 namespace ee = grpc_event_engine::experimental;
@@ -64,15 +70,34 @@ static_assert(alignof(lattice_async_source) <= alignof(max_align_t));
 static pthread_mutex_t sdk_lifetime = PTHREAD_MUTEX_INITIALIZER;
 static size_t sdk_sources;
 
+#ifdef SP_LATTICE_TEST_EVENT_ENGINE
+static bool manual_legacy_timer;
+
+static void step_fixture_engine()
+{
+	if (manual_legacy_timer)
+		grpc_timer_manager_tick();
+	lattice_tick_engine_step();
+}
+#endif
+
 static void retain_sdk()
 {
 	pthread_mutex_lock(&sdk_lifetime);
 	if (!sdk_sources++) {
+#ifdef SP_LATTICE_TEST_EVENT_ENGINE
+		manual_legacy_timer =
+			getenv("SP_TEST_COOPERATIVE_LEGACY_TIMER") != nullptr;
+		grpc_timer_manager_set_start_threaded(!manual_legacy_timer);
+		ee::SetDefaultEventEngine(lattice_tick_engine_create());
+		grpc_init();
+#else
 		grpc_init();
 		/* Keep the engine alive until it can be shut down on the host
 		 * thread. Otherwise the last RPC can release it on a worker.
 		 */
 		ee::SetDefaultEventEngine(ee::GetDefaultEventEngine());
+#endif
 	}
 	pthread_mutex_unlock(&sdk_lifetime);
 }
@@ -81,6 +106,14 @@ static void release_sdk()
 {
 	pthread_mutex_lock(&sdk_lifetime);
 	if (!--sdk_sources) {
+#ifdef SP_LATTICE_TEST_EVENT_ENGINE
+		for (unsigned i = 0; i < 64; ++i)
+			step_fixture_engine();
+		if (!lattice_tick_engine_report()) {
+			fputs("Lattice fixture engine could not drain\n", stderr);
+			abort();
+		}
+#endif
 		grpc_shutdown_blocking();
 		ee::ShutdownDefaultEventEngine();
 	}
@@ -185,6 +218,12 @@ sp_status lattice_async_open(bool snapshot, bool all_components,
 	if (!load_fixture_roots(&tls, roots))
 		return sp_fail(diag, "could not read Lattice fixture CA");
 #endif
+#ifdef SP_LATTICE_TEST_EVENT_ENGINE
+	if (strncmp(target, "127.0.0.1:", sizeof("127.0.0.1:") - 1))
+		return sp_fail(diag, "EventEngine fixture requires IPv4 loopback");
+	std::string numeric_target = std::string("ipv4:") + target;
+	target = numeric_target.c_str();
+#endif
 	void *storage = sp_allocate_class(4, sizeof(lattice_async_source));
 	if (!storage)
 		return sp_fail(diag, "could not allocate Lattice async state");
@@ -205,6 +244,9 @@ sp_status lattice_async_open(bool snapshot, bool all_components,
 	else
 		set_components(&source->request, components);
 	grpc::ChannelArguments args;
+#ifdef SP_LATTICE_TEST_EVENT_ENGINE
+	args.SetSslTargetNameOverride("127.0.0.1");
+#endif
 	args.SetMaxReceiveMessageSize(max_message_bytes);
 	source->stub = em::EntityManagerAPI::NewStub(grpc::CreateCustomChannel(
 		target, grpc::SslCredentials(tls), args)).release();
@@ -369,6 +411,9 @@ static sp_status publish_event(lattice_async_source *source,
 sp_status lattice_async_poll(lattice_async_source *source,
 	sp_event_writer *writer, sp_diagnostic *diag)
 {
+#ifdef SP_LATTICE_TEST_EVENT_ENGINE
+	step_fixture_engine();
+#endif
 	if (source->cancelled)
 		return SP_END;
 	if (source->pending_abort_error) {
@@ -427,6 +472,30 @@ void lattice_async_cancel(lattice_async_source *source)
 		source->rpc->TryCancel();
 }
 
+static bool drain_completion(grpc::CompletionQueue *queue, void **tag,
+	bool *ok)
+{
+#ifdef SP_LATTICE_TEST_EVENT_ENGINE
+	/* A blocking Next would prevent the fixture engine from completing
+	 * the cancellation. Fail the fixture if pumping cannot finish it.
+	 */
+	gpr_timespec deadline = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC),
+		gpr_time_from_seconds(5, GPR_TIMESPAN));
+	while (gpr_time_cmp(gpr_now(GPR_CLOCK_MONOTONIC), deadline) < 0) {
+		step_fixture_engine();
+		auto status = queue->AsyncNext(tag, ok,
+			gpr_inf_past(GPR_CLOCK_MONOTONIC));
+		if (status != grpc::CompletionQueue::TIMEOUT)
+			return status == grpc::CompletionQueue::GOT_EVENT;
+		usleep(1000);
+	}
+	fputs("Lattice fixture timed out draining completions\n", stderr);
+	abort();
+#else
+	return queue->Next(tag, ok);
+#endif
+}
+
 void lattice_async_destroy(lattice_async_source *source)
 {
 	if (!source)
@@ -443,16 +512,17 @@ void lattice_async_destroy(lattice_async_source *source)
 		bool pending = source->phase == START_PENDING ||
 			source->phase == READ_PENDING ||
 			source->phase == FINISH_PENDING;
-		bool drained = !pending || source->queue.Next(&tag, &ok);
+		bool drained = !pending ||
+			drain_completion(&source->queue, &tag, &ok);
 		if (drained && source->phase != FINISH_PENDING) {
 			queue_finish(source);
-			source->queue.Next(&tag, &ok);
+			drain_completion(&source->queue, &tag, &ok);
 		}
 		finish_attempt(source);
 	}
 	delete source->stub;
 	source->queue.Shutdown();
-	while (source->queue.Next(&tag, &ok)) {
+	while (drain_completion(&source->queue, &tag, &ok)) {
 	}
 	source->~lattice_async_source();
 	release_sdk();

@@ -74,4 +74,19 @@ if(BUILD_TESTING AND BUILD_ACCEPTANCE_TESTS)
 		EXCLUDE_FROM_ALL TRUE)
 	target_compile_definitions(stream_lattice_provider_fixture PRIVATE
 		SP_LATTICE_TEST_TRANSPORT)
+
+	add_lattice_async(stream_lattice_events_tick_fixture
+		stream_lattice_tick_provider_fixture
+		"${PROJECT_BINARY_DIR}/src/lattice-engine-fixture")
+	set_target_properties(stream_lattice_events_tick_fixture
+		stream_lattice_tick_provider_fixture PROPERTIES
+		EXCLUDE_FROM_ALL TRUE)
+	set(engine_fixture_dir "${PROJECT_SOURCE_DIR}/tests/acceptance")
+	target_sources(stream_lattice_tick_provider_fixture PRIVATE
+		"${engine_fixture_dir}/lattice_tick_engine.cpp")
+	target_include_directories(stream_lattice_tick_provider_fixture PRIVATE
+		"${engine_fixture_dir}"
+		$<TARGET_PROPERTY:grpc,INCLUDE_DIRECTORIES>)
+	target_compile_definitions(stream_lattice_tick_provider_fixture PRIVATE
+		SP_LATTICE_TEST_TRANSPORT SP_LATTICE_TEST_EVENT_ENGINE)
 endif()

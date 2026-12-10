@@ -351,3 +351,24 @@ The report includes three paired Release trials per workload and repeated
 load and unload checks in one process. Switching transports requires a poll
 p99 of at most 5 ms, a UDP p99 within 2 ms of the helper, no poll above
 20 ms in two trials of a workload, and clean delivery and teardown.
+
+### Experimental pipeline-driven gRPC EventEngine
+
+This opt-in TLS fixture runs gRPC's POSIX polling and scheduled callbacks
+on the same thread as the pipeline. It uses gRPC's TCP endpoint, TLS and
+generated Protobuf stubs. It uses a numeric IPv4 loopback address and relies
+on private interfaces from the pinned gRPC version. The production module
+uses the SDK's default EventEngine.
+
+```sh
+cmake --preset lattice-benchmark
+cmake --build --preset lattice-benchmark --target lattice_event_engine_experiment
+python3 tests/acceptance/lattice_event_engine.py --build-dir build/lattice-benchmark
+```
+
+The experiment uses `strace` to compare SDK thread creation in the stock
+transport, the pipeline-driven engine, and that engine with the legacy
+gRPC timer driven by the caller. It also checks message delivery,
+cancellation, reconnect, and plug-in unload. The legacy timer setting is
+a private gRPC test hook. Generated Protobuf decoding and time spent
+inside an SDK callback still depend on the amount of data processed.

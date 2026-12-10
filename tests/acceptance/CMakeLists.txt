@@ -24,6 +24,8 @@ target_link_libraries(stream_lattice_benchmark PRIVATE StreamPipeline::runtime
 add_dependencies(stream_lattice_benchmark lattice_fixture_server
 	lattice_lifecycle_fixture stream_lattice_events_fixture
 	stream_lattice_events_async_fixture)
+add_custom_target(lattice_event_engine_experiment
+	DEPENDS stream_lattice_benchmark stream_lattice_events_tick_fixture)
 
 # The upstream cucumber-cpp library supplies the native wire-server main.
 add_executable(acceptance_steps steps.cpp)
