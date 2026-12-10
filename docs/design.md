@@ -70,6 +70,51 @@ JSON remains the saved format, a settings representation during preparation,
 and a data format at explicit JSON actions.
 [GStreamer reference counting][gst-refcount] · [SQLite value object][sqlite-value]
 
+## Streams, comprehensions, and child events
+
+Consider a stream of optional readings. A sensor reports zero, misses a
+reading, then reports seven. To process each reported value, the next
+stage should see zero and seven in order. Java streams, Haskell lists,
+Python comprehensions, and the entry graph express that same rule.
+
+| Model | Keep each present reading | How the next stage gets a value |
+| --- | --- | --- |
+| Java | `readings.flatMap(Optional::stream)` | Each `Optional` supplies a stream of zero or one element. `flatMap` flattens those streams. |
+| Haskell | `catMaybes readings` | The comprehension `[x \| Just x <- readings]` binds the value inside each `Just` and skips each `Nothing`. |
+| Python | `[x for x in readings if x is not None]` | The guard skips `None` and keeps valid readings such as `0`. |
+| Stream Pipeline | Wire an `optional<T>` output to **Each Present Value** (`optional.each`). | `Some(x)` starts one child event carrying `x` on the card's `value` output. `None` starts zero children. |
+
+In Java, `Optional.stream()` bridges an optional value to a stream.
+`Optional.flatMap(f)` chains a function returning another optional, and
+`Optional.ifPresent(f)` runs a consumer for its side effect. Haskell
+uses `maybeToList` to turn a single `Maybe` into a list, and `m >>= f`
+to call a `Maybe`-returning function on the value inside a `Just`.
+To keep processing the current reading with a fallback, Java has
+`orElse`, Haskell has `fromMaybe`, and a pipeline can use
+`optional.default` within the same event.
+[Java Optional][java-optional] · [Haskell Data.Maybe][haskell-maybe] ·
+[Pipeline API](api.md)
+
+The same idea extends to one input yielding many values. Given groups of
+readings, Java's `groups.flatMap(List::stream)` visits the readings in
+each list. Haskell and Python express that nesting with a second
+generator, as in Python's `[x for group in groups for x in group]`.
+Java traverses a stream when a terminal operation needs results.
+Haskell lists are lazy. A Python list comprehension builds the result list,
+while a generator expression yields successive values as requested.
+[Java streams][java-stream] · [Haskell list comprehensions][haskell-lists] ·
+[Python comprehensions][python-comprehensions] · [Python generator expressions][python-generators]
+
+In the entry graph, `json.array-items` expands an array by pushing one
+child event per element. Wiring two such cards in sequence traverses
+nested arrays. An inner comprehension can refer to its outer loop
+variable. A pipeline producer supplies any per-parent context its
+children need on its output ports. Each child gets its own event ID,
+and every push requires a queue reservation. The compiler uses the
+configured queue capacity to reserve storage even when the total number
+of readings is unknown.
+[Pipeline runtime](#runtime)
+
 ## Named pipelines
 
 Haskell function definitions use multiple equations selected by patterns on
@@ -276,6 +321,12 @@ note, five bits, and octet tag.
 [sqlite-value]: https://www.sqlite.org/c3ref/value.html
 [lv2]: https://lv2plug.in/c/html/group__lv2core.html
 [plugin-api]: ../include/stream_pipeline/plugin.h
+[java-optional]: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/Optional.html#stream()
+[java-stream]: https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Stream.html
+[haskell-maybe]: https://www.haskell.org/onlinereport/haskell2010/haskellch21.html
+[haskell-lists]: https://www.haskell.org/onlinereport/haskell2010/haskellch3.html#x8-420003.11
+[python-comprehensions]: https://docs.python.org/3/reference/expressions.html#comprehensions
+[python-generators]: https://docs.python.org/3/reference/expressions.html#generator-expressions
 [haskell-declarations]: https://www.haskell.org/onlinereport/haskell2010/haskellch4.html
 [haskell-io]: https://www.haskell.org/onlinereport/haskell2010/haskellch7.html
 [maranget]: https://www.cambridge.org/core/journals/journal-of-functional-programming/article/warnings-for-pattern-matching/3165B75113781E2431E3856972940347
