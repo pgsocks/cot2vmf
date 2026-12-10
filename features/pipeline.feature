@@ -44,6 +44,9 @@ Feature: Run a typed stream pipeline
   Scenario: Expand nested JSON arrays under a bounded event queue
     Then the "json-child-events" pipeline check succeeds
 
+  Scenario: Carry each queued number through a named chain of scalar transforms
+    Then the "transform-lifetimes" pipeline check succeeds
+
   Scenario: Read a variable-size file and process JSON with a shared byte buffer
     Then the "buffered-json" pipeline check succeeds
 

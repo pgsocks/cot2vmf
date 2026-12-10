@@ -568,6 +568,27 @@ size_t sp_plan_buffered_output(size_t port);
  */
 bool sp_output_is_buffered(size_t port);
 
+/* Optional lifetime declarations for a v5 memory plan. An invalid index
+ * or conflicting declaration returns false and invalidates the plan.
+ * Repeating the same declaration succeeds. Outside a plan these helpers
+ * return false.
+ *
+ * Scratch allocations must be released before the allocating callback
+ * returns, including on failure. The class's per_event_count bounds the
+ * number of allocations live together in one callback.
+ */
+bool sp_plan_callback_scratch(size_t class_index);
+/* This class serves only a fresh value on one output port per invocation.
+ * The action releases its own references before returning. It must never
+ * retain or publish the class storage through another value or port.
+ */
+bool sp_plan_fresh_output(size_t class_index, size_t port);
+/* Every use of this input ends when the callback returns. Neither the
+ * value nor data reachable through it can be retained, forwarded in an
+ * output, or kept by an SDK or by the action's state.
+ */
+bool sp_plan_borrowed_input(size_t port);
+
 /* Plan memory without external I/O or side effects. Types and bounds are
  * borrowed for the call. Write one bound per resolved output and the
  * complete action memory requirement. Return SP_ERROR on invalid settings

@@ -1996,6 +1996,7 @@ static sp_status plan_encode(sp_settings settings, const char *const *,
 	if (!sp_memory_required(sizeof(codec_state), 1, &memory->persistent_bytes) ||
 		!sp_memory_required(working, 3, &memory->scratch_bytes))
 		return sp_fail(diag, "VMF encoding memory plan exceeds limits");
+	sp_plan_callback_scratch(4);
 	outputs[0] = {true, encoded, false, 0};
 	outputs[1] = {true, sp_json_view_size(), true, json_limit * 3 + 1};
 	return SP_OK;

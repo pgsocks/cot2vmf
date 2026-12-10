@@ -38,7 +38,9 @@ int sp_check_c_header(void)
 	int works = number && sp_get_i64(number) == -3;
 
 	sp_value_release(number);
-	return works && sp_json_register_v3(&host) == SP_OK &&
+	return works && !sp_plan_callback_scratch(0) &&
+		!sp_plan_fresh_output(0, 0) && !sp_plan_borrowed_input(0) &&
+		sp_json_register_v3(&host) == SP_OK &&
 		count.actions == 4 && count.types == 1 &&
 		sp_json_register_v2(&legacy) == SP_OK &&
 		legacy_count.actions == count.actions &&

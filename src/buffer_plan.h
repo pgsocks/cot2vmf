@@ -1,14 +1,23 @@
 #ifndef STREAM_PIPELINE_BUFFER_PLAN_H
 #define STREAM_PIPELINE_BUFFER_PLAN_H
 
-#include <stddef.h>
-#include <stdint.h>
+#include <stream_pipeline/plugin.h>
+
+struct sp_class_lifetimes {
+	uint64_t borrowed_inputs;
+	uint32_t scratch_classes;
+	/* A nonzero entry identifies the fresh output port plus one. */
+	uint8_t fresh_ports[SP_ALLOCATION_CLASS_LIMIT];
+};
 
 struct sp_buffer_plan {
 	size_t capacity;
+	size_t input_count;
 	size_t output_count;
+	size_t class_count;
 	uint64_t inputs;
 	uint64_t outputs;
+	sp_class_lifetimes lifetimes;
 	bool invalid;
 };
 

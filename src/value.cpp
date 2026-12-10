@@ -33,6 +33,51 @@ size_t sp_plan_buffered_output(size_t port)
 	return active_plan->capacity;
 }
 
+static bool reject_lifetime()
+{
+	if (active_plan)
+		active_plan->invalid = true;
+	return false;
+}
+
+static bool valid_plan_class(size_t index)
+{
+	return active_plan && index < active_plan->class_count &&
+		index < SP_ALLOCATION_CLASS_LIMIT;
+}
+
+bool sp_plan_callback_scratch(size_t class_index)
+{
+	if (!valid_plan_class(class_index) ||
+		active_plan->lifetimes.fresh_ports[class_index])
+		return reject_lifetime();
+	active_plan->lifetimes.scratch_classes |= UINT32_C(1) << class_index;
+	return true;
+}
+
+bool sp_plan_fresh_output(size_t class_index, size_t port)
+{
+	if (!valid_plan_class(class_index) || port >= SP_PORT_LIMIT ||
+		port >= active_plan->output_count)
+		return reject_lifetime();
+	sp_class_lifetimes *lifetimes = &active_plan->lifetimes;
+	uint8_t previous = lifetimes->fresh_ports[class_index];
+	if ((lifetimes->scratch_classes & (UINT32_C(1) << class_index)) ||
+		(previous && previous != port + 1))
+		return reject_lifetime();
+	lifetimes->fresh_ports[class_index] = static_cast<uint8_t>(port + 1);
+	return true;
+}
+
+bool sp_plan_borrowed_input(size_t port)
+{
+	if (!active_plan || port >= active_plan->input_count ||
+		port >= SP_PORT_LIMIT)
+		return reject_lifetime();
+	active_plan->lifetimes.borrowed_inputs |= UINT64_C(1) << port;
+	return true;
+}
+
 bool sp_copy_span(const sp_value *value, void *buffer, size_t capacity,
 	size_t *size)
 {

@@ -429,6 +429,7 @@ static sp_status plan_udp_send(sp_settings, const char *const *,
 {
 	if (input_count != 1 || output_count || !memory)
 		return sp_fail(diag, "invalid UDP send memory plan");
+	sp_plan_borrowed_input(0);
 	*memory = {};
 	return SP_OK;
 }
@@ -484,6 +485,7 @@ static sp_status plan_file_write(sp_settings settings, const char *const *,
 	if (!sp_memory_required(state > temp ? state : temp, 1,
 		&memory->persistent_bytes))
 		return sp_fail(diag, "file write memory plan exceeds limits");
+	sp_plan_borrowed_input(0);
 	return SP_OK;
 }
 

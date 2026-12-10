@@ -35,11 +35,14 @@ struct alignas(max_align_t) memory_class {
 	size_t index;
 	size_t size;
 	memory_block *free;
+	char *shared_start;
+	size_t shared_count;
 };
 
 struct alignas(max_align_t) sp_memory_pool {
 	pthread_mutex_t mutex;
 	memory_block *first_free;
+	memory_block *first_shared_live;
 	size_t references;
 	size_t account_count;
 	size_t class_count;
@@ -99,15 +102,20 @@ bool sp_memory_required(size_t bytes, size_t allocations, size_t *required)
 	return true;
 }
 
+size_t sp_memory_class_stride(size_t size)
+{
+	size_t aligned = aligned_size(size);
+	if (!aligned || aligned > SIZE_MAX - sizeof(memory_block))
+		return 0;
+	return aligned + sizeof(memory_block);
+}
+
 bool sp_memory_reservation(size_t size, size_t count, size_t *total)
 {
 	if (!count)
 		return true;
-	size_t aligned = aligned_size(size);
-	if (!aligned || aligned > SIZE_MAX - sizeof(memory_block))
-		return false;
-	size_t stride = aligned + sizeof(memory_block);
-	if (count > (SIZE_MAX - *total) / stride)
+	size_t stride = sp_memory_class_stride(size);
+	if (!stride || count > (SIZE_MAX - *total) / stride)
 		return false;
 	*total += count * stride;
 	return true;
@@ -138,15 +146,25 @@ sp_memory_pool *sp_memory_pool_create_classes(size_t bytes, size_t accounts,
 		return nullptr;
 	total += count * sizeof(memory_class);
 	size_t buffer_storage = buffer_bytes;
+	size_t shared_bytes = 0;
 	for (size_t i = 0; i < count; ++i) {
-		size_t capacity = aligned_size(classes[i].size);
-		if (classes[i].account_index >= accounts || !capacity ||
-			capacity > SIZE_MAX - sizeof(memory_block))
+		const auto &layout = classes[i];
+		size_t stride = sp_memory_class_stride(layout.size);
+		if (layout.account_index >= accounts || !stride)
 			return nullptr;
-		size_t stride = sizeof(memory_block) + capacity;
-		if (classes[i].count > (SIZE_MAX - total) / stride)
-			return nullptr;
-		total += classes[i].count * stride;
+		if (layout.shared_offset_plus_one) {
+			size_t offset = layout.shared_offset_plus_one - 1;
+			if (offset % alignment || !layout.count ||
+			    layout.count > (SIZE_MAX - offset) / stride)
+				return nullptr;
+			size_t end = offset + layout.count * stride;
+			if (end > shared_bytes)
+				shared_bytes = end;
+		} else {
+			if (layout.count > (SIZE_MAX - total) / stride)
+				return nullptr;
+			total += layout.count * stride;
+		}
 		/* Text spans require a trailing NUL outside their byte length.
 		 * Each simultaneous builder requires a class slot. */
 		if (buffer_bytes &&
@@ -156,6 +174,9 @@ sp_memory_pool *sp_memory_pool_create_classes(size_t bytes, size_t accounts,
 			buffer_storage += classes[i].count;
 		}
 	}
+	if (shared_bytes > SIZE_MAX - total)
+		return nullptr;
+	total += shared_bytes;
 	if (buffer_storage > SIZE_MAX - total)
 		return nullptr;
 	total += buffer_storage;
@@ -172,6 +193,7 @@ sp_memory_pool *sp_memory_pool_create_classes(size_t bytes, size_t accounts,
 	pool->class_count = count;
 	pool->arena_size = bytes;
 	pool->reserved = total;
+	pool->first_shared_live = nullptr;
 	pool->buffer_capacity = buffer_bytes;
 	pool->buffer_storage = buffer_storage;
 	pool->buffered_bytes = 0;
@@ -187,15 +209,21 @@ sp_memory_pool *sp_memory_pool_create_classes(size_t bytes, size_t accounts,
 	pool->first_free = first;
 	auto *slot_classes = reinterpret_cast<memory_class *>(
 		reinterpret_cast<char *>(first) + bytes);
-	char *next_slot = reinterpret_cast<char *>(slot_classes + count);
+	char *shared = reinterpret_cast<char *>(slot_classes + count);
+	char *next_slot = shared + shared_bytes;
 	for (size_t i = 0; i < count; ++i) {
 		const auto &layout = classes[i];
 		auto *account =
 		        reinterpret_cast<sp_memory_account *>(pool + 1) +
 		        layout.account_index;
 		memory_class *slot_class = slot_classes + i;
-		*slot_class = {account, layout.class_index, layout.size,
-		               nullptr};
+		*slot_class = {account, layout.class_index, layout.size};
+		if (layout.shared_offset_plus_one) {
+			slot_class->shared_start =
+				shared + (layout.shared_offset_plus_one - 1);
+			slot_class->shared_count = layout.count;
+			continue;
+		}
 		size_t capacity = aligned_size(layout.size);
 		for (size_t j = 0; j < layout.count; ++j) {
 			auto *slot =
@@ -576,26 +604,67 @@ bool sp_memory_has_class(size_t index)
 	return find_class(current_pool, current_account, index) != nullptr;
 }
 
+/* Headers of overlapping classes can occupy different addresses. Only
+ * initialize a header once its entire planned slot is free. The sorted
+ * live list also protects values retained past a declared lifetime. */
+static memory_block *take_shared_slot(sp_memory_pool *pool,
+	memory_class *slot_class, size_t stride)
+{
+	char *candidate = slot_class->shared_start;
+	size_t remaining = slot_class->shared_count;
+	memory_block *previous = nullptr;
+	memory_block *next = pool->first_shared_live;
+	for (; next; previous = next, next = next->next) {
+		if (candidate + stride <= reinterpret_cast<char *>(next))
+			break;
+		char *end = reinterpret_cast<char *>(next + 1) + next->capacity;
+		if (end <= candidate)
+			continue;
+		size_t length = static_cast<size_t>(end - candidate);
+		size_t occupied = 1 + (length - 1) / stride;
+		if (occupied >= remaining)
+			return nullptr;
+		candidate += occupied * stride;
+		remaining -= occupied;
+	}
+	auto *block = reinterpret_cast<memory_block *>(candidate);
+	*block = {pool, nullptr, slot_class, next, previous,
+		stride - sizeof(memory_block), 0, 0};
+	if (previous)
+		previous->next = block;
+	else
+		pool->first_shared_live = block;
+	if (next)
+		next->previous = block;
+	return block;
+}
+
 void *sp_allocate_class(size_t index, size_t size)
 {
 	sp_memory_pool *pool = current_pool;
 	sp_memory_account *account = current_account;
 	memory_class *slot_class = find_class(pool, account, index);
-	if (!slot_class)
+	if (!slot_class || size > slot_class->size)
 		return nullptr;
+	size_t charge = sp_memory_class_stride(slot_class->size);
 	pthread_mutex_lock(&pool->mutex);
-	memory_block *block = slot_class ? slot_class->free : nullptr;
-	if (!block || size > slot_class->size ||
-		sizeof(memory_block) + block->capacity >
-			account->limit - account->used) {
+	memory_block *block = nullptr;
+	if (charge <= account->limit - account->used) {
+		if (slot_class->shared_start) {
+			block = take_shared_slot(pool, slot_class, charge);
+		} else if (slot_class->free) {
+			block = slot_class->free;
+			slot_class->free = block->next;
+			block->next = nullptr;
+		}
+	}
+	if (!block) {
 		pthread_mutex_unlock(&pool->mutex);
 		return nullptr;
 	}
-	slot_class->free = block->next;
-	block->next = nullptr;
 	block->account = account;
 	block->used = size ? size : 1;
-	block->charge = sizeof(memory_block) + block->capacity;
+	block->charge = charge;
 	account->used += block->charge;
 	++pool->references;
 	pthread_mutex_unlock(&pool->mutex);
@@ -647,8 +716,17 @@ void sp_deallocate(void *data)
 	}
 	block->used = 0;
 	if (block->slot_class) {
-		block->next = block->slot_class->free;
-		block->slot_class->free = block;
+		if (block->slot_class->shared_start) {
+			if (block->previous)
+				block->previous->next = block->next;
+			else
+				pool->first_shared_live = block->next;
+			if (block->next)
+				block->next->previous = block->previous;
+		} else {
+			block->next = block->slot_class->free;
+			block->slot_class->free = block;
+		}
 		release_pool_reference(pool);
 		return;
 	}

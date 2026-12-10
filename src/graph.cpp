@@ -79,6 +79,9 @@ struct node {
 	bool terminal_output[SP_PORT_LIMIT];
 	sp_value_bound output_bounds[SP_PORT_LIMIT];
 	uint64_t buffered_outputs;
+	sp_class_lifetimes lifetimes;
+	size_t order_index;
+	uint64_t escaping_outputs;
 	bool inline_output[SP_PORT_LIMIT];
 	size_t inline_size[SP_PORT_LIMIT];
 	sp_action_memory planned_memory;
@@ -852,6 +855,7 @@ static sp_status order_nodes(sp_graph *graph, sp_diagnostic *diag)
 			node *card = graph->nodes + i;
 			if (!card->ordered && ready(card)) {
 				card->ordered = true;
+				card->order_index = placed;
 				graph->order[placed++] = card;
 			}
 		}
@@ -1282,6 +1286,8 @@ static void plan_fixed_array(node *card)
 		card->class_outputs = true;
 		card->pipeline_owned_outputs = true;
 		card->planned_length = true;
+		card->lifetimes.fresh_ports[0] = 1;
+		card->lifetimes.borrowed_inputs = 1;
 		return;
 	}
 	if (card->kind == MAKE_RECORD_CARD) {
@@ -1358,6 +1364,9 @@ static sp_status plan_graph_memory(sp_graph *graph, size_t buffer_capacity,
 		const char *output_types[SP_PORT_LIMIT];
 		sp_buffer_plan buffer_plan = {};
 		buffer_plan.capacity = buffer_capacity;
+		buffer_plan.input_count = card->input_count;
+		sp_registry_allocation_classes(graph->registry, card->action,
+		                               &buffer_plan.class_count);
 		buffer_plan.output_count = card->action->output_count;
 		for (size_t j = 0; j < card->input_count; ++j) {
 			const binding *input = card->in + j;
@@ -1400,9 +1409,10 @@ static sp_status plan_graph_memory(sp_graph *graph, size_t buffer_capacity,
 			return sp_fail(diag, "%s: %s", card->id,
 			               *detail.text ? detail.text
 			                            : "memory planning failed");
+		card->lifetimes = buffer_plan.lifetimes;
 		card->buffered_outputs = buffer_plan.outputs;
 		if (buffer_plan.invalid)
-			return sp_fail(diag, "%s: invalid buffered output port",
+			return sp_fail(diag, "%s: invalid memory plan declaration",
 				card->id);
 		if (card->action->name &&
 			!strcmp(card->action->name, "core.cast") &&
@@ -1462,6 +1472,27 @@ static sp_status plan_graph_memory(sp_graph *graph, size_t buffer_capacity,
 			}
 		}
 	}
+	/* An input can keep a value (or backing) alive past the graph's last
+	 * reference unless its consumer explicitly promises otherwise. */
+	for (size_t i = 0; i < graph->count; ++i) {
+		const node *card = graph->order[i];
+		for (size_t j = 0; j < card->input_count; ++j) {
+			const binding *input = card->in + j;
+			node *source = input->producer;
+			if (!source)
+				continue;
+			if (card->kind == NATIVE_CARD && !card->producer &&
+			    !card->disabled_plan &&
+			    !(card->action->flags & (SP_SOURCE | SP_STARTUP)) &&
+			    (!graph->clause || card->needed) &&
+			    source->domain == card->domain &&
+			    (card->lifetimes.borrowed_inputs &
+			     (UINT64_C(1) << j)))
+				continue;
+			size_t port = input->upstream - source->out;
+			source->escaping_outputs |= UINT64_C(1) << port;
+		}
+	}
 	return SP_OK;
 }
 
@@ -1487,6 +1518,7 @@ struct flow_budget {
 	size_t queued;
 	size_t account_count;
 	size_t class_count;
+	size_t callback_workspace;
 	size_t event_capacity;
 	size_t tail_views;
 	size_t diagnostic_views;
@@ -1695,6 +1727,38 @@ static const sp_allocation_class *node_allocation_classes(
 		count);
 }
 
+/* A returned or forwarded value can survive this graph invocation. A
+ * producer's results can also remain in the event queue between polls. */
+static bool local_output_class(const node *card, size_t index)
+{
+	unsigned port = card->lifetimes.fresh_ports[index];
+	if (!port || card->producer ||
+	    (card->action->flags & (SP_SOURCE | SP_STARTUP)))
+		return false;
+	--port;
+	return !card->terminal_output[port] &&
+	       !(card->escaping_outputs & (UINT64_C(1) << port));
+}
+
+static bool scratch_class(const node *card, size_t index)
+{
+	return card->lifetimes.scratch_classes & (UINT32_C(1) << index);
+}
+
+static bool plan_class_layout(const node *card, size_t index,
+	const sp_allocation_class *info, size_t event_slots,
+	sp_memory_class_layout *layout)
+{
+	size_t per_event = 0;
+	layout->count = info->persistent_count;
+	if (!layout->count && (scratch_class(card, index) ||
+	                       local_output_class(card, index)))
+		event_slots = 1;
+	return class_event_count(card, info, &per_event) &&
+	       class_allocation_size(card, info, &layout->size) &&
+	       add_memory(&layout->count, per_event, event_slots);
+}
+
 static sp_status budget_card(const sp_graph *graph, node *card,
 	flow_budget *budget, sp_diagnostic *diag)
 {
@@ -1881,23 +1945,24 @@ static sp_status budget_card(const sp_graph *graph, node *card,
 			return sp_fail(diag,
 			               "%s: allocation classes exceed limits",
 			               card->id);
+		size_t callback_bytes = 0;
 		for (size_t i = 0; i < class_count; ++i) {
-			size_t slots = classes[i].persistent_count;
+			sp_memory_class_layout layout = {};
 			size_t reserved = 0;
-			size_t class_size = 0;
-			size_t per_event = 0;
-			if (!class_event_count(card, classes + i, &per_event) ||
-			    !class_allocation_size(card, classes + i,
-			                           &class_size) ||
-			    !add_memory(&slots, per_event, event_slots) ||
-			    !sp_memory_reservation(class_size, slots,
+			if (!plan_class_layout(card, i, classes + i,
+			                       event_slots, &layout) ||
+			    !sp_memory_reservation(layout.size, layout.count,
 			                           &reserved) ||
-			    !add_memory(&limit, reserved))
+			    !add_memory(&limit, reserved) ||
+			    (!classes[i].persistent_count &&
+			     scratch_class(card, i) &&
+			     !add_memory(&callback_bytes, reserved)))
 				return sp_fail(diag,
 				               "%s: allocation class exceeds "
-				               "limits",
-				               card->id);
+				               "limits", card->id);
 		}
+		if (callback_bytes > budget->callback_workspace)
+			budget->callback_workspace = callback_bytes;
 		budget->class_count += class_count;
 		card->account_index = ++budget->account_count;
 		card->account_limit = limit;
@@ -1910,31 +1975,107 @@ static sp_status budget_card(const sp_graph *graph, node *card,
 	return SP_OK;
 }
 
+struct output_slot {
+	size_t bytes;
+	size_t last_use;
+	size_t members;
+};
+
+/* After the last consumer returns, prefer the smallest free slot that
+ * already fits, or grow the largest available slot. */
+static size_t select_output_slot(output_slot *slots, size_t *count,
+	size_t start, size_t bytes)
+{
+	size_t best = *count;
+	size_t growth = SIZE_MAX;
+	size_t slack = SIZE_MAX;
+	for (size_t i = 0; i < *count; ++i) {
+		if (slots[i].last_use >= start)
+			continue;
+		size_t size = slots[i].bytes;
+		size_t extra = size < bytes ? bytes - size : 0;
+		size_t unused = size > bytes ? size - bytes : 0;
+		if (extra < growth || (extra == growth && unused < slack)) {
+			best = i;
+			growth = extra;
+			slack = unused;
+		}
+	}
+	if (best == *count)
+		slots[(*count)++] = {};
+	return best;
+}
+
+struct flow_layout {
+	sp_memory_class_layout *classes;
+	output_slot *slots;
+	size_t next;
+	size_t shared_bytes;
+};
+
 static bool layout_classes(const sp_graph *graph, const flow_budget *budget,
-	sp_memory_class_layout *layouts, size_t *next)
+	flow_layout *plan)
 {
 	size_t event_slots = 0;
 	if (!concurrent_slots(graph, budget, &event_slots))
 		return false;
+	size_t slot_count = 0;
 	for (size_t i = 0; i < graph->count; ++i) {
-		const node *card = graph->nodes + i;
+		const node *card = graph->order[i];
 		if (!card->account_index)
 			continue;
 		size_t count = 0;
 		const sp_allocation_class *classes = node_allocation_classes(
 			graph, card, &count);
+		size_t scratch_offset = 0;
 		for (size_t j = 0; j < count; ++j) {
-			const sp_allocation_class *class_info = classes + j;
-			size_t class_size = 0;
-			size_t per_event = 0;
-			if (!class_allocation_size(card, class_info,
-			                           &class_size) ||
-			    !class_event_count(card, class_info, &per_event))
+			sp_memory_class_layout *layout =
+				plan->classes + plan->next++;
+			layout->account_index = card->account_index - 1;
+			layout->class_index = j;
+			if (!plan_class_layout(card, j, classes + j,
+			                       event_slots, layout))
 				return false;
-			size_t slots = class_info->persistent_count +
-				per_event * event_slots;
-			layouts[(*next)++] = {card->account_index - 1, j,
-				class_size, slots};
+			if (!layout->count || classes[j].persistent_count)
+				continue;
+			size_t bytes = 0;
+			if (!sp_memory_reservation(layout->size, layout->count,
+			                           &bytes))
+				return false;
+			if (scratch_class(card, j)) {
+				layout->shared_offset_plus_one =
+					scratch_offset + 1;
+				scratch_offset += bytes;
+				continue;
+			}
+			if (!local_output_class(card, j))
+				continue;
+			size_t port = card->lifetimes.fresh_ports[j] - 1;
+			const node *last = card->last_consumer[port];
+			size_t selected = select_output_slot(plan->slots,
+				&slot_count, i, bytes);
+			output_slot *slot = plan->slots + selected;
+			slot->last_use = last ? last->order_index : graph->count;
+			if (bytes > slot->bytes)
+				slot->bytes = bytes;
+			/* Chain the logical classes until this slot's final
+			 * width and offset are known. */
+			layout->shared_offset_plus_one = slot->members;
+			slot->members = plan->next;
+		}
+	}
+	/* Calls can nest. Each graph gets its own output slots, while all
+	 * graphs share the prefix reserved for callback scratch. */
+	for (size_t i = 0; i < slot_count; ++i) {
+		output_slot *slot = plan->slots + i;
+		size_t offset = plan->shared_bytes;
+		if (!add_memory(&plan->shared_bytes, slot->bytes))
+			return false;
+		while (slot->members) {
+			sp_memory_class_layout *layout =
+				plan->classes + slot->members - 1;
+			slot->members = layout->shared_offset_plus_one;
+			layout->shared_offset_plus_one = offset + 1;
 		}
 	}
 	return true;
@@ -2188,14 +2329,23 @@ static sp_status reserve_flow_memory(sp_graph *graph, sp_diagnostic *diag)
 	                : nullptr;
 	if (budget.class_count && !layouts)
 		return sp_fail(diag, "could not allocate memory class layout");
-	size_t next = 0;
-	bool valid_layout = layout_classes(graph, &budget, layouts, &next);
+	auto *slots = static_cast<output_slot *>(
+		calloc(budget.class_count, sizeof(output_slot)));
+	flow_layout plan = {layouts, slots, 0, budget.callback_workspace};
+	bool valid_layout = (slots || !budget.class_count) &&
+		layout_classes(graph, &budget, &plan);
 	for (size_t i = 0; project && i < project->pipeline_count; ++i) {
 		const sp_pipeline *def = project->pipelines + i;
 		for (size_t j = 0; j < def->clause_count; ++j)
 			valid_layout = valid_layout && layout_classes(
-				def->clauses[j].graph, &budget, layouts, &next);
+				def->clauses[j].graph, &budget, &plan);
 	}
+	free(slots);
+	if (!valid_layout) {
+		free(layouts);
+		return sp_fail(diag, "could not lay out flow memory");
+	}
+	size_t next = plan.next;
 	if (tail_slots)
 		layouts[next++] = {tail_account, 0, sp_value_storage_size(),
 			tail_slots};
@@ -2204,7 +2354,7 @@ static sp_status reserve_flow_memory(sp_graph *graph, sp_diagnostic *diag)
 		        tail_account, 1,
 		        sp_value_allocation_size(sizeof(sp_diagnostic)),
 		        diagnostic_slots};
-	if (!valid_layout) {
+	if (next != budget.class_count) {
 		free(layouts);
 		return sp_fail(diag, "invalid memory class layout");
 	}

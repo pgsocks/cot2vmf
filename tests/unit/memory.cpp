@@ -8,6 +8,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <limits>
+#include <string>
 #include <thread>
 #include <vector>
 #include <unistd.h>
@@ -405,6 +406,59 @@ TEST(FlowMemory, AValueCanOutliveItsPoolOwner)
 	sp_value_release(value);
 }
 
+TEST(FlowMemory, SharedClassesRespectLiveRangesAndLogicalLimits)
+{
+	const size_t small = sp_memory_class_stride(16);
+	const size_t large = sp_memory_class_stride(1024);
+	sp_memory_class_layout classes[] = {
+		{0, 0, 1024, 1, 1}, {1, 0, 16, 2, 1},
+		{1, 1, 16, 1, small + 1}};
+	sp_memory_pool *pool = sp_memory_pool_create_classes(4096, 2,
+		classes, 3);
+	ASSERT_NE(nullptr, pool);
+	for (auto &layout : classes)
+		layout.shared_offset_plus_one = 0;
+	sp_memory_pool *separate = sp_memory_pool_create_classes(4096, 2,
+		classes, 3);
+	ASSERT_NE(nullptr, separate);
+	EXPECT_EQ(3 * small, sp_memory_pool_reserved(separate) -
+		sp_memory_pool_reserved(pool));
+	sp_memory_pool_release(separate);
+
+	auto *one = sp_memory_account_at(pool, 0, large);
+	auto *two = sp_memory_account_at(pool, 1, 2 * small);
+	auto *previous = sp_memory_use(pool);
+	auto *old = sp_memory_use_account(one);
+	auto *held = static_cast<char *>(sp_allocate_class(0, 1024));
+	ASSERT_NE(nullptr, held);
+	memset(held, 'a', 1024);
+	sp_memory_use_account(two);
+	EXPECT_EQ(nullptr, sp_allocate_class(0, 16));
+	EXPECT_EQ(nullptr, sp_allocate_class(1, 16));
+	EXPECT_TRUE(sp_memory_is_account_class(held, one));
+	EXPECT_FALSE(sp_memory_is_account_class(held, two));
+	EXPECT_EQ(std::string(1024, 'a'), std::string(held, 1024));
+	std::thread release([held] { sp_deallocate(held); });
+	release.join();
+
+	void *right = sp_allocate_class(1, 16);
+	ASSERT_NE(nullptr, right);
+	void *left = sp_allocate_class(0, 16);
+	EXPECT_EQ(held, left);
+	EXPECT_EQ(nullptr, sp_allocate_class(0, 16));
+	EXPECT_EQ(nullptr, sp_resize(left, 17));
+	sp_deallocate(left);
+	sp_memory_use_account(one);
+	EXPECT_EQ(nullptr, sp_allocate_class(0, 1));
+	sp_deallocate(right);
+	void *reused = sp_allocate_class(0, 1024);
+	EXPECT_EQ(held, reused);
+	sp_memory_use(previous);
+	sp_memory_use_account(old);
+	sp_memory_pool_release(pool);
+	sp_deallocate(reused);
+}
+
 TEST(FlowMemory, SizeArithmeticRejectsOverflow)
 {
 	size_t bytes = 17;
@@ -414,6 +468,11 @@ TEST(FlowMemory, SizeArithmeticRejectsOverflow)
 	EXPECT_FALSE(sp_memory_required(4, SIZE_MAX, &bytes));
 	EXPECT_EQ(17u, bytes);
 	EXPECT_EQ(nullptr, sp_allocate_zeroed(SIZE_MAX, 2));
+	EXPECT_EQ(0u, sp_memory_class_stride(SIZE_MAX));
+	sp_memory_class_layout bad = {0, 0, 16, 1, 2};
+	EXPECT_EQ(nullptr, sp_memory_pool_create_classes(4096, 1, &bad, 1));
+	bad.shared_offset_plus_one = SIZE_MAX - alignof(max_align_t) + 2;
+	EXPECT_EQ(nullptr, sp_memory_pool_create_classes(4096, 1, &bad, 1));
 	ASSERT_TRUE(sp_memory_required(21, 2, &bytes));
 	pool_scope scope(bytes);
 	void *one = sp_allocate(5);

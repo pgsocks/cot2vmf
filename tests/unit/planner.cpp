@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace
 {
@@ -1134,6 +1135,319 @@ TEST(MemoryPlanner, LegacyDynamicArraysUseBoundedClasses)
 	EXPECT_FALSE(event.failed);
 	sp_graph_destroy(graph);
 	sp_registry_destroy(&registry);
+}
+
+static size_t transform_bound;
+static size_t transform_scratch;
+static bool declare_lifetimes;
+static bool fail_transform;
+static std::vector<unsigned> observed_bytes;
+static std::vector<uintptr_t> output_addresses;
+static std::vector<const sp_value *> retained_results;
+
+static sp_status plan_transform(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *,
+	sp_value_bound *output, size_t, sp_action_memory *memory,
+	sp_diagnostic *)
+{
+	output[0] = {true, transform_bound};
+	memory->scratch_bytes = transform_scratch;
+	if (declare_lifetimes && (!sp_plan_callback_scratch(1) ||
+		!sp_plan_borrowed_input(0) || !sp_plan_fresh_output(0, 0)))
+		return SP_ERROR;
+	return SP_OK;
+}
+
+static sp_status plan_wide_transform(sp_settings settings,
+	const char *const *types, const sp_value_bound *inputs, size_t count,
+	const char *const *results, sp_value_bound *outputs, size_t ports,
+	sp_action_memory *memory, sp_diagnostic *diag)
+{
+	sp_status status = plan_transform(settings, types, inputs, count,
+		results, outputs, ports, memory, diag);
+	memory->scratch_bytes *= 2;
+	return status;
+}
+
+static sp_status advance_byte(void *, uint64_t, const sp_value *const *inputs,
+	size_t, sp_emit emit, void *context, sp_diagnostic *)
+{
+	sp_span bytes = sp_get_span(inputs[0]);
+	if (bytes.size != 1)
+		return SP_ERROR;
+	auto *left = static_cast<uint8_t *>(sp_allocate_class(1, 1));
+	auto *right = static_cast<uint8_t *>(sp_allocate_class(1, 1));
+	bool valid = left && right && left != right;
+	if (valid) {
+		*left = bytes.data[0];
+		*right = *left + 1;
+	}
+	uint8_t result = valid ? *right : 0;
+	sp_deallocate(left);
+	sp_deallocate(right);
+	if (!valid || (fail_transform && result == 'z'))
+		return SP_ERROR;
+	sp_value *value = sp_make_octets_class(&result, 1, 0);
+	if (!value)
+		return SP_ERROR;
+	output_addresses.push_back(reinterpret_cast<uintptr_t>(value));
+	sp_status status = emit(context, 0, value);
+	sp_value_release(value);
+	return status;
+}
+
+static sp_status observe_byte(void *, uint64_t, const sp_value *const *inputs,
+	size_t, sp_emit, void *, sp_diagnostic *)
+{
+	sp_span bytes = sp_get_span(inputs[0]);
+	if (bytes.size != 1)
+		return SP_ERROR;
+	observed_bytes.push_back(bytes.data[0]);
+	return SP_OK;
+}
+
+static sp_status plan_observer(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *, sp_value_bound *,
+	size_t, sp_action_memory *, sp_diagnostic *)
+{
+	return !declare_lifetimes || sp_plan_borrowed_input(0) ?
+		SP_OK : SP_ERROR;
+}
+
+static sp_status retain_result(void *, uint64_t, const sp_value *const *inputs,
+	size_t, sp_emit, void *, sp_diagnostic *)
+{
+	retained_results.push_back(sp_internal_value_retain(inputs[0]));
+	return SP_OK;
+}
+
+static sp_status register_transform_checks(const sp_host_v5 *host)
+{
+	static const sp_port port[] = {{"value", "octets", 0}};
+	static const sp_action actions[] = {
+		{"test.advance", "Advance", port, 1, port, 1, nullptr, 0, 0,
+		 nullptr, nullptr, advance_byte, nullptr},
+		{"test.wide", "Wide", port, 1, port, 1, nullptr, 0, 0,
+		 nullptr, nullptr, advance_byte, nullptr},
+		{"test.observe", "Observe", port, 1, nullptr, 0, nullptr, 0, 0,
+		 nullptr, nullptr, observe_byte, nullptr},
+		{"test.retain", "Retain", port, 1, nullptr, 0, nullptr, 0, 0,
+		 nullptr, nullptr, retain_result, nullptr}};
+	static const sp_allocation_class classes[] = {
+		{SP_ALLOCATION_CLASS_OUTPUT, 0, 1},
+		{SP_ALLOCATION_CLASS_SCRATCH, 0, 2}};
+	static const sp_plan_memory plans[] = {
+		plan_transform, plan_wide_transform, plan_observer, plan_empty};
+	for (size_t i = 0; i < SP_COUNT(actions); ++i) {
+		const sp_action *action = actions + i;
+		if (host->add_action(host->context, action) != SP_OK ||
+		    host->add_memory_plan(host->context, action, plans[i]) !=
+			    SP_OK ||
+		    host->require_class_allocations(host->context, action) !=
+			    SP_OK)
+			return SP_ERROR;
+		if (action->output_count &&
+			(host->add_allocation_classes(host->context, action,
+				classes, SP_COUNT(classes)) != SP_OK ||
+			 host->require_class_outputs(host->context, action) !=
+				SP_OK))
+			return SP_ERROR;
+	}
+	return SP_OK;
+}
+
+enum class ChainUse { Linear, Branch, Alias, Retain, Cancel };
+
+static std::string transform_chain(ChainUse use = ChainUse::Linear)
+{
+	std::string project = R"({"format":"stream-pipeline/3","records":{},
+		"event_queue_capacity":4,"pipelines":)";
+	if (use == ChainUse::Cancel)
+		project += R"({"last":{"inputs":{"v":{"type":"octets"}},
+			"result":{"type":"octets"},"clauses":[{"nodes":[],
+			"return":{"var":"v"}}]}})";
+	else
+		project += "{}";
+	project += R"(,"entry":{"name":"main","nodes":[)";
+	if (use == ChainUse::Retain)
+		project += R"({"id":"a","action":"test.class-source"},
+			{"id":"b","action":"test.class-source"},
+			{"id":"start","action":"core.fallback",
+			 "settings":{"type":"octets"},"inputs":{
+			 "item.0":{"node":"a","output":"value"},
+			 "item.1":{"node":"b","output":"value"}}})";
+	else
+		project += R"({"id":"start","action":"test.class-source"})";
+	std::string previous = "start";
+	for (unsigned i = 0; i < 8; ++i) {
+		std::string id = "step" + std::to_string(i);
+		std::string action = i == 2 ? "test.wide" : "test.advance";
+		project += ",{\"id\":\"" + id + "\",\"action\":\"" + action +
+			"\",\"inputs\":{\"value\":{\"node\":\"" + previous +
+			"\",\"output\":\"value\"}}}";
+		previous = id;
+		if (!i && use == ChainUse::Alias)
+			project += R"(,{"id":"alias","action":"core.fallback",
+				"settings":{"type":"octets"},"inputs":{"item.0":{"node":"step0",
+				"output":"value"}}})";
+	}
+	const char *sink = use == ChainUse::Retain ? "test.retain" :
+		"test.observe";
+	project += std::string(R"(,{"id":"done","action":")") + sink +
+		R"(","inputs":{"value":{"node":"step7","output":"value"}}})";
+	if (use == ChainUse::Cancel)
+		project += R"(,{"id":"call","call":"last","inputs":{
+			"v":{"node":"step7","output":"value"}}})";
+	if (use == ChainUse::Branch || use == ChainUse::Alias) {
+		std::string saved = use == ChainUse::Alias ? "alias" : "step0";
+		project += R"(,{"id":"saved","action":"test.observe","inputs":{
+			"value":{"node":")" + saved +
+			R"(","output":"value"}}})";
+	}
+	return project + "]}}";
+}
+
+class TransformStorage : public testing::Test {
+protected:
+	sp_registry registry = {};
+	sp_diagnostic diagnostic = {};
+	sp_graph *graph = nullptr;
+	sp_pump_event event = {};
+
+	void SetUp() override
+	{
+		ASSERT_EQ(SP_OK, sp_registry_init(&registry, false,
+			&diagnostic));
+		ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry,
+			register_class_source, &diagnostic));
+		ASSERT_EQ(SP_OK, sp_registry_register_v5(&registry,
+			register_transform_checks, &diagnostic));
+		transform_bound = 1024;
+		transform_scratch = 1024;
+		declare_lifetimes = true;
+		fail_transform = false;
+	}
+
+	void TearDown() override
+	{
+		for (auto *value : retained_results)
+			sp_value_release(value);
+		retained_results.clear();
+		sp_graph_destroy(graph);
+		sp_registry_destroy(&registry);
+	}
+
+	void compile(const std::string &json)
+	{
+		sp_graph_destroy(graph);
+		graph = nullptr;
+		ASSERT_EQ(SP_OK, sp_compile(&registry, json.data(), json.size(),
+			&graph, &diagnostic)) << diagnostic.text;
+	}
+
+	void run()
+	{
+		observed_bytes.clear();
+		output_addresses.clear();
+		ASSERT_EQ(SP_OK, sp_graph_open(graph, &diagnostic));
+		ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(graph, nullptr, nullptr,
+			nullptr, &event, &diagnostic)) << diagnostic.text;
+	}
+};
+
+TEST_F(TransformStorage, ReservesTwoOutputSlotsForEightTransforms)
+{
+	auto json = transform_chain();
+	ASSERT_NO_FATAL_FAILURE(compile(json));
+	size_t small = sp_graph_memory_bytes(graph);
+	transform_bound += 65536;
+	ASSERT_NO_FATAL_FAILURE(compile(json));
+	EXPECT_EQ(small + 2 * 65536, sp_graph_memory_bytes(graph));
+	run();
+	EXPECT_FALSE(event.failed);
+	EXPECT_EQ((std::vector<unsigned>{'x' + 8}), observed_bytes);
+	ASSERT_EQ(8u, output_addresses.size());
+	EXPECT_NE(output_addresses[0], output_addresses[1]);
+	for (size_t i = 2; i < 8; ++i)
+		EXPECT_EQ(output_addresses[i % 2], output_addresses[i]);
+}
+
+TEST_F(TransformStorage, KeepsBranchedAndForwardedResultsReadable)
+{
+	for (auto use : {ChainUse::Branch, ChainUse::Alias}) {
+		auto json = transform_chain(use);
+		ASSERT_NO_FATAL_FAILURE(compile(json));
+		size_t small = sp_graph_memory_bytes(graph);
+		transform_bound += 65536;
+		ASSERT_NO_FATAL_FAILURE(compile(json));
+		size_t delta = sp_graph_memory_bytes(graph) - small;
+		if (use == ChainUse::Alias)
+			EXPECT_GE(delta, 3 * 65536u);
+		else
+			EXPECT_EQ(delta, 3 * 65536u);
+		run();
+		EXPECT_FALSE(event.failed);
+		EXPECT_EQ((std::vector<unsigned>{'x' + 8, 'y'}),
+			observed_bytes);
+	}
+}
+
+TEST_F(TransformStorage, OpaqueConsumerMayRetainResultsAcrossRootEvents)
+{
+	ASSERT_NO_FATAL_FAILURE(compile(transform_chain(ChainUse::Retain)));
+	run();
+	ASSERT_FALSE(event.failed);
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(graph, nullptr, nullptr, nullptr,
+		&event, &diagnostic)) << diagnostic.text;
+	ASSERT_FALSE(event.failed);
+	ASSERT_EQ(2u, retained_results.size());
+	EXPECT_NE(retained_results[0], retained_results[1]);
+	for (auto *value : retained_results) {
+		auto bytes = sp_get_span(value);
+		ASSERT_EQ(1u, bytes.size);
+		EXPECT_EQ('x' + 8, bytes.data[0]);
+	}
+}
+
+TEST_F(TransformStorage, ReservesScratchForLargestSingleCallback)
+{
+	auto json = transform_chain();
+	ASSERT_NO_FATAL_FAILURE(compile(json));
+	size_t small = sp_graph_memory_bytes(graph);
+	transform_scratch += 65536;
+	ASSERT_NO_FATAL_FAILURE(compile(json));
+	/* The wide callback requests two blocks, each twice as large. */
+	EXPECT_EQ(small + 4 * 65536, sp_graph_memory_bytes(graph));
+	declare_lifetimes = false;
+	ASSERT_NO_FATAL_FAILURE(compile(json));
+	EXPECT_GT(sp_graph_memory_bytes(graph), small + 8 * 65536);
+}
+
+TEST_F(TransformStorage, ReleasesSharedStorageAfterFailureAndCancellation)
+{
+	ASSERT_NO_FATAL_FAILURE(compile(transform_chain(ChainUse::Retain)));
+	size_t baseline = sp_graph_live_allocations(graph);
+	fail_transform = true;
+	run();
+	EXPECT_TRUE(event.failed);
+	EXPECT_TRUE(retained_results.empty());
+	EXPECT_EQ(baseline, sp_graph_live_allocations(graph));
+	fail_transform = false;
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(graph, nullptr, nullptr, nullptr,
+		&event, &diagnostic)) << diagnostic.text;
+	EXPECT_FALSE(event.failed);
+	ASSERT_EQ(1u, retained_results.size());
+	sp_value_release(retained_results.back());
+	retained_results.clear();
+	ASSERT_NO_FATAL_FAILURE(compile(transform_chain(ChainUse::Cancel)));
+	output_addresses.clear();
+	ASSERT_EQ(SP_OK, sp_graph_open(graph, &diagnostic));
+	size_t live = sp_graph_live_allocations(graph);
+	auto stop = [](void *) { return !output_addresses.empty(); };
+	EXPECT_EQ(SP_PUMP_CANCELLED, sp_graph_pump(graph, stop, nullptr,
+		nullptr, &event, &diagnostic));
+	EXPECT_EQ(8u, output_addresses.size());
+	EXPECT_EQ(live, sp_graph_live_allocations(graph));
 }
 
 } // namespace

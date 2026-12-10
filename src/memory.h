@@ -41,8 +41,12 @@ struct sp_memory_class_layout {
 	size_t class_index;
 	size_t size;
 	size_t count;
+	/* Zero selects private slots. Otherwise offset + 1 in the shared
+	 * workspace, with consecutive slots spaced at the class stride. */
+	size_t shared_offset_plus_one = 0;
 };
 
+size_t sp_memory_class_stride(size_t size);
 sp_memory_pool *sp_memory_pool_create(size_t bytes);
 sp_memory_pool *sp_memory_pool_create_accounts(size_t bytes, size_t count);
 sp_memory_pool *sp_memory_pool_create_classes(size_t bytes, size_t accounts,

@@ -1,3 +1,4 @@
+#include "buffer_plan.h"
 #include "internal.h"
 
 #include <gtest/gtest.h>
@@ -10,6 +11,33 @@ namespace
 
 using std::string;
 using std::vector;
+
+TEST(ProjectCompiler, RejectsConflictingAndOutOfRangeLifetimes)
+{
+	sp_buffer_plan plan = {};
+	plan.class_count = 2;
+	plan.input_count = 1;
+	plan.output_count = 2;
+	sp_buffer_plan *previous = sp_use_buffer_plan(&plan);
+	EXPECT_TRUE(sp_plan_borrowed_input(0));
+	EXPECT_TRUE(sp_plan_callback_scratch(0));
+	EXPECT_TRUE(sp_plan_fresh_output(1, 1));
+	EXPECT_TRUE(sp_plan_fresh_output(1, 1));
+	EXPECT_FALSE(plan.invalid);
+	auto rejects = [&](bool accepted) {
+		EXPECT_FALSE(accepted);
+		EXPECT_TRUE(plan.invalid);
+		plan.invalid = false;
+	};
+	rejects(sp_plan_borrowed_input(1));
+	rejects(sp_plan_fresh_output(0, 0));
+	rejects(sp_plan_callback_scratch(1));
+	rejects(sp_plan_fresh_output(1, 0));
+	rejects(sp_plan_fresh_output(1, 2));
+	rejects(sp_plan_callback_scratch(2));
+	rejects(sp_plan_fresh_output(SIZE_MAX, 1));
+	sp_use_buffer_plan(previous);
+}
 
 struct sample {
 	uint64_t event;

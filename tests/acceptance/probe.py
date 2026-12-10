@@ -835,6 +835,46 @@ def plugins(runner, root, module):
         assert target.read_text() == "18446744073709551615"
 
 
+def transform_lifetimes(runner, root):
+    source = root / "numbers"
+    source.write_text("[13,24,35]")
+    target = root / "result"
+    nodes = [
+        card("read", "file.read", {"path": str(source), "max_bytes": 32}),
+        card("text", "core.cast", {"type": "text"}, value=output("read", "data")),
+        card("parse", "json.parse", text=output("text", "value")),
+        card("items", "json.array-items", value=output("parse", "value")),
+        card("number", "json.scalar", {"type": "u64"}, value=output("items", "value")),
+        {"id": "first", "call": "convert", "inputs": {"n": output("number", "value")}},
+        {"id": "second", "call": "convert", "inputs": {"n": output("number", "value")}},
+        card("both", "array.make", {"type": "u64"}, **{
+            "item.0": output("first", "value"), "item.1": output("second", "value")}),
+        card("picked", "array.index", {"type": "u64"}, array=output("both", "array"),
+             index={"type": "u64", "value": 0}),
+        card("result", "core.cast", {"type": "text"}, value=output("picked", "value")),
+        card("bytes", "core.cast", {"type": "octets"}, value=output("result", "value")),
+        card("save", "file.write", {"path": str(target)}, data=output("bytes", "value")),
+    ]
+    transforms = []
+    value = {"var": "n"}
+    for i in range(8):
+        name = f"step-{i}"
+        transforms.append(card(name, "core.cast", {"type": ("i64", "u64")[i % 2]}, value=value))
+        value = output(name, "value")
+    flow = flow_file(root, nodes, native=True)
+    project = json.loads(flow.read_text())
+    project["event_queue_capacity"] = 4
+    project["pipelines"] = {"convert": {
+        "inputs": {"n": {"type": "u64"}}, "result": {"type": "u64"},
+        "clauses": [{"nodes": transforms, "return": value}],
+    }}
+    flow.write_text(json.dumps(project))
+    rows = logged(run(runner, "run", flow))
+    assert sum(row["node"] == "save" and row["status"] == "ok" for row in rows) == 3, rows
+    assert not [row for row in rows if row["status"] == "error"], rows
+    assert target.read_bytes() == b"35"
+
+
 def buffered_json(runner, root):
     source = root / "input.json"
     target = root / "result"
@@ -1230,6 +1270,7 @@ def run_scenario(scenario, runner, module, encoder, consumer, lattice_events_mod
             "tak-multiple": lambda: tak(runner, root, encoder, protobuf=False, multiple=True),
             "plugins": lambda: plugins(runner, root, module),
             "json-child-events": lambda: json_child_events(runner, root),
+            "transform-lifetimes": lambda: transform_lifetimes(runner, root),
             "buffered-json": lambda: buffered_json(runner, root),
             "runtime": lambda: run(consumer, module),
             "lattice-snapshot": lambda: lattice_snapshot(runner, root, lattice_events_module, server),

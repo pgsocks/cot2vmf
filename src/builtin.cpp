@@ -438,10 +438,13 @@ sp_status sp_builtin_cast_plan(sp_settings, const char *const *input_types,
 	const char *to = output_types[0];
 	if (cast_scalar_type(to) &&
 		(cast_scalar_type(from) || !strcmp(from, "text"))) {
+		sp_plan_borrowed_input(0);
+		sp_plan_fresh_output(0, 0);
 		outputs[0] = {true, 0};
 	} else if (!strcmp(to, "text") &&
 		(cast_scalar_type(from) || !strcmp(from, "json"))) {
 		/* yyjson formats an IEEE double in at most 64 bytes. */
+		sp_plan_borrowed_input(0);
 		outputs[0] = {true, 64};
 	} else if (cast_buffer_type(to) && cast_buffer_type(from) &&
 		(!inputs[0].bounded || sp_plan_input_buffered(0))) {
