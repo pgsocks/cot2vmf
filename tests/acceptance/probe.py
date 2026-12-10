@@ -974,6 +974,40 @@ def transform_lifetimes(runner, root):
     assert target.read_bytes() == b"35"
 
 
+def arithmetic(runner, root):
+    source = root / "unit-price"
+    source.write_text("125")
+    target = root / "per-person"
+    cents = {"type": "u64"}
+    nodes = [
+        card("read", "file.read", {"path": str(source), "max_bytes": 20}),
+        card("text", "core.cast", {"type": "text"}, value=output("read", "data")),
+        card("price", "core.cast", cents, value=output("text", "value")),
+        {"id": "split", "call": "split-bill", "inputs": {"price": output("price", "value")}},
+        card("result", "core.cast", {"type": "text"}, value=output("split", "value")),
+        card("bytes", "core.cast", {"type": "octets"}, value=output("result", "value")),
+        card("save", "file.write", {"path": str(target)}, data=output("bytes", "value")),
+    ]
+    calculation = [
+        card("subtotal", "core.multiply", cents, left={"var": "price"},
+             right={**cents, "value": 3}),
+        card("delivery", "core.add", cents, left=output("subtotal", "value"),
+             right={**cents, "value": 50}),
+        card("discount", "core.subtract", cents, left=output("delivery", "value"),
+             right={**cents, "value": 25}),
+        card("share", "core.divide", cents, left=output("discount", "value"),
+             right={**cents, "value": 2}),
+    ]
+    split = {"inputs": {"price": cents}, "result": cents,
+             "clauses": [{"nodes": calculation, "return": output("share", "value")}]}
+    path = root / "flow.json"
+    path.write_text(json.dumps({"format": "stream-pipeline/3",
+                                "entry": {"name": "main", "nodes": nodes},
+                                "records": {}, "pipelines": {"split-bill": split}}))
+    run(runner, "--no-static-json", "run", path)
+    assert target.read_text() == "200"
+
+
 def buffered_json(runner, root):
     source = root / "input.json"
     target = root / "result"
@@ -1452,6 +1486,7 @@ def run_scenario(scenario, runner, module, encoder, consumer, lattice_events_mod
             "nested-tuples": lambda: nested_tuples(runner, root),
             "optional-readings": lambda: optional_readings(runner, root),
             "transform-lifetimes": lambda: transform_lifetimes(runner, root),
+            "arithmetic": lambda: arithmetic(runner, root),
             "buffered-json": lambda: buffered_json(runner, root),
             "runtime": lambda: run(consumer, module),
             "lattice-snapshot": lambda: lattice_snapshot(runner, root, lattice_events_module, server),

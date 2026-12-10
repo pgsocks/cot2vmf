@@ -56,6 +56,9 @@ Feature: Run a typed stream pipeline
   Scenario: Carry each queued number through a named chain of scalar transforms
     Then the "transform-lifetimes" pipeline check succeeds
 
+  Scenario: Split a bill after applying a delivery fee and a discount
+    Then the "arithmetic" pipeline check succeeds
+
   Scenario: Read a variable-size file and process JSON with a shared byte buffer
     Then the "buffered-json" pipeline check succeeds
 

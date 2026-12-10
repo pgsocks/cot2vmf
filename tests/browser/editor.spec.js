@@ -655,6 +655,65 @@ test("stream JSON array items through the saved event queue", async ({page}) => 
 	}
 });
 
+test("configure and connect numeric arithmetic cards", async ({page}) => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-arithmetic-"));
+	const file = path.join(dir, "flow.json");
+	await fs.writeFile(file, JSON.stringify({format: "stream-pipeline/3",
+		records: {}, pipelines: {}, entry: {name: "main", nodes: [
+			{id: "input", action: "file.read", settings: {path: file, max_bytes: 8192}},
+		]}}));
+	const port = await freeHttp();
+	const service = spawn(runner, ["serve", file, "--port", String(port)], {stdio: "ignore"});
+	try {
+		const url = `http://${host}:${port}`;
+		await waitHttp(url, service);
+		await page.goto(url);
+		const click = name => page.getByRole("button", {name, exact: true}).click();
+		const config = page.getByRole("complementary", {name: "Card configuration"});
+		const control = name => config.getByLabel(name, {exact: true});
+		for (const [label, type] of [["Add", "i64"], ["Subtract", "u64"],
+			["Multiply", "f64"], ["Divide", "f64"]]) {
+			await click(label);
+			await expect(control("type")).toHaveValue("i64");
+			await expect(control("type").locator("option")).toHaveText(["i64", "u64", "f64"]);
+			await expect(control("type expression")).toHaveCount(0);
+			await control("type").selectOption(type);
+			if (label === "Divide") {
+				const inputs = control("left binding");
+				await expect(inputs.locator("option").filter({hasText: "subtract-1"})).toHaveCount(0);
+				await inputs.selectOption(JSON.stringify(ref("multiply-1", "value")));
+			} else {
+				await control("left binding").selectOption("literal");
+				await control("left literal").fill("3");
+			}
+			await control("right binding").selectOption("literal");
+			await control("right literal").fill("2");
+			if (label === "Add") {
+				await control("left literal").fill("9007199254740993");
+				await control("type").selectOption("f64");
+				await expect(control("left binding").locator("option:checked")).toHaveText(
+					"Incompatible i64 literal · 9007199254740993");
+				await control("type").selectOption("i64");
+				await expect(control("left literal")).toHaveValue("9007199254740993");
+				await control("type").selectOption("f64");
+				await control("left binding").selectOption("literal");
+				await control("left literal").fill("3.5");
+				await control("right binding").selectOption("literal");
+				await control("right literal").fill("2");
+			}
+		}
+		await click("Save flow");
+		await expect(page.getByRole("status")).toHaveText("Flow saved");
+		await page.reload();
+		await click("Configure divide-1");
+		await expect(control("type")).toHaveValue("f64");
+		await expect(control("left binding")).toHaveValue(JSON.stringify(ref("multiply-1", "value")));
+	} finally {
+		await stop(service);
+		await fs.rm(dir, {recursive: true, force: true});
+	}
+});
+
 test("wire nested tuple cards and require all members before saving", async ({page}) => {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-tuples-"));
 	const file = path.join(dir, "flow.json");

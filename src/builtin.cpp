@@ -543,6 +543,140 @@ static const sp_port arrays[] = {{"array", "$type[]", 0}};
 static const sp_port indexed[] = {{"array", "$type[]", 0}, {"index", "u64", 0}};
 static const sp_port lengths[] = {{"length", "u64", 0}};
 
+enum arithmetic_operation { ADD, SUBTRACT, MULTIPLY, DIVIDE };
+
+static sp_status arithmetic(arithmetic_operation op, const sp_value *const *in,
+	sp_emit emit, void *context, sp_diagnostic *diag)
+{
+	const char *type = sp_value_type(in[0]);
+	auto integer = [&](auto left, auto right, auto make_value) {
+		decltype(left) result = 0;
+		bool overflow = false;
+		switch (op) {
+		case ADD:
+			overflow = __builtin_add_overflow(left, right, &result);
+			break;
+		case SUBTRACT:
+			overflow = __builtin_sub_overflow(left, right, &result);
+			break;
+		case MULTIPLY:
+			overflow = __builtin_mul_overflow(left, right, &result);
+			break;
+		case DIVIDE:
+			if (!right)
+				return sp_fail(diag, "division by zero");
+			result = left / right;
+			break;
+		}
+		if (overflow)
+			return sp_fail(diag, "%s arithmetic overflow", type);
+		return sp_emit_owned(emit, context, 0, make_value(result, 0));
+	};
+
+	switch (numeric_type(type)) {
+	case SIGNED: {
+		int64_t left = sp_get_i64(in[0]), right = sp_get_i64(in[1]);
+		if (op == DIVIDE && left == INT64_MIN && right == -1)
+			return sp_fail(diag, "i64 division overflow");
+		return integer(left, right, sp_make_i64_class);
+	}
+	case UNSIGNED:
+		return integer(sp_get_u64(in[0]), sp_get_u64(in[1]),
+			sp_make_u64_class);
+	case REAL:
+		break;
+	default:
+		return sp_fail(diag, "invalid arithmetic type %s", type);
+	}
+
+	double left = sp_get_f64(in[0]), right = sp_get_f64(in[1]);
+	double result = 0;
+	switch (op) {
+	case ADD:
+		result = left + right;
+		break;
+	case SUBTRACT:
+		result = left - right;
+		break;
+	case MULTIPLY:
+		result = left * right;
+		break;
+	case DIVIDE:
+		if (right == 0)
+			return sp_fail(diag, "division by zero");
+		result = left / right;
+		break;
+	}
+	if (!isfinite(result))
+		return sp_fail(diag, "f64 arithmetic overflow");
+	return sp_emit_owned(emit, context, 0, sp_make_f64_class(result, 0));
+}
+
+static sp_status add(void *, uint64_t, const sp_value *const *in, size_t,
+	sp_emit emit, void *context, sp_diagnostic *diag)
+{
+	return arithmetic(ADD, in, emit, context, diag);
+}
+
+static sp_status subtract(void *, uint64_t, const sp_value *const *in, size_t,
+	sp_emit emit, void *context, sp_diagnostic *diag)
+{
+	return arithmetic(SUBTRACT, in, emit, context, diag);
+}
+
+static sp_status multiply(void *, uint64_t, const sp_value *const *in, size_t,
+	sp_emit emit, void *context, sp_diagnostic *diag)
+{
+	return arithmetic(MULTIPLY, in, emit, context, diag);
+}
+
+static sp_status divide(void *, uint64_t, const sp_value *const *in, size_t,
+	sp_emit emit, void *context, sp_diagnostic *diag)
+{
+	return arithmetic(DIVIDE, in, emit, context, diag);
+}
+
+static sp_status plan_arithmetic(sp_settings, const char *const *,
+	const sp_value_bound *, size_t, const char *const *output_types,
+	sp_value_bound *outputs, size_t, sp_action_memory *,
+	sp_diagnostic *diag)
+{
+	if (numeric_type(output_types[0]) == NOT_NUMBER)
+		return sp_fail(diag, "arithmetic requires i64, u64, or f64");
+	outputs[0] = {true, 0};
+	return sp_plan_borrowed_input(0) && sp_plan_borrowed_input(1) &&
+		sp_plan_fresh_output(0, 0) ? SP_OK : SP_ERROR;
+}
+
+sp_status sp_register_arithmetic(const sp_host_v5 *host)
+{
+	static const sp_port operands[] = {
+		{"left", "$type", 0}, {"right", "$type", 0}};
+	static const sp_action cards[] = {
+		{"core.add", "Add", operands, 2, one, 1, types, 1, 0,
+		 nullptr, nullptr, add, nullptr},
+		{"core.subtract", "Subtract", operands, 2, one, 1, types, 1, 0,
+		 nullptr, nullptr, subtract, nullptr},
+		{"core.multiply", "Multiply", operands, 2, one, 1, types, 1, 0,
+		 nullptr, nullptr, multiply, nullptr},
+		{"core.divide", "Divide", operands, 2, one, 1, types, 1, 0,
+		 nullptr, nullptr, divide, nullptr}
+	};
+	static const sp_allocation_class scalar = {
+		sp_value_allocation_size(0), 0, 1};
+	for (const auto &card : cards) {
+		if (host->add_action(host->context, &card) ||
+		    host->add_memory_plan(host->context, &card,
+					  plan_arithmetic) ||
+		    host->add_allocation_classes(host->context, &card,
+						 &scalar, 1) ||
+		    host->require_class_outputs(host->context, &card) ||
+		    host->require_class_allocations(host->context, &card))
+			return SP_ERROR;
+	}
+	return SP_OK;
+}
+
 static const sp_action actions[] = {
 	{"core.constant", "Constant", one, 1, one, 1, types, 1, SP_STARTUP,
 		nullptr, nullptr, constant, nullptr},

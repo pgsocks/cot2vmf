@@ -223,6 +223,121 @@ string text(const sp_value *value)
 			 : string();
 }
 
+static string arithmetic_flow(const char *operation, const char *type,
+	const char *left, const char *right, const char *right_type = nullptr)
+{
+	auto operand = [](const char *name, const char *kind, const char *v) {
+		return string("\"") + name + "\":{\"type\":\"" + kind +
+			"\",\"value\":" + v + "}";
+	};
+	string card = R"(,{"id":"math","action":"core.)" + string(operation)
+		+ "\"";
+	if (type)
+		card += R"(,"settings":{"type":")" + string(type) + "\"}";
+	const char *left_type = type ? type : "i64";
+	card += ",\"inputs\":{" + operand("left", left_type, left);
+	if (right)
+		card += "," + operand("right", right_type ? right_type :
+			left_type, right);
+	card += R"(}},{"id":"probe","action":"project.probe","inputs":{
+		"in":{"node":"math","output":"value"}}})";
+	return project("{}", card, "{}", true);
+}
+
+TEST(Arithmetic, ComputesResultsInTheOperandType)
+{
+	const struct {
+		const char *operation, *type, *left, *right, *expected;
+	} cases[] = {
+		{"add", "i64", "-9223372036854775808", "1",
+		 "-9223372036854775807"},
+		{"subtract", "i64", "3", "8", "-5"},
+		{"multiply", "i64", "-6", "-7", "42"},
+		{"divide", "i64", "-7", "2", "-3"},
+		{"add", "u64", "18446744073709551614", "1",
+		 "18446744073709551615"},
+		{"subtract", "u64", "18446744073709551615", "1",
+		 "18446744073709551614"},
+		{"multiply", "u64", "4294967295", "4294967297",
+		 "18446744073709551615"},
+		{"divide", "u64", "18446744073709551615", "2",
+		 "9223372036854775807"},
+		{"add", "f64", "2.5", "-1.25", "1.25"},
+		{"subtract", "f64", "2.5", "3.25", "-0.75"},
+		{"multiply", "f64", "-1.25", "2.5", "-3.125"},
+		{"divide", "f64", "3.0", "2.0", "1.5"},
+	};
+	for (const auto &c : cases) {
+		ProjectRun run;
+		string flow = arithmetic_flow(c.operation, c.type, c.left,
+			c.right);
+		SCOPED_TRACE(flow);
+		ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+		ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+		ASSERT_EQ(1u, samples.size());
+		const sp_value *result = samples.front().value;
+		ASSERT_STREQ(c.type, sp_value_type(result));
+		if (!strcmp(c.type, "i64"))
+			EXPECT_EQ(std::stoll(c.expected), sp_get_i64(result));
+		else if (!strcmp(c.type, "u64"))
+			EXPECT_EQ(std::stoull(c.expected), sp_get_u64(result));
+		else
+			EXPECT_EQ(std::stod(c.expected), sp_get_f64(result));
+	}
+}
+
+TEST(Arithmetic, ReportsUnrepresentableResultsAndZeroDivisors)
+{
+	const struct {
+		const char *operation, *type, *left, *right, *error;
+	} cases[] = {
+		{"add", "i64", "9223372036854775807", "1", "overflow"},
+		{"subtract", "i64", "-9223372036854775808", "1", "overflow"},
+		{"multiply", "i64", "-9223372036854775808", "-1", "overflow"},
+		{"divide", "i64", "-9223372036854775808", "-1", "overflow"},
+		{"divide", "i64", "1", "0", "division by zero"},
+		{"add", "u64", "18446744073709551615", "1", "overflow"},
+		{"subtract", "u64", "0", "1", "overflow"},
+		{"multiply", "u64", "9223372036854775808", "2", "overflow"},
+		{"divide", "u64", "0", "0", "division by zero"},
+		{"multiply", "f64", "1e308", "2.0", "overflow"},
+		{"divide", "f64", "1.0", "-0.0", "division by zero"},
+	};
+	auto report = [](void *user, const sp_outcome *outcome) {
+		if (!strcmp(outcome->node, "math") && outcome->diagnostic)
+			*static_cast<string *>(user) = outcome->diagnostic;
+	};
+	for (const auto &c : cases) {
+		ProjectRun run;
+		string flow = arithmetic_flow(c.operation, c.type, c.left,
+			c.right);
+		SCOPED_TRACE(flow);
+		ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+		ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag));
+		string diagnostic;
+		EXPECT_EQ(SP_ERROR, sp_graph_run(run.graph, 1, nullptr, report,
+			&diagnostic, &run.diag));
+		EXPECT_NE(string::npos, diagnostic.find(c.error)) << diagnostic;
+		EXPECT_TRUE(samples.empty());
+	}
+}
+
+TEST(Arithmetic, RequiresNumericTypeAndMatchingOperands)
+{
+	for (const string &flow : {
+		arithmetic_flow("add", nullptr, "1", "2"),
+		arithmetic_flow("add", "bool", "true", "false"),
+		arithmetic_flow("subtract", "u64", "1", "2", "i64"),
+		arithmetic_flow("multiply", "f64", "1.0", nullptr)}) {
+		ProjectRun run;
+		SCOPED_TRACE(flow);
+		EXPECT_EQ(SP_ERROR, run.compile(flow));
+		EXPECT_NE(string::npos, string(run.diag.text).find("math"))
+			<< run.diag.text;
+		EXPECT_EQ(0u, opened);
+	}
+}
+
 static string mapped_card(const char *action, const char *target,
 	const char *id = "mapped")
 {

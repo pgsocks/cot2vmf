@@ -631,6 +631,7 @@ sp_status sp_registry_init(
 	if (sp_json_register_type_v4(&bounded) != SP_OK ||
 		sp_json_register_backing(&planned) != SP_OK ||
 		sp_builtin_register(&host) != SP_OK ||
+		sp_register_arithmetic(&planned) != SP_OK ||
 		sp_register_new_core(&planned) != SP_OK ||
 		sp_register_array_each(&planned) != SP_OK ||
 		sp_io_register(&planned) != SP_OK ||
