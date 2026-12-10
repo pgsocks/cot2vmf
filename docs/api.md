@@ -42,7 +42,11 @@ length cannot connect to an exact input. `[]` belongs to legacy formats.
 Set `max_bytes` on `file.read` to the largest file it may publish. The
 pipeline uses this bound when reserving storage and reports an error when
 input exceeds the configured limit.
-Additional types carry JSON, XML, ordered join tuples, and VMF card values.
+Additional types carry JSON, XML, and VMF card values. Ordered pairs and
+triples use `tuple<A,B>` and `tuple<A,B,C>`. Each element has its own
+concrete type, which may itself be a tuple, an optional, a fixed-size list,
+or a module-registered type. For example, `tuple<text,tuple<u64,bool>>`
+carries a label and a nested pair.
 An `any` input accepts any one concrete type. A card whose ports use `$type`
 takes the concrete type from its `type` setting. Indexed inputs use
 `item.0`, `item.1`, and so on, in contiguous ascending order.
@@ -53,11 +57,21 @@ cards. Those cards can use literals, startup values, and values in the same
 event. A producer can include needed context among its outputs. Connections
 can reference nodes in any document order. The runner rejects invalid names,
 missing required bindings, incompatible types, and dependency cycles before
-opening I/O. Settings and
-startup values are available at validation. A missing runtime value resolves
-as absence. The condition action only emits its selected output. Ordered
-fallback chooses the first available input. Join preserves positions, with
-absent inputs represented by null entries and present inputs by typed values.
+opening I/O. Settings and startup values are available at validation.
+
+A `tuple.pack2` or `tuple.pack3` card requires a binding for every input.
+The compiler infers its output type from those bindings. Connect its
+`tuple` output to `tuple.unpack2` or `tuple.unpack3` to recover the
+individual `first`, `second`, and (for triples) `third` values.
+
+Use `optional<T>` for a value that can be missing in a successful event.
+Literal forms are `{"some":42}` and `{"none":true}` for `optional<u64>`.
+A plain `T` can bind to `optional<T>` as Some. Wire `optional.default` to
+a value and a fallback of the member type to obtain a plain value.
+In an entry graph, `optional.each` emits one child event for Some and zero
+for None. A tuple can carry None in a slot declared as `optional<T>`.
+The condition card returns Some on the selected output and None on the
+other. Ordered fallback chooses the first available input.
 A failed input prevents an ordinary dependent action from running. Other
 branches can finish. A `run` reports failure at completion if an event
 had an unhandled failure.
@@ -74,11 +88,11 @@ and paired client certificate and key paths.
 
 JSON selection uses RFC 6901 pointers. XML selection uses a configured XPath
 expression and optional prefix-to-namespace map. An XPath empty node set or
-missing JSON Pointer target produces absence.
+missing JSON Pointer target produces None.
 
 **JSON Array Items** (`json.array-items`) accepts a JSON array from **Parse
-JSON**, **Select JSON**, or any `json` output. It pushes each item on `value`
-and its zero-based position on `index` in the same child event. An empty
+JSON**, a resolved **Select JSON** result, or any `json` output. It pushes each
+item on `value` and its zero-based position on `index` in the same child event. An empty
 array produces zero child events. A non-array produces an error. A nested
 array remains a JSON value and can feed another **JSON Array Items** card.
 For `[10, null, {"sample": 20}]`, a downstream JSON serializer receives
@@ -94,12 +108,14 @@ Set `max_message_bytes` to bound each received Protobuf response and event.
 
 | Card | Output |
 | --- | --- |
-| **Lattice Field Path** | Events matching a configured Protobuf field path |
+| **Lattice Field Path** | An optional event containing a field whose Protobuf path matches the configured path |
 | **Lattice Field Event** | Event identifiers, field metadata, and the typed value or byte part |
 
-Connect the source's `event` output to a path card, then connect that card
-to the field event card. Related events carry message and parent IDs. Large
-strings and bytes are emitted as parts with offsets and a total length.
+Connect the source's `event` output to a path card, then connect the path
+result through **Each Present Value** to **Lattice Field Event**. This runs
+the accessor once per matching field. Related events carry message and
+parent IDs. Large strings and bytes are emitted as parts with offsets and
+a total length.
 The complete immutable Protobuf message is shared by related events. An
 unknown Protobuf field produces an abort event and a diagnostic.
 For floating-point fields, `real_bits` contains the original IEEE-754 bits.
@@ -156,8 +172,10 @@ Its occurrence path contains the enclosing repeats. A recurrence count
 omits the recurrence's own occurrence from the path. Fixed and
 field-counted repeats get their count from the layout or count field.
 
-**Assemble VMF payload** accepts a `layout`, the optional `fields` tuple
-from **Join**, and optional `field_array` and `controls` arrays. The payload
+**Assemble VMF payload** accepts a `layout` and up to three arrays. Connect
+`fields` to a **Build array** card with element type `optional<field>`.
+For `controls`, use element type `optional<vmf.control>`. Assembly skips
+None entries. A batch of plain fields can feed `field_array`. The payload
 is bound to that layout. Use **Rebind VMF Payload** to move its assignments
 to another layout explicitly.
 
@@ -171,7 +189,8 @@ Acknowledgment request flags require the originator and its
 `originator_dtg` in `[year, month, day, hour, minute, second]` order, with
 a two-digit year. A `response` carries a compliance code and the
 acknowledged time and is authored without a payload. The encoder's
-`report` output lists unused entries when any are present. Set
+`report` output lists unused entries and is an empty JSON array when every
+entry was used. Set
 `unused_fields` to `error` to reject them before emitting octets.
 
 **Decode VMF** accepts a complete PDU as octets, a layout, and a profile of
@@ -181,7 +200,7 @@ layout. **Decode VMF PDU** takes an explicit profile and `layout[]` and
 emits a native `vmf.pdu` for exactly one packet, including a header-only
 packet. **Select VMF Field** returns a native value by zero-based
 descriptor index, key, occurrence path, and expected type. An absent
-field produces no value. **VMF JSON Report** exposes envelope routing
+field produces None. **VMF JSON Report** exposes envelope routing
 and per-message fields for inspection. The
 [synthetic flow](../examples/synthetic.flow.json) shows a connected example.
 
@@ -191,8 +210,8 @@ and per-message fields for inspection. The
 header exposes the same procedural interface to C++. An ABI v5 shared module
 exports `sp_register_v5`. Pass a statically linked module's entry point to
 `sp_runtime_register_v5`. Both forms receive `sp_host_v5`. Check `abi_version`
-before reading the table, then use `add_type` for value types, `add_action`
-for synchronous actions, and `add_producer` for event producers. The host
+before reading the table. Use `add_type` for value types, `add_action` for
+synchronous actions, and `add_producer` for event producers. The host
 borrows immutable descriptors for the module's lifetime and discards the
 entire registration if it fails. The loader chooses the highest supported
 entry point. Earlier modules can register, but flows reject their unplanned
@@ -202,8 +221,8 @@ actions. The deferred built-in XML and TAK actions remain available.
 The runner lends inputs to `invoke` for the duration of the call. Copy data
 that must outlive the call. When `sp_emit` succeeds, the runner owns a
 reference to the immutable value. Release your own reference when you finish
-using it. Emit at most one value
-per output and return `SP_ERROR` if an emission is rejected. The emit
+using it. A successful action emits every required output exactly
+once. Return `SP_ERROR` if an emission is rejected. The emit
 callback and its context expire when `invoke` returns. `destroy` releases
 action state after use or after a partial preparation or open failure.
 Compiled flows keep modules loaded. Backing destructor leases keep their
@@ -211,6 +230,25 @@ module loaded until the final backing reference is released.
 [C11 runtime header](../include/stream_pipeline/runtime.h)
 
 ## Writing actions and producers
+
+A plug-in can declare concrete structural ports such as
+`tuple<u64,optional<text>>`, or share type parameters across ports. For
+example, an input `tuple<$A,$B>` can supply output types `$A` and `$B`.
+Each parameter must be inferable from an input binding. At compile time the
+framework resolves the signatures for that card, including nested members.
+Packing retains immutable members and unpacking can forward them. The pool
+plan accounts for the wrapper and the member storage that must stay live.
+In a memory planner, use `sp_plan_fresh_output` for a new wrapper and
+`sp_plan_forward_member` for each borrowed member that the wrapper retains.
+For example, `sp_plan_forward_member(0, "1", 1, "")` declares that the
+second member of output zero retains the whole of input one. Paths use
+zero-based member positions, with `"10"` identifying the first child of the
+second member. Include every possible source when forwarding a member.
+
+Construct a tuple with `sp_make_tuple_class` or an optional with
+`sp_make_optional_class`. Read members with `sp_get_item`. An output
+marked `SP_OPTIONAL` publishes `optional<T>` for its declared type `T`.
+Omit that output to publish None.
 
 Each callback runs synchronously on the caller's thread. Its execution time
 directly affects when other producers and the host's event loop can run.

@@ -1,3 +1,4 @@
+#include "composite.h"
 #include "project.h"
 
 #include <stdio.h>
@@ -90,9 +91,17 @@ const sp_record_field *sp_record_find_field(
 
 bool sp_project_port_type(const sp_project *project, const char *type)
 {
-	if (!type || strlen(type) > SP_TYPE_MAX_BYTES)
+	if (!type || strlen(type) > SP_TYPE_EXPRESSION_MAX_BYTES)
 		return false;
-	char item[SP_TYPE_MAX_BYTES + 1];
+	char item[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
+	size_t count = sp_composite_arity(type);
+	if (count) {
+		for (size_t i = 0; i < count; ++i)
+			if (!sp_composite_member(type, i, item, sizeof(item)) ||
+			    !sp_project_port_type(project, item))
+				return false;
+		return true;
+	}
 	if (sp_item_type(type, item, sizeof(item)))
 		return sp_project_port_type(project, item);
 	if (!strncmp(type, "record<", 7))
@@ -117,13 +126,21 @@ static void close_edges(bool *edges, size_t count)
 		}
 }
 
-static const sp_record *field_record(
-	const sp_project *project, const char *type)
+static void record_edges(const sp_project *project, const char *type,
+	bool *edges)
 {
-	char item[SP_TYPE_MAX_BYTES + 1];
-	if (sp_item_type(type, item, sizeof(item)))
-		return field_record(project, item);
-	return sp_project_record(project, type);
+	char item[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
+	if (sp_item_type(type, item, sizeof(item))) {
+		record_edges(project, item, edges);
+		return;
+	}
+	for (size_t i = 0; i < sp_composite_arity(type); ++i) {
+		if (sp_composite_member(type, i, item, sizeof(item)))
+			record_edges(project, item, edges);
+	}
+	const sp_record *record = sp_project_record(project, type);
+	if (record)
+		edges[record - project->records] = true;
 }
 
 static sp_status check_record_cycles(
@@ -137,13 +154,9 @@ static sp_status check_record_cycles(
 		return sp_fail(diag, "could not allocate record dependencies");
 	for (size_t i = 0; i < count; ++i) {
 		const sp_record *record = &project->records[i];
-		for (size_t j = 0; j < record->field_count; ++j) {
-			const sp_record *field =
-				field_record(project, record->fields[j].type);
-			if (field)
-				edges[i * count + (field - project->records)] =
-					true;
-		}
+		for (size_t j = 0; j < record->field_count; ++j)
+			record_edges(project, record->fields[j].type,
+			             edges + i * count);
 	}
 	close_edges(edges, count);
 	sp_status status = SP_OK;
@@ -275,7 +288,7 @@ static sp_status declare_inputs(const sp_project *project,
 		const char *name = sp_string(key);
 		const char *type = text(spec, "type");
 		sp_parameter *param = &pipeline->inputs[i];
-		char item[SP_TYPE_MAX_BYTES + 1];
+		char item[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
 		size_t length;
 		bool indexed = project->fixed_lists && name && decreases &&
 			!strcmp(name, decreases) &&
@@ -336,7 +349,7 @@ static sp_status declare_pipelines(
 		pipeline->decreases =
 			find_input(pipeline, sp_string(decreases));
 		if (decreases) {
-			char item[SP_TYPE_MAX_BYTES + 1];
+			char item[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
 			if (pipeline->decreases == SIZE_MAX)
 				return sp_fail(diag,
 					"pipeline %s has unknown decreasing "
@@ -460,13 +473,14 @@ static bool set_pattern(const sp_project *project, sp_clause *clause,
 			return false;
 		return properties(spec, tag_only, SP_COUNT(tag_only));
 	}
-	char item[SP_TYPE_MAX_BYTES + 1];
+	char item[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
 	size_t length;
 	if (sp_list_type(param->type, item, sizeof(item), &length)) {
 		if (!strcmp(tag, "empty")) {
 			pattern->tag = SP_MATCH_EMPTY;
 			if (length == SP_LIST_VARIABLE && !sp_list_name(
-				clause->variables[argument].type, item, 0))
+				clause->variables[argument].type, item, 0,
+				sizeof(clause->variables[argument].type)))
 				return false;
 			return properties(spec, tag_only, SP_COUNT(tag_only));
 		}
@@ -580,7 +594,7 @@ static match_domain domain(const sp_project *project, const sp_parameter *arg)
 			3};
 	if (!strcmp(arg->type, "bool"))
 		return {{SP_MATCH_TRUE, SP_MATCH_FALSE}, 2};
-	char item[SP_TYPE_MAX_BYTES + 1];
+	char item[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
 	size_t length;
 	if (sp_list_type(arg->type, item, sizeof(item), &length)) {
 		if (length < SP_LIST_TAIL)

@@ -162,10 +162,14 @@ static std::string flow_document(const lattice_benchmark_case &workload,
 	nodes += R"(},{"id":"identity","action":"lattice.field.path",
 		"settings":{"path":"entity.entity_id"},
 		"inputs":{"event":{"node":"lattice","output":"event"}}},
+		{"id":"match","action":"optional.each",
+		"inputs":{"value":{"node":"identity","output":"event"}}},
 		{"id":"field","action":"lattice.field.info",
-		"inputs":{"event":{"node":"identity","output":"event"}}},
+		"inputs":{"event":{"node":"match","output":"value"}}},
+		{"id":"part","action":"optional.each",
+		"inputs":{"value":{"node":"field","output":"part"}}},
 		{"id":"check","action":"benchmark.entity-id",
-		"inputs":{"value":{"node":"field","output":"part"}}})";
+		"inputs":{"value":{"node":"part","output":"value"}}})";
 	if (udp_port)
 		nodes += R"(,{"id":"udp","action":"udp.receive",
 			"settings":{"address":"127.0.0.1","port":)" +

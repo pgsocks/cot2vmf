@@ -37,15 +37,6 @@ static sp_status fallback(void *, uint64_t, const sp_value *const *in,
 	return SP_OK;
 }
 
-static sp_status join(void *, uint64_t, const sp_value *const *in, size_t count,
-	sp_emit emit, void *context, sp_diagnostic *)
-{
-	sp_value *value = sp_memory_has_class(0) ?
-		sp_internal_make_sequence_class("tuple", in, count, 0) :
-		sp_internal_make_sequence("tuple", in, count);
-	return sp_emit_owned(emit, context, 0, value);
-}
-
 static sp_status type_setting(void **state, sp_settings settings,
 	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
@@ -69,7 +60,7 @@ static sp_status type_setting(void **state, sp_settings settings,
 static sp_status array(void *state, uint64_t, const sp_value *const *in,
 	size_t count, sp_emit emit, void *context, sp_diagnostic *)
 {
-	char type[32];
+	char type[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
 	snprintf(type, sizeof(type), "%s[]", static_cast<const char *>(state));
 	sp_value *value = sp_memory_has_class(0) ?
 		sp_internal_make_sequence_class(type, in, count, 0) :
@@ -80,8 +71,9 @@ static sp_status array(void *state, uint64_t, const sp_value *const *in,
 static sp_status fixed_array(void *state, uint64_t, const sp_value *const *in,
 	size_t count, sp_emit emit, void *context, sp_diagnostic *diag)
 {
-	char type[SP_TYPE_MAX_BYTES + 1];
-	if (!sp_list_name(type, static_cast<const char *>(state), count))
+	char type[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
+	if (!sp_list_name(type, static_cast<const char *>(state), count,
+			sizeof(type)))
 		return sp_fail(diag, "list type exceeds size limit");
 	sp_value *value = sp_memory_has_class(0) ?
 		sp_internal_make_sequence_class(type, in, count, 0) :
@@ -470,11 +462,11 @@ const sp_allocation_class *sp_builtin_cast_class()
 static const sp_setting types[] = {{"type", "text", 1}};
 static const sp_port one[] = {{"value", "$type", 0}};
 static const sp_port any[] = {{"value", "any", 0}};
-static const sp_port branches[] = {{"true", "$type", 0}, {"false", "$type", 0}};
+static const sp_port branches[] = {
+	{"true", "$type", SP_OPTIONAL}, {"false", "$type", SP_OPTIONAL}};
+static const sp_port optional_one[] = {{"value", "$type", SP_OPTIONAL}};
 static const sp_port tested[] = {{"test", "bool", 0}, {"value", "$type", 0}};
 static const sp_port options[] = {{"item", "$type", SP_OPTIONAL | SP_INDEXED}};
-static const sp_port joined[] = {{"item", "any", SP_OPTIONAL | SP_INDEXED}};
-static const sp_port tuple[] = {{"values", "tuple", 0}};
 static const sp_port items[] = {{"item", "$type", SP_INDEXED}};
 static const sp_port arrays[] = {{"array", "$type[]", 0}};
 static const sp_port indexed[] = {{"array", "$type[]", 0}, {"index", "u64", 0}};
@@ -485,15 +477,13 @@ static const sp_action actions[] = {
 		nullptr, nullptr, constant, nullptr},
 	{"core.condition", "Condition", tested, 2, branches, 2, types, 1, 0,
 		nullptr, nullptr, condition, nullptr},
-	{"core.fallback", "Ordered fallback", options, 1, one, 1, types, 1, 0,
-		nullptr, nullptr, fallback, nullptr},
-	{"core.join", "Join", joined, 1, tuple, 1, nullptr, 0, 0, nullptr,
-		nullptr, join, nullptr},
+	{"core.fallback", "Ordered fallback", options, 1, optional_one, 1,
+		types, 1, 0, nullptr, nullptr, fallback, nullptr},
 	{"core.cast", "Checked cast", any, 1, one, 1, types, 1, 0, type_setting,
 		nullptr, cast, sp_deallocate},
 	{"array.make", "Build array", items, 1, arrays, 1, types, 1, 0,
 		type_setting, nullptr, array, sp_deallocate},
-	{"array.index", "Array index", indexed, 2, one, 1, types, 1, 0,
+	{"array.index", "Array index", indexed, 2, optional_one, 1, types, 1, 0,
 		nullptr, nullptr, index_item, nullptr},
 	{"array.length", "Array length", arrays, 1, lengths, 1, types, 1, 0,
 		nullptr, nullptr, length, nullptr}};

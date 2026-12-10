@@ -287,6 +287,7 @@ static sp_status array_items_v5(void *state, uint64_t, bool first,
 }
 
 static const sp_port json[] = {{"value", "json", 0}};
+static const sp_port selected[] = {{"value", "json", SP_OPTIONAL}};
 static const sp_port text[] = {{"text", "text", 0}};
 static const sp_port scalar[] = {{"value", "$type", 0}};
 static const sp_setting pointer[] = {{"pointer", "text", 1}};
@@ -301,7 +302,7 @@ static const sp_producer array_producer = {
 static const sp_action actions[] = {
 	{"json.parse", "Parse JSON", text, 1, json, 1, nullptr, 0, 0, nullptr,
 		nullptr, parse, nullptr},
-	{"json.select", "Select JSON", json, 1, json, 1, pointer, 1, 0,
+	{"json.select", "Select JSON", json, 1, selected, 1, pointer, 1, 0,
 		prepare_pointer, nullptr, select_value, sp_deallocate},
 	{"json.scalar", "Extract JSON Scalar", json, 1, scalar, 1,
 		scalar_type, 1, 0, prepare_scalar, nullptr, extract_scalar,
@@ -368,7 +369,7 @@ static const sp_setting serialization_settings[] = {{"max_bytes", "u64", 0}};
 static const sp_action actions_v5[] = {
 	{"json.parse", "Parse JSON", text, 1, json, 1, nullptr, 0, 0, nullptr,
 		nullptr, parse_v5, nullptr},
-	{"json.select", "Select JSON", json, 1, json, 1, pointer, 1, 0,
+	{"json.select", "Select JSON", json, 1, selected, 1, pointer, 1, 0,
 		prepare_pointer_v5, nullptr, select_value_v5, sp_deallocate},
 	{"json.scalar", "Extract JSON Scalar", json, 1, scalar, 1, scalar_type,
 		1, 0, prepare_scalar_v5, nullptr, extract_scalar_v5,

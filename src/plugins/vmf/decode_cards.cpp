@@ -636,7 +636,7 @@ static const sp_port decode_inputs[] = {
 	{"layouts", "layout[]", 0}, {"data", "octets", 0}};
 static const sp_port pdu[] = {{"pdu", "vmf.pdu", 0}};
 static const sp_port report_result[] = {{"value", "json", 0}};
-static const sp_port selected[] = {{"value", "$type", 0}};
+static const sp_port selected[] = {{"value", "$type", SP_OPTIONAL}};
 static const sp_setting profile[] = {{"profile", "text", 1},
 	{"max_working_bytes", "u64", 1}};
 static const sp_setting report_settings[] = {{"max_json_bytes", "u64", 1}};

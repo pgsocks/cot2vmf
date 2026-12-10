@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "composite.h"
 #include "memory.h"
 
 #include <dlfcn.h>
@@ -8,7 +9,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-enum representation {
+enum representation : unsigned char {
 	BOOLEAN,
 	SIGNED,
 	UNSIGNED,
@@ -41,8 +42,13 @@ static sp_backing_lease *deferred_backing_leases;
 
 struct alignas(max_align_t) sp_value {
 	mutable size_t references;
-	char type[SP_TYPE_MAX_BYTES + 1];
+	union {
+		char atom[SP_TYPE_MAX_BYTES + 1];
+		const char *signature;
+	};
 	representation form;
+	bool interned;
+	bool tail_label;
 	unsigned depth;
 	union {
 		bool boolean;
@@ -311,8 +317,6 @@ bool sp_list_type(const char *type, char *item, size_t capacity,
 		if (next != type + size - 1)
 			return false;
 	}
-	if (size > SP_TYPE_MAX_BYTES && count != SP_LIST_TAIL)
-		return false;
 	memcpy(item, type, bracket - type);
 	item[bracket - type] = 0;
 	*length = count;
@@ -338,7 +342,8 @@ bool sp_list_name(char *out, const char *item, size_t length, size_t capacity)
 
 bool sp_type_name(const char *type)
 {
-	if (!type || strlen(type) > SP_TYPE_MAX_BYTES)
+	if (!type || strlen(type) > SP_TYPE_MAX_BYTES ||
+	    !strcmp(type, "tuple") || !strcmp(type, "optional"))
 		return false;
 	bool start = true;
 	for (const char *p = type; *p; ++p) {
@@ -361,7 +366,7 @@ bool sp_type_name(const char *type)
 bool sp_core_type(const char *type)
 {
 	static const char *const names[] = {"bool", "i64", "u64", "f64", "text",
-		"octets", "bits", "tuple"};
+		"octets", "bits"};
 	if (!type)
 		return false;
 	for (const char *name : names)
@@ -370,34 +375,31 @@ bool sp_core_type(const char *type)
 	return false;
 }
 
-bool sp_type(const char *type)
-{
-	if (!type || strlen(type) > SP_TYPE_MAX_BYTES || !strcmp(type, "any"))
-		return false;
-	size_t length = strlen(type);
-	if (length > 8 && !strncmp(type, "record<", 7) &&
-		type[length - 1] == '>')
-		return true; /* The project compiler resolves declared names. */
-	char item[SP_TYPE_MAX_BYTES + 1];
-	size_t count;
-	return sp_type_name(type) ||
-		(sp_list_type(type, item, sizeof(item), &count) &&
-			(count < SP_LIST_TAIL || count == SP_LIST_DYNAMIC) &&
-			sp_type(item));
-}
-
-bool sp_fixed_type(const char *type)
-{
-	char item[SP_TYPE_MAX_BYTES + 1];
-	size_t count;
-	if (sp_list_type(type, item, sizeof(item), &count))
-		return count < SP_LIST_TAIL && sp_fixed_type(item);
-	return sp_type(type);
-}
-
 bool sp_matches(const char *type, const char *actual)
 {
 	return actual && (!strcmp(type, "any") || !strcmp(type, actual));
+}
+
+static sp_value *initialize_value(sp_value *value, const char *type,
+	representation form)
+{
+	if (!value)
+		return nullptr;
+	value->tail_label = false;
+	value->interned = strlen(type) >= sizeof(value->atom);
+	if (value->interned) {
+		value->signature = sp_type_intern(type);
+		if (!value->signature) {
+			sp_deallocate(value);
+			return nullptr;
+		}
+	} else {
+		strcpy(value->atom, type);
+	}
+	value->references = 1;
+	value->form = form;
+	value->depth = 0;
+	return value;
 }
 
 static sp_value *allocate(const char *type, representation form, size_t extra)
@@ -406,13 +408,7 @@ static sp_value *allocate(const char *type, representation form, size_t extra)
 		return nullptr;
 	auto *value = static_cast<sp_value *>(
 		sp_allocate(sizeof(sp_value) + extra));
-	if (!value)
-		return nullptr;
-	value->references = 1;
-	strcpy(value->type, type);
-	value->form = form;
-	value->depth = 0;
-	return value;
+	return initialize_value(value, type, form);
 }
 
 static sp_value *allocate_class(const char *type, representation form,
@@ -423,13 +419,7 @@ static sp_value *allocate_class(const char *type, representation form,
 		return nullptr;
 	auto *value =
 	        static_cast<sp_value *>(sp_allocate_class(class_index, size));
-	if (!value)
-		return nullptr;
-	value->references = 1;
-	strcpy(value->type, type);
-	value->form = form;
-	value->depth = 0;
-	return value;
+	return initialize_value(value, type, form);
 }
 
 static bool has_form(const sp_value *value, representation form)
@@ -470,12 +460,18 @@ void sp_value_release(const sp_value *value)
 			sp_memory_buffer_release(&builder->region);
 		}
 	}
+	if (value->interned)
+		sp_type_release(value->signature);
 	sp_deallocate(const_cast<sp_value *>(value));
 }
 
 const char *sp_value_type(const sp_value *value)
 {
-	return value ? value->type : nullptr;
+	if (!value)
+		return nullptr;
+	if (value->tail_label)
+		return reinterpret_cast<const char *>(value + 1);
+	return value->interned ? value->signature : value->atom;
 }
 
 sp_value *sp_make_bool(bool number)
@@ -686,7 +682,7 @@ sp_status sp_buffer_commit(sp_buffer_builder *builder, size_t used,
 		return sp_fail(diag, "invalid buffer commit");
 	utf8_state state = builder->utf8;
 	const uint8_t *start = builder->region.data + builder->region.size;
-	if (!strcmp(buffer_value(builder)->type, "text") &&
+	if (!strcmp(sp_value_type(buffer_value(builder)), "text") &&
 		!utf8_feed(&state, start, used))
 		return sp_fail(diag, "invalid UTF-8 in buffered text");
 	builder->utf8 = state;
@@ -771,7 +767,8 @@ sp_value *sp_buffer_copy_bytes(const char *type, const void *data, size_t size,
 sp_value *sp_buffer_cast_class(const sp_value *input, const char *type,
 	size_t class_index, sp_diagnostic *diag)
 {
-	if (!input || !buffer_type(input->type) || !buffer_type(type) ||
+	if (!input || !buffer_type(sp_value_type(input)) ||
+	    !buffer_type(type) ||
 		!sp_memory_buffer_enabled()) {
 		sp_fail(diag, "invalid buffered byte cast");
 		return nullptr;
@@ -780,7 +777,7 @@ sp_value *sp_buffer_cast_class(const sp_value *input, const char *type,
 	if (!sp_value_is_buffered(input) || !sp_memory_owns_current(input))
 		return sp_buffer_copy_bytes(type, bytes.data, bytes.size,
 			class_index, diag);
-	if (!strcmp(type, "text") && strcmp(input->type, type) &&
+	if (!strcmp(type, "text") && strcmp(sp_value_type(input), type) &&
 		!utf8_valid(bytes.data, bytes.size)) {
 		sp_fail(diag, "invalid UTF-8 in buffered text");
 		return nullptr;
@@ -923,18 +920,32 @@ static sp_value *make_sequence(const char *type, const sp_value *const *items,
 	if (!sp_type(type) || (!items && count) ||
 		count > (SIZE_MAX - sizeof(sp_value)) / sizeof(*items))
 		return nullptr;
-	bool tuple = !strcmp(type, "tuple");
-	char item[32];
-	size_t length;
-	if (!tuple && (!sp_list_type(type, item, sizeof(item), &length) ||
-		(length != SP_LIST_DYNAMIC && length != count)))
+	sp_type_part parts[3];
+	size_t arity = 0;
+	bool composite = sp_composite_parts(type, parts, &arity);
+	char element[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
+	size_t length = 0;
+	if (composite) {
+		if (arity == 1 ? count > 1 : count != arity)
+			return nullptr;
+	} else if (!sp_list_type(type, element, sizeof(element), &length) ||
+		   (length != SP_LIST_DYNAMIC && length != count)) {
 		return nullptr;
+	}
 	unsigned depth = 1;
 	for (size_t i = 0; i < count; ++i) {
 		const sp_value *member = items[i];
-		if (!tuple && (!member || strcmp(member->type, item)))
+		const char *actual = sp_value_type(member);
+		if (!actual)
 			return nullptr;
-		if (member && member->depth >= depth)
+		if (composite) {
+			if (strlen(actual) != parts[i].size ||
+			    memcmp(actual, parts[i].data, parts[i].size))
+				return nullptr;
+		} else if (strcmp(actual, element)) {
+			return nullptr;
+		}
+		if (member->depth >= depth)
 			depth = member->depth + 1;
 	}
 	if (depth > SP_VALUE_MAX_DEPTH)
@@ -965,12 +976,66 @@ sp_value *sp_internal_make_sequence_class(const char *type,
 	return make_sequence(type, items, count, true, class_index);
 }
 
+size_t sp_composite_allocation_size(const char *type)
+{
+	size_t arity = sp_composite_arity(type);
+	return arity && sp_type(type) ?
+		sp_value_allocation_size(arity * sizeof(sp_value *)) : 0;
+}
+
+static sp_value *compose(const char *type, const sp_value *const *items,
+	size_t count, bool optional, bool fixed, size_t index)
+{
+	size_t arity = sp_composite_arity(type);
+	if (!arity || (arity == 1) != optional || count > arity ||
+		(!items && count))
+		return nullptr;
+	if (sp_memory_has_current()) {
+		for (size_t i = 0; i < count; ++i)
+			if (!items[i] || !sp_memory_owns_current(items[i]))
+				return nullptr;
+	}
+	return make_sequence(type, items, count, fixed, index);
+}
+
+sp_value *sp_make_tuple(const char *type, const sp_value *const *items,
+	size_t count)
+{
+	return compose(type, items, count, false, false, 0);
+}
+
+sp_value *sp_make_tuple_class(const char *type, const sp_value *const *items,
+	size_t count, size_t class_index)
+{
+	return compose(type, items, count, false, true, class_index);
+}
+
+sp_value *sp_make_optional(const char *type, const sp_value *item)
+{
+	return compose(type, &item, item ? 1 : 0, true, false, 0);
+}
+
+sp_value *sp_make_optional_class(const char *type, const sp_value *item,
+	size_t class_index)
+{
+	return compose(type, &item, item ? 1 : 0, true, true, class_index);
+}
+
 static sp_value *copy_value(const sp_value *value);
+
+static bool list_count_matches(const char *type, size_t count)
+{
+	char element[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
+	size_t length;
+	return sp_list_type(type, element, sizeof(element), &length) &&
+	       (length == SP_LIST_DYNAMIC || length == count);
+}
 
 sp_value *sp_make_sequence(
 	const char *type, const sp_value *const *items, size_t count)
 {
-	if ((!items && count) || count > SIZE_MAX / sizeof(sp_value *))
+	if (!list_count_matches(type, count) || (!items && count) ||
+	    count > SIZE_MAX / sizeof(sp_value *))
 		return nullptr;
 	sp_memory_pool *previous = sp_memory_use(nullptr);
 	auto **copies = static_cast<sp_value **>(
@@ -1025,7 +1090,7 @@ static sp_value *copy_value(const sp_value *value)
 		return sp_make_f64(value->as.real);
 	case BUFFERED_BYTES: {
 		sp_span bytes = sp_get_span(value);
-		return !strcmp(value->type, "text") ?
+		return !strcmp(sp_value_type(value), "text") ?
 			sp_make_text(reinterpret_cast<const char *>(bytes.data),
 				bytes.size) : sp_make_octets(bytes.data, bytes.size);
 	}
@@ -1037,7 +1102,7 @@ static sp_value *copy_value(const sp_value *value)
 	case BITS:
 		return sp_make_bits(value + 1, value->as.bytes.bits);
 	case INLINE_OBJECT: {
-		sp_value *copy = allocate(value->type, INLINE_OBJECT,
+		sp_value *copy = allocate(sp_value_type(value), INLINE_OBJECT,
 			value->as.bytes.size);
 		if (copy) {
 			copy->as.bytes.size = value->as.bytes.size;
@@ -1053,7 +1118,7 @@ static sp_value *copy_value(const sp_value *value)
 		void *data = value->as.object.copy(value->as.object.data);
 		if (!data)
 			return nullptr;
-		sp_value *copy = make_object(value->type, data,
+		sp_value *copy = make_object(sp_value_type(value), data,
 			value->as.object.destroy, value->as.object.copy);
 		if (!copy)
 			value->as.object.destroy(data);
@@ -1077,7 +1142,8 @@ static sp_value *copy_value(const sp_value *value)
 			break;
 		}
 	}
-	sp_value *copy = success ? sp_internal_make_sequence(value->type,
+	sp_value *copy = success ? sp_internal_make_sequence(
+		sp_value_type(value),
 		const_cast<const sp_value *const *>(items), count) : nullptr;
 	for (size_t i = 0; i < count; ++i)
 		sp_value_release(items[i]);
@@ -1147,7 +1213,7 @@ static sp_value *copy_value_class(const sp_value *value, size_t sequence_class,
 		return sp_make_f64_class(value->as.real, value_class);
 	case BUFFERED_BYTES: {
 		sp_span bytes = sp_get_span(value);
-		return !strcmp(value->type, "text") ?
+		return !strcmp(sp_value_type(value), "text") ?
 			sp_make_text_class(
 				reinterpret_cast<const char *>(bytes.data),
 				bytes.size, value_class) :
@@ -1164,7 +1230,8 @@ static sp_value *copy_value_class(const sp_value *value, size_t sequence_class,
 		return sp_make_bits_class(value + 1, value->as.bytes.bits,
 			value_class);
 	case INLINE_OBJECT: {
-		sp_value *copy = allocate_class(value->type, INLINE_OBJECT,
+		sp_value *copy = allocate_class(sp_value_type(value),
+			INLINE_OBJECT,
 			value->as.bytes.size, value_class);
 		if (copy) {
 			copy->as.bytes.size = value->as.bytes.size;
@@ -1175,7 +1242,7 @@ static sp_value *copy_value_class(const sp_value *value, size_t sequence_class,
 	case SEQUENCE: {
 		if (depth >= SP_VALUE_MAX_DEPTH)
 			return nullptr;
-		return copy_sequence_class(value->type, nullptr, value,
+		return copy_sequence_class(sp_value_type(value), nullptr, value,
 			sp_get_count(value), sequence_class, value_class,
 			scratch_class, depth + 1);
 	}
@@ -1190,6 +1257,8 @@ sp_value *sp_make_sequence_class_copy(const char *type,
 	const sp_value *const *items, size_t count, size_t sequence_class,
 	size_t value_class, size_t scratch_class)
 {
+	if (!list_count_matches(type, count))
+		return nullptr;
 	return copy_sequence_class(type, items, nullptr, count, sequence_class,
 		value_class, scratch_class, 1);
 }
@@ -1219,7 +1288,7 @@ const sp_value *sp_value_copy_to_current_pool(const sp_value *value)
 	} else {
 		sp_backing_retain(backing);
 	}
-	sp_value *copy = allocate(value->type, BACKED_OBJECT,
+	sp_value *copy = allocate(sp_value_type(value), BACKED_OBJECT,
 		value->as.backed.size);
 	if (copy) {
 		copy->as.backed = {value->as.backed.size, backing};
@@ -1245,11 +1314,12 @@ bool sp_literal_memory_required(const sp_value *value, size_t *total)
 		return false;
 	if (!value)
 		return true;
-	if (!strcmp(value->type, "field") || !strcmp(value->type, "payload"))
+	const char *type = sp_value_type(value);
+	if (!strcmp(type, "field") || !strcmp(type, "payload"))
 		return literal_handlers.memory &&
 		       literal_handlers.memory(value, total);
 	if (value->form == OBJECT)
-		return !strcmp(value->type, "xml"); /* Deferred legacy XML. */
+		return !strcmp(type, "xml"); /* Deferred legacy XML. */
 	size_t extra = 0;
 	if (value->form == TEXT || value->form == OCTETS ||
 	    value->form == BITS || value->form == BUFFERED_BYTES) {
@@ -1285,11 +1355,12 @@ sp_value *sp_literal_copy_to_current_pool(const sp_value *value)
 {
 	if (!value || !sp_memory_has_current())
 		return nullptr;
-	if (!strcmp(value->type, "field") || !strcmp(value->type, "payload"))
+	const char *type = sp_value_type(value);
+	if (!strcmp(type, "field") || !strcmp(type, "payload"))
 		return literal_handlers.copy ? literal_handlers.copy(value)
 		                             : nullptr;
 	if (value->form == OBJECT)
-		return !strcmp(value->type, "xml")
+		return !strcmp(type, "xml")
 		               ? const_cast<sp_value *>(
 		                         sp_internal_value_retain(value))
 		               : nullptr;
@@ -1309,7 +1380,7 @@ sp_value *sp_literal_copy_to_current_pool(const sp_value *value)
 		if (item && !(items[i] = sp_literal_copy_to_current_pool(item)))
 			valid = false;
 	}
-	sp_value *copy = valid ? sp_internal_make_sequence(value->type,
+	sp_value *copy = valid ? sp_internal_make_sequence(sp_value_type(value),
 		const_cast<const sp_value *const *>(items), count) : nullptr;
 	for (size_t i = 0; i < count; ++i)
 		sp_value_release(items[i]);
@@ -1319,18 +1390,28 @@ sp_value *sp_literal_copy_to_current_pool(const sp_value *value)
 
 sp_value *sp_array_tail_class(const sp_value *value, size_t class_index)
 {
-	if (!sp_get_count(value) || !strcmp(value->type, "tuple"))
+	if (!sp_get_count(value))
 		return nullptr;
-	char item[SP_TYPE_MAX_BYTES + 1];
-	char type[SP_TYPE_MAX_BYTES + 1];
+	char item[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
+	char type[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
 	size_t count;
-	if (!sp_list_type(value->type, item, sizeof(item), &count) ||
+	if (!sp_list_type(sp_value_type(value), item, sizeof(item), &count) ||
 		!sp_list_name(type, item,
-			count == SP_LIST_DYNAMIC ? count : count - 1))
+			count == SP_LIST_DYNAMIC ? count : count - 1,
+			sizeof(type)))
 		return nullptr;
-	sp_value *tail = allocate_class(type, SEQUENCE, 0, class_index);
+	/* A recursively shrinking length can create a spelling that no graph
+	 * port mentions. Keep that spelling in the tail's own reserved slot. */
+	size_t length = strlen(type);
+	bool extended = length > SP_TYPE_MAX_BYTES;
+	sp_value *tail = allocate_class(extended ? "" : type, SEQUENCE,
+		extended ? length + 1 : 0, class_index);
 	if (!tail)
 		return nullptr;
+	if (extended) {
+		memcpy(tail + 1, type, length + 1);
+		tail->tail_label = true;
+	}
 	const sp_value *base =
 		value->as.sequence.base ? value->as.sequence.base : value;
 	tail->as.sequence = {value->as.sequence.count - 1,
@@ -1342,7 +1423,7 @@ sp_value *sp_array_tail_class(const sp_value *value, size_t class_index)
 static sp_value *make_object(const char *type, void *data, sp_destroy destroy,
 	void *(*copy)(const void *data))
 {
-	if (!type || strlen(type) >= sizeof(sp_value::type) || !data ||
+	if (!type || strlen(type) >= sizeof(sp_value::atom) || !data ||
 		!destroy)
 		return nullptr;
 	sp_value *value = allocate(type, OBJECT, 0);
@@ -1455,7 +1536,8 @@ sp_backing *sp_unsafe_get_backing_handle(const sp_value *value,
 	const char *type)
 {
 	return has_form(value, BACKED_OBJECT) && type &&
-		!strcmp(value->type, type) ? value->as.backed.backing : nullptr;
+		!strcmp(sp_value_type(value), type) ?
+		value->as.backed.backing : nullptr;
 }
 
 sp_value *sp_make_copyable_object(const sp_type_descriptor *type, void *data,
@@ -1476,7 +1558,7 @@ sp_value *sp_make_builtin_object(
 sp_value *sp_make_builtin_object_class(
 	const char *type, void *data, sp_destroy destroy, size_t class_index)
 {
-	if (!type || strlen(type) >= sizeof(sp_value::type) || !data ||
+	if (!type || strlen(type) >= sizeof(sp_value::atom) || !data ||
 	    !destroy)
 		return nullptr;
 	sp_value *value = allocate_class(type, OBJECT, 0, class_index);
@@ -1489,9 +1571,10 @@ const void *sp_get_object(const sp_value *value, const char *type)
 {
 	if (value && (value->form == INLINE_OBJECT ||
 		value->form == BACKED_OBJECT) && type &&
-		!strcmp(value->type, type))
+		!strcmp(sp_value_type(value), type))
 		return value + 1;
-	return has_form(value, OBJECT) && type && !strcmp(value->type, type)
+	return has_form(value, OBJECT) && type &&
+	       !strcmp(sp_value_type(value), type)
 		       ? value->as.object.data
 		       : nullptr;
 }

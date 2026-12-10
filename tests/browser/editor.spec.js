@@ -205,16 +205,20 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		const numberPath = await add("Select XPath");
 		await setting("expression", "/event/detail/sample/@code");
 		await connect("xml", valid, "xml");
+		const resolved = await add("Optional Default");
+		await connect("value", numberPath, "text");
+		await choose("fallback binding", "literal");
+		await config.getByLabel("fallback literal", {exact: true}).fill("0");
 		const cast = await add("Checked cast");
 		await choose("type", "u64");
-		await connect("value", numberPath, "text");
+		await connect("value", resolved, "value");
 		await expect(cardTile(numberPath)).toContainText("Select XPath");
 		await cardTile(numberPath).click();
 		const name = config.getByLabel("Card name", {exact: true});
 		await name.fill("Extract code");
 		await name.press("Tab");
 		await expect(cardTile(numberPath)).toContainText("Extract code");
-		await cardTile(cast).click();
+		await cardTile(resolved).click();
 		const binding = config.getByLabel("value binding", {exact: true});
 		await expect(binding).toHaveValue(JSON.stringify(ref(numberPath, "text")));
 		await expect(binding.locator("option:checked")).toContainText("Extract code");
@@ -249,7 +253,9 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 			await choose("value binding", "literal");
 			await setting("value literal", JSON.stringify({hex, count: 5}));
 		}
-		const join = await add("Join");
+		const join = await add("Build array");
+		await config.getByLabel("type expression", {exact: true}).fill("optional<field>");
+		await config.getByRole("button", {name: "Apply type expression"}).click();
 		await config.getByRole("button", {name: "Add item input"}).click();
 		await connect("item.0", field, "field");
 		await config.getByRole("button", {name: "Add item input"}).click();
@@ -264,13 +270,14 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await choose("value binding", "literal");
 		await setting("value literal", 2);
 		const controls = await add("Build array");
-		await choose("type", "vmf.control");
+		await config.getByLabel("type expression", {exact: true}).fill("optional<vmf.control>");
+		await config.getByRole("button", {name: "Apply type expression"}).click();
 		await config.getByRole("button", {name: "Add item input"}).click();
 		await connect("item.0", count, "control");
 		const payload = await add("Assemble VMF payload");
 		await setting("max_working_bytes", 65536);
 		await connect("layout", layout, "layout");
-		await connect("fields", join, "values");
+		await connect("fields", join, "array");
 		await connect("controls", controls, "array");
 		const header = await add("VMF Header");
 		await choose("precedence", "priority");
@@ -345,7 +352,7 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		expect(saved.nodes.find(card => card.id === numberPath)).toMatchObject({
 			action: "xml.xpath", label: "Extract code", inputs: {xml: ref(valid, "xml")},
 		});
-		expect(saved.nodes.find(card => card.id === cast).inputs.value).toEqual(ref(numberPath, "text"));
+		expect(saved.nodes.find(card => card.id === resolved).inputs.value).toEqual(ref(numberPath, "text"));
 		const download = page.waitForEvent("download");
 		await page.getByRole("button", {name: "Export JSON", exact: true}).click();
 		const exported = path.join(dir, "exported.json");
@@ -378,7 +385,7 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		const gui = await guiDatagrams;
 		await log.getByRole("button", {name: "Show event log"}).click();
 		await expect(log.getByRole("columnheader", {name: "Event"})).toBeVisible();
-		await expect(page.locator("#outcomes").getByText("absent", {exact: true}).first()).toBeVisible();
+		await expect(page.locator("#outcomes").getByText("ok", {exact: true}).first()).toBeVisible();
 		const savedOutcome = page.getByRole("cell", {name: `Extract code (${numberPath})`, exact: true});
 		await expect(savedOutcome).toBeVisible();
 		await page.getByRole("button", {name: "Stop flow", exact: true}).click();
@@ -648,6 +655,79 @@ test("stream JSON array items through the saved event queue", async ({page}) => 
 	}
 });
 
+test("wire nested tuple cards and require all members before saving", async ({page}) => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-tuples-"));
+	const file = path.join(dir, "flow.json");
+	await fs.writeFile(file, JSON.stringify({format: "stream-pipeline/3",
+		records: {}, pipelines: {}, entry: {name: "main", nodes: [
+			{id: "input", action: "file.read", settings: {path: file, max_bytes: 8192}},
+			{id: "other", action: "file.read", settings: {path: file, max_bytes: 8192}},
+			{id: "child", action: "optional.each", inputs: {value: ref("input", "data")}},
+			{id: "batch", action: "vmf.fields.u64", settings: {key: "sample", max_items: 2},
+				inputs: {values: {type: "u64[2]", value: [1, 2]},
+					occurrences: {type: "u64[1][2]", value: [[0], [1]]}}},
+			{id: "packed", action: "tuple.pack2", inputs: {
+				first: ref("batch", "fields"), second: {type: "bool", value: true}}},
+			{id: "split", action: "tuple.unpack2", inputs: {tuple: ref("packed", "tuple")}},
+		]}}));
+	const port = await freeHttp();
+	const service = spawn(path.resolve(runner), ["serve", file, "--port", String(port)], {stdio: "ignore"});
+	try {
+		const url = `http://${host}:${port}`;
+		await waitHttp(url, service);
+		await page.goto(url);
+		const click = name => page.getByRole("button", {name, exact: true}).click();
+		const config = page.getByRole("complementary", {name: "Card configuration"});
+		const choose = (name, value) => config.getByLabel(name, {exact: true}).selectOption(value);
+		const connect = (port, id, output) => choose(port + " binding", JSON.stringify(ref(id, output)));
+		await expect(page.getByRole("button", {name: "Configure split", exact: true})).toContainText("first · field[2]");
+		await click("Pack Tuple (2)");
+		await connect("first", "input", "data");
+		const options = config.getByLabel("second binding", {exact: true}).locator("option");
+		await expect(options.filter({hasText: "input → data"})).toHaveCount(1);
+		await expect(options.filter({hasText: "other → data"})).toHaveCount(0);
+		await expect(options.filter({hasText: "child → value"})).toHaveCount(0);
+		await click("Validate");
+		await expect(page.getByRole("status")).toContainText("second");
+		await choose("second binding", "literal");
+		await choose("second literal type", "u64");
+		await config.getByLabel("second literal", {exact: true}).fill("42");
+		await click("Pack Tuple (3)");
+		await connect("first", "pack2-1", "tuple");
+		await choose("second binding", "literal");
+		await choose("second literal type", "bool");
+		await choose("third binding", "literal");
+		await config.getByLabel("third literal type expression", {exact: true}).fill("optional<text>");
+		await click("Apply third literal type expression");
+		await expect(config.getByLabel("third literal", {exact: true})).toHaveValue(/"none"/);
+		const shape = "tuple<tuple<octets,u64>,bool,optional<text>>";
+		await expect(page.getByRole("button", {name: "Configure pack3-1"})).toContainText(shape);
+		await click("Unpack Tuple (3)");
+		await connect("tuple", "pack3-1", "tuple");
+		await click("Unpack Tuple (2)");
+		await connect("tuple", "unpack3-1", "first");
+		await expect(page.getByRole("button", {name: "Configure unpack2-1"})).toContainText("second · u64");
+		await click("Save flow");
+		await expect(page.getByRole("status")).toHaveText("Flow saved");
+		await page.reload();
+		await expect(page.getByRole("button", {name: "Configure pack3-1"})).toContainText(shape);
+		await run(runner, ["run", file], {timeout: 7000});
+
+		const invalid = JSON.parse(await fs.readFile(file, "utf8"));
+		invalid.entry.nodes.find(node => node.id === "pack2-1").inputs.second = ref("other", "data");
+		await page.locator("#file").setInputFiles({name: "invalid.json", mimeType: "application/json",
+			buffer: Buffer.from(JSON.stringify(invalid))});
+		await click("Configure pack2-1");
+		await expect(config.getByLabel("second binding", {exact: true}).locator("option:checked"))
+			.toContainText("Incompatible binding · other → data");
+		await click("Validate");
+		await expect(page.getByRole("status")).toContainText("unavailable");
+	} finally {
+		await stop(service);
+		await fs.rm(dir, {recursive: true, force: true});
+	}
+});
+
 test("wire VMF field cards on the board and reopen their mappings",
 	async ({page}, testInfo) => {
 		await page.setViewportSize({width: 1760, height: 1300});
@@ -878,8 +958,8 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		await click("Add pipeline");
 		await fill("New parameter name", "items");
 		await click("Add parameter");
-		await fill("items type list shape", "u64[N]");
-		await click("Apply items type list type");
+		await fill("items type expression", "u64[N]");
+		await click("Apply items type expression");
 		await fill("New parameter name", "current");
 		await click("Add parameter");
 		await choose("Decreasing parameter", "items");
@@ -908,9 +988,13 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		await fill("expression", "/event/detail/sample/@code");
 		await variable("xml", "xml");
 		await shot("01-xpath-extraction");
+		const resolved = await add("Optional Default");
+		await connect("value", xpath, "text");
+		await choose("fallback binding", "literal");
+		await config.getByLabel("fallback literal", {exact: true}).fill("0");
 		const cast = await add("Checked cast");
 		await choose("type", "u64");
-		await connect("value", xpath, "text");
+		await connect("value", resolved, "value");
 		const record = await add("Make Record");
 		await connect("code", cast, "value");
 		await click("Clause 1");
@@ -947,7 +1031,9 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		const field = await add("Unsigned Integer Field");
 		await fill("key", "code");
 		await connect("value", last, "value");
-		const join = await add("Join");
+		const join = await add("Build array");
+		await config.getByLabel("type expression", {exact: true}).fill("optional<field>");
+		await config.getByRole("button", {name: "Apply type expression"}).click();
 		await click("Add item input");
 		await connect("item.0", field, "field");
 		const layout = await add("VMF Layout");
@@ -960,7 +1046,7 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		const payload = await add("Assemble VMF payload");
 		await fill("max_working_bytes", 65536);
 		await connect("layout", layout, "layout");
-		await connect("fields", join, "values");
+		await connect("fields", join, "array");
 		const encoders = {};
 		for (const [revision, socket] of [["C", sinkC], ["D", sinkD]]) {
 			const encoded = encoders[revision] = await add("Encode VMF " + revision);

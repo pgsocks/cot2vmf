@@ -4,7 +4,7 @@ set(runtime_install_dir "${CMAKE_INSTALL_LIBDIR}/stream-pipeline")
 set(package_install_dir "${CMAKE_INSTALL_LIBDIR}/cmake/StreamPipeline")
 
 # All modules use the same implementation for the ABI's opaque value handles.
-add_library(sp_values SHARED native_value.cpp value.cpp memory.cpp
+add_library(sp_values SHARED native_value.cpp composite.cpp value.cpp memory.cpp
 	plugins/json/json_value.cpp)
 target_include_directories(sp_values PUBLIC
 	"$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
@@ -22,7 +22,7 @@ add_subdirectory(plugins/vmf)
 add_subdirectory(plugins/lattice_events)
 
 add_library(sp_runner STATIC config_value.cpp graph.cpp project.cpp record.cpp
-	registry.cpp builtin.cpp)
+	registry.cpp builtin.cpp tuple_cards.cpp)
 target_link_libraries(sp_runner PUBLIC sp_plugin_support PRIVATE
 	stream_io_static stream_xml_static stream_tak_static
 	stream_json_static stream_json_values stream_vmf_static

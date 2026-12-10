@@ -3,6 +3,14 @@
 
 #include <stream_pipeline/plugin.h>
 
+struct sp_member_forward {
+	sp_member_forward *next;
+	size_t output;
+	size_t input;
+	const char *output_path;
+	const char *input_path;
+};
+
 struct sp_class_lifetimes {
 	uint64_t borrowed_inputs;
 	uint32_t scratch_classes;
@@ -18,6 +26,9 @@ struct sp_buffer_plan {
 	uint64_t inputs;
 	uint64_t outputs;
 	sp_class_lifetimes lifetimes;
+	const char *const *input_types;
+	const char *const *output_types;
+	sp_member_forward *forwards;
 	bool invalid;
 };
 

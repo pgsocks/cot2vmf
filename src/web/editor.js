@@ -17,7 +17,7 @@ const button = (label, fn, name) => {
 const identifierPattern = "[A-Za-z_][A-Za-z0-9_\\-]*";
 const primitiveTypes = ["bool", "i64", "u64", "f64", "text", "octets", "bits"];
 const moduleTypes = new Map();
-const literalTypes = () => [...primitiveTypes, "tuple", ...[...moduleTypes]
+const literalTypes = () => [...primitiveTypes, ...[...moduleTypes]
 	.filter(([, form]) => form !== "none").map(([name]) => name)];
 const integerBounds = {
 	i64: [-(1n << 63n), (1n << 63n) - 1n],
@@ -28,7 +28,7 @@ const numericType = type => type === "f64" || Object.hasOwn(integerBounds, type)
 const groups = {core: "Logic", array: "Arrays", file: "Files", udp: "UDP",
 	multicast: "Multicast", tak: "TAK", cot: "CoT", xml: "XML", json: "JSON",
 	vmf: "VMF", "vmf.field": "VMF Fields", "vmf.fields": "VMF Field Batches",
-	call: "Pipelines", record: "Records"};
+	call: "Pipelines", record: "Records", tuple: "Tuples", optional: "Optionals"};
 const actions = new Map();
 const cards = new Map();
 const mappingAnchors = new Map();
@@ -55,29 +55,99 @@ const pretty = value => JSON.stringify(value, null, 2);
 const exactLists = () => flow.format === "stream-pipeline/3";
 const isProject = () => exactLists() || flow.format === "stream-pipeline/2";
 const listParts = type => /^(.*)\[(0|[1-9][0-9]*|N(?:-1)?)?\]$/.exec(type);
-function concrete(type, card) {
-	if (!type.startsWith("$type")) return type;
-	const item = card?.settings?.type || "?";
-	const suffix = type.slice(5);
-	if (exactLists() && card?.action === "array.make" && suffix === "[]")
-		return `${item}[${ports(card).filter(port => port.family).length}]`;
-	return item + suffix;
+function composite(type) {
+	const match = /^(optional|tuple)<(.+)>$/.exec(type);
+	if (!match) return undefined;
+	const parts = [];
+	let depth = 0, start = 0;
+	const inner = match[2];
+	for (let i = 0; i < inner.length; ++i) {
+		if (inner[i] === "<") ++depth;
+		if (inner[i] === ">") {
+			--depth;
+			if (depth < 0) return undefined;
+		}
+		if (inner[i] === "," && !depth) {
+			parts.push(inner.slice(start, i));
+			start = i + 1;
+		}
+	}
+	parts.push(inner.slice(start));
+	if (depth || parts.some(part => !part) ||
+		(match[1] === "optional" ? parts.length !== 1 : ![2, 3].includes(parts.length)))
+		return undefined;
+	return {kind: match[1], parts};
 }
 
-function listBase(type) {
-	let list;
-	while ((list = listParts(type))) type = list[1];
-	return type;
-}
-
-function compatible(expected, actual) {
+function matches(expected, actual, bindings = new Map(), lift = true) {
+	if (/^\$[A-Z]$/.test(expected)) {
+		if (bindings.has(expected)) return bindings.get(expected) === actual;
+		bindings.set(expected, actual);
+		return true;
+	}
 	if (expected === "any" || expected === actual) return true;
-	if (!exactLists()) return false;
-	const wanted = listParts(expected);
-	const provided = listParts(actual);
-	return Boolean(wanted && provided && (wanted[2] === undefined || wanted[2] === "N") &&
-		compatible(wanted[1], provided[1]));
+	const wanted = composite(expected), given = composite(actual);
+	if (wanted?.kind === "optional" && given?.kind !== "optional" && lift)
+		return matches(wanted.parts[0], actual, bindings, false);
+	if (wanted) return wanted.kind === given?.kind && wanted.parts.length === given.parts.length &&
+		wanted.parts.every((part, index) => matches(part, given.parts[index], bindings, false));
+	const list = listParts(expected), source = listParts(actual);
+	return Boolean(list && source && (list[2] === source[2] ||
+		exactLists() && [undefined, "N"].includes(list[2])) &&
+		matches(list[1], source[1], bindings, false));
 }
+
+function bindingType(binding, visited, memo) {
+	const source = cardById(binding?.node);
+	const output = source && cardDefinition(source)?.outputs.find(p => p.name === binding.output);
+	return output ? concrete(output.type, source, undefined, visited, memo) :
+		binding?.type || (binding?.var && variables().get(binding.var)?.type);
+}
+
+function concrete(type, card, skip, visited = new Set(), memo = new Map()) {
+	if (type.includes("$type")) {
+		const item = card?.settings?.type || "?";
+		if (exactLists() && card?.action === "array.make" && type === "$type[]")
+			return `${item}[${ports(card).filter(port => port.family).length}]`;
+		return type.replaceAll("$type", item);
+	}
+	const batch = exactLists() && card?.action?.startsWith("vmf.fields.") && type === "field[]";
+	if (!card || (!batch && !/\$[A-Z]/.test(type)) || visited.has(card)) return type;
+	if (!skip && memo.get(card)?.has(type)) return memo.get(card).get(type);
+	visited.add(card);
+	let result = type;
+	if (batch) {
+		const sizes = ["values", "occurrences"].map(name =>
+			listParts(bindingType(card.inputs?.[name], visited, memo))?.[2]);
+		if (decimalInteger.test(sizes[0]) && sizes[0] === sizes[1]) result = `field[${sizes[0]}]`;
+	} else {
+		const bindings = new Map();
+		for (const port of ports(card)) {
+			if (port.name === skip || !/\$[A-Z]/.test(port.type)) continue;
+			const actual = bindingType(card.inputs?.[port.name], visited, memo);
+			if (actual && !/[$?]/.test(actual)) matches(port.type, actual, bindings);
+		}
+		result = type.replace(/\$[A-Z]/g, name => bindings.get(name) || name);
+	}
+	visited.delete(card);
+	if (!skip) {
+		if (!memo.has(card)) memo.set(card, new Map());
+		memo.get(card).set(type, result);
+	}
+	return result;
+}
+
+function supportedType(type, names, symbolic = false) {
+	const list = listParts(type);
+	if (list) return (list[2] === undefined ? !exactLists() :
+		list[2] === "N" ? symbolic : decimalInteger.test(list[2])) &&
+		supportedType(list[1], names);
+	const nested = composite(type);
+	if (nested?.kind === "optional")
+		return supportedType(nested.parts[0], typeChoices());
+	return nested ? nested.parts.every(part => supportedType(part, names)) : names.includes(type);
+}
+
 const owns = (map, name) => map && Object.hasOwn(map, name) ? map[name] : undefined;
 const records = () => flow.records || {};
 const pipelines = () => flow.pipelines || {};
@@ -100,7 +170,9 @@ const acceptsAbsence = spec => spec.mode === "optional" || spec.mode === "outcom
 const portDefinitions = map => Object.entries(map || {}).map(([name, spec]) => ({
 	name, type: spec.type, optional: spec.optional || acceptsAbsence(spec),
 }));
-const outputPort = spec => ({name: "value", type: spec?.type || "?", optional: spec?.optional});
+const outputPort = spec => ({
+	name: "value", type: spec?.optional ? `optional<${spec.type}>` : spec?.type || "?",
+});
 
 function cardDefinition(card) {
 	if (card.call) {
@@ -557,7 +629,7 @@ function field(parent, title, key, type, value, change, required = false) {
 	const form = moduleTypes.get(type);
 	const isText = type === "text" || form === "text";
 	const isNumber = numericType(type);
-	const multiline = form === "json" || type === "bits" || type === "tuple" || listParts(type);
+	const multiline = form === "json" || type === "bits" || composite(type) || listParts(type);
 	const input = element(multiline ? "textarea" : "input");
 	const bounds = isNumber && integerBounds[type];
 	const updateStepping = () => {
@@ -933,8 +1005,8 @@ function addSetting(form, card, setting, owner) {
 				if (card.action === "record.get") delete card.settings.field;
 				edit(); render();
 			});
-		if (exactLists() && card.action.startsWith("array."))
-			listTypeEditor(form, key, value, next => types.includes(listBase(next)), next => {
+		if (!recordOnly && !vmfField)
+			typeEditor(form, key, value, next => supportedType(next, types), next => {
 				setEntry(card.settings, key, next); edit(); render();
 			});
 		return;
@@ -977,7 +1049,10 @@ function addSetting(form, card, setting, owner) {
 }
 
 function defaultLiteral(type) {
-	if (listParts(type) || type === "tuple") return [];
+	if (listParts(type)) return [];
+	const nested = composite(type);
+	if (nested?.kind === "optional") return {none: true};
+	if (nested?.kind === "tuple") return nested.parts.map(defaultLiteral);
 	if (type === "i64" || type === "u64" || type === "f64") return 0;
 	if (type === "bool") return false;
 	if (type === "bits") return {hex: "", count: 0};
@@ -985,27 +1060,85 @@ function defaultLiteral(type) {
 	return "";
 }
 
+// Sources publish separate root events. A child producer starts a new domain
+// whose outputs may only travel together with other values in that domain.
+function activation(card, cache, visiting = new Set()) {
+	if (!card || visiting.has(card)) return undefined;
+	if (cache.has(card)) return cache.get(card);
+	const def = cardDefinition(card);
+	if (!def || def.startup || vmfMappings(card).length) return undefined;
+	const roots = new Set();
+	let domain;
+	visiting.add(card);
+	if (def.source) roots.add(card.id);
+	else for (const binding of Object.values(card.inputs || {})) {
+		const source = cardById(binding?.node);
+		if (!source || cardDefinition(source)?.startup) continue;
+		const upstream = activation(source, cache, visiting);
+		if (!upstream || (domain !== undefined && upstream.domain !== domain)) {
+			visiting.delete(card);
+			return undefined;
+		}
+		domain = upstream.domain;
+		for (const root of upstream.roots) roots.add(root);
+	}
+	visiting.delete(card);
+	const result = {roots, domain: def.producer && !def.source ? card.id : domain ?? null};
+	cache.set(card, result);
+	return result;
+}
+
+function compatibleEvents(card, port, expected) {
+	if (!card || view.kind === "pipeline") return () => true;
+	const cache = new Map();
+	const mayBeMissing = (port, type, actual) => {
+		if (/^\$[A-Z]$/.test(type)) type = actual;
+		return port.optional || !type || /[?$]/.test(type) || composite(type)?.kind === "optional";
+	};
+	const existing = [];
+	for (const other of ports(card)) {
+		if (other.name === port.name) continue;
+		const binding = card.inputs?.[other.name];
+		const event = activation(cardById(binding?.node), cache);
+		if (event) existing.push({event, optional: mayBeMissing(other, concrete(other.type, card),
+			bindingType(binding))});
+	}
+	const covers = (roots, others) => !roots.size || [...others].every(id => roots.has(id));
+	return (source, actual) => {
+		const event = activation(source, cache);
+		if (!event) return true;
+		const optional = mayBeMissing(port, expected, actual);
+		return existing.every(other => other.event.domain === event.domain &&
+			(optional || covers(event.roots, other.event.roots)) &&
+			(other.optional || covers(other.event.roots, event.roots)));
+	};
+}
+
 function bindingRow(container, port, binding, change, card, owner) {
 	const row = element("div", undefined, "input-row");
-	const type = concrete(port.type, card);
+	const type = concrete(port.type, card, port.name);
 	const list = listParts(type);
+	const inferred = /\$[A-Z]/.test(type);
 	const generic = exactLists() && list && (list[2] === undefined || list[2] === "N");
 	const key = draftKey(card ? mappingDraftName(card, owner) + ".inputs." + port.name :
 		"clause." + port.name);
 	row.append(element("h4", `${port.name} · ${type}${port.optional ? " · optional" : ""}`));
 	const candidates = new Map(port.family ? [] : [["", ["Unbound", undefined]]]);
 	if (port.allowAbsent) candidates.set("absent", ["Absent", {absent: true}]);
-	if (type === "any" || type === "?" || literalTypes().includes(listBase(type))) {
-		const initial = generic ? `${list[1]}[0]` : type === "any" || type === "?" ? "text" : type;
+	if (inferred || type === "any" || type === "?" || supportedType(type, literalTypes()) || generic) {
+		const initial = generic ? `${list[1]}[0]` : type === "any" || type === "?" ?
+			"text" : type.replace(/\$[A-Z]/g, "text");
 		candidates.set("literal", ["Typed literal", {type: initial}]);
 	}
+	const available = compatibleEvents(card, port, type);
 	for (const source of nodes()) {
 		const def = cardDefinition(source);
 		if (source === card || source === owner ||
 			(card && cardDefinition(card)?.startup && !def?.startup)) continue;
 		for (const output of def?.outputs || []) {
 			const actual = concrete(output.type, source);
-			if (!compatible(type, actual)) continue;
+			if (!available(source, actual)) continue;
+			if (!matches(type, actual) && !(port.optional && matches(`optional<${type}>`, actual))) continue;
 			const value = {node: source.id, output: output.name};
 			const name = cardReference(source.id, customName(source));
 			candidates.set(JSON.stringify(value), [`${name} → ${output.name} (${actual})`, value]);
@@ -1013,7 +1146,9 @@ function bindingRow(container, port, binding, change, card, owner) {
 	}
 	if (!card || !cardDefinition(card)?.startup) {
 		for (const [name, variable] of variables()) {
-			if (!compatible(type, variable.type)) continue;
+			if ((variable.optional || acceptsAbsence(variable)) && !port.optional &&
+				composite(type)?.kind !== "optional") continue;
+			if (!matches(type, variable.type) && !(port.optional && matches(`optional<${type}>`, variable.type))) continue;
 			const value = {var: name};
 			candidates.set(JSON.stringify(value), [`Parameter ${name} (${variable.type})`, value]);
 		}
@@ -1023,8 +1158,10 @@ function bindingRow(container, port, binding, change, card, owner) {
 	else if (binding?.node) choice = JSON.stringify({node: binding.node, output: binding.output});
 	else if (binding?.absent) choice = "absent";
 	else if (typeof binding?.type === "string") choice = "literal";
-	if (choice && !candidates.has(choice))
-		candidates.set(choice, ["Incompatible binding", binding]);
+	if (choice && !candidates.has(choice)) {
+		const name = binding?.node ? ` · ${binding.node} → ${binding.output}` : "";
+		candidates.set(choice, ["Incompatible binding" + name, binding]);
+	}
 	picker(row, `${port.name} binding`, [...candidates].map(([key, [label]]) => [key, label]),
 		choice, next => {
 			const value = candidates.get(next)[1];
@@ -1034,7 +1171,7 @@ function bindingRow(container, port, binding, change, card, owner) {
 			render();
 		});
 	if (choice === "literal" && typeof binding?.type === "string") {
-		if (type === "any" || generic) {
+		if (type === "any" || generic || inferred) {
 			const names = literalTypes();
 			const types = exactLists() ? [...names, binding.type] :
 				[...names, ...names.map(type => type + "[]"), binding.type];
@@ -1045,9 +1182,9 @@ function bindingRow(container, port, binding, change, card, owner) {
 				edit(); render();
 			};
 			if (!generic) picker(row, `${port.name} literal type`,
-				[...new Set(types)].map(type => [type, type]), binding.type, setType);
-			if (exactLists()) listTypeEditor(row, `${port.name} literal type`, binding.type,
-				next => names.includes(listBase(next)) && (!generic || compatible(type, next)), setType);
+				[...new Set(types)].filter(value => matches(type, value)).map(type => [type, type]), binding.type, setType);
+			typeEditor(row, `${port.name} literal type`, binding.type,
+				next => supportedType(next, names) && matches(type, next), setType);
 		}
 		const changeLiteral = next => {
 			if (port.name === "occurrence" && Array.isArray(next) && generic)
@@ -1280,26 +1417,23 @@ function layoutElement(parent, card, value, path, replace, showChildren = true) 
 	}
 }
 
-function typeChoices(current, all = false) {
+function typeChoices(current) {
 	const types = [...primitiveTypes, ...moduleTypes.keys()];
 	if (isProject()) types.push(...Object.keys(records()).map(name => `record<${name}>`));
-	if (all) types.push("tuple");
 	if (!exactLists()) types.push(...types.map(type => type + "[]"));
 	return [...new Set([...types, current])]
-		.filter(type => type && type.length <= 31);
+		.filter(type => type && type.length <= 1023);
 }
 
-function listTypeEditor(parent, label, type, accepts, choose, symbolic = false) {
+function typeEditor(parent, label, type, accepts, choose) {
 	const controls = element("div", undefined, "name-form");
-	const input = labeled(controls, `${label} list shape`, element("input"));
-	input.maxLength = 31;
-	input.placeholder = symbolic ? "u64[4] or u64[N]" : "u64[4]";
-	if (listParts(type)) input.value = type;
+	const input = labeled(controls, `${label} expression`, element("input"));
+	input.maxLength = 1023;
+	input.placeholder = "tuple<text,u64>, optional<text>, u64[4]";
+	if (listParts(type) || composite(type)) input.value = type;
 	const apply = () => {
 		const next = input.value.trim();
-		const shape = /^(?:[^\[\]]+)(?:\[(?:0|[1-9][0-9]*)\])*\[(0|[1-9][0-9]*|N)\]$/.exec(next);
-		const valid = shape && (shape[1] !== "N" || symbolic) && accepts(next);
-		input.setCustomValidity(valid ? "" : "Enter a supported element type and list length.");
+		input.setCustomValidity(accepts(next) ? "" : "Enter a supported type expression.");
 		if (input.reportValidity()) choose(next);
 	};
 	input.addEventListener("input", () => input.setCustomValidity(""));
@@ -1308,7 +1442,7 @@ function listTypeEditor(parent, label, type, accepts, choose, symbolic = false) 
 		event.preventDefault();
 		apply();
 	});
-	controls.append(button("Apply list type", apply, `Apply ${label} list type`));
+	controls.append(button("Apply type", apply, `Apply ${label} expression`));
 	parent.append(controls);
 }
 
@@ -1319,6 +1453,7 @@ function variables() {
 	const result = new Map(parameters);
 	for (const [name, spec] of parameters) {
 		const pattern = owns(clause.patterns, name);
+		if (pattern?.tag === "present") result.set(name, {type: spec.type});
 		const list = listParts(spec.type);
 		if (pattern?.tag === "empty" && list?.[2] === "N")
 			result.set(name, {type: `${list[1]}[0]`});
@@ -1441,10 +1576,10 @@ function projectNavigation() {
 
 function chooseType(parent, label, type, choose, symbolic = false) {
 	const update = next => { choose(next); edit(); render(); };
-	picker(parent, label, typeChoices(type, true).map(value => [value, value]), type,
+	picker(parent, label, typeChoices(type).map(value => [value, value]), type,
 		update);
-	if (exactLists()) listTypeEditor(parent, label, type,
-		next => typeChoices(undefined).includes(listBase(next)), update, symbolic);
+	typeEditor(parent, label, type,
+		next => supportedType(next, typeChoices(undefined), symbolic), update);
 }
 
 function optionalField(parent, label, spec) {
@@ -1966,7 +2101,11 @@ function showMemoryEstimate(result, snapshot) {
 async function init() {
 	flow = empty();
 	const [catalog, types] = await Promise.all([api("catalog"), api("types")]);
-	for (const action of catalog) actions.set(action.name, action);
+	for (const action of catalog) {
+		for (const port of action.outputs)
+			if (port.optional) port.type = `optional<${port.type}>`;
+		actions.set(action.name, action);
+	}
 	for (const type of types) moduleTypes.set(type.name, type.literal);
 	refreshPalette();
 	try { openFlow(await api("flow")); notice("Ready"); }

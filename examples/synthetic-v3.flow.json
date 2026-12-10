@@ -116,10 +116,18 @@
               "inputs": {"xml": {"var": "xml"}}
             },
             {
+              "id": "code-value",
+              "action": "optional.default",
+              "inputs": {
+                "value": {"node": "code", "output": "text"},
+                "fallback": {"type": "text", "value": "23"}
+              }
+            },
+            {
               "id": "code-cast",
               "action": "core.cast",
               "settings": {"type": "u64"},
-              "inputs": {"value": {"node": "code", "output": "text"}},
+              "inputs": {"value": {"node": "code-value", "output": "value"}},
               "label": "Convert code"
             },
             {
@@ -130,10 +138,18 @@
               "inputs": {"xml": {"var": "xml"}}
             },
             {
+              "id": "first-value",
+              "action": "optional.default",
+              "inputs": {
+                "value": {"node": "first", "output": "text"},
+                "fallback": {"type": "text", "value": "0"}
+              }
+            },
+            {
               "id": "first-cast",
               "action": "core.cast",
               "settings": {"type": "u64"},
-              "inputs": {"value": {"node": "first", "output": "text"}},
+              "inputs": {"value": {"node": "first-value", "output": "value"}},
               "label": "Convert first sample"
             },
             {
@@ -144,10 +160,18 @@
               "inputs": {"xml": {"var": "xml"}}
             },
             {
+              "id": "second-value",
+              "action": "optional.default",
+              "inputs": {
+                "value": {"node": "second", "output": "text"},
+                "fallback": {"type": "text", "value": "0"}
+              }
+            },
+            {
               "id": "second-cast",
               "action": "core.cast",
               "settings": {"type": "u64"},
-              "inputs": {"value": {"node": "second", "output": "text"}},
+              "inputs": {"value": {"node": "second-value", "output": "value"}},
               "label": "Convert second sample"
             },
             {
@@ -301,7 +325,8 @@
             },
             {
               "id": "join",
-              "action": "core.join",
+              "action": "array.make",
+              "settings": {"type": "optional<field>"},
               "inputs": {
                 "item.0": {"node": "code-field", "output": "field"},
                 "item.1": {"node": "count-field", "output": "field"},
@@ -311,13 +336,13 @@
                 "item.5": {"node": "mask-field", "output": "field"},
                 "item.6": {"node": "tag-field", "output": "field"}
               },
-              "label": "Join field assignments"
+              "label": "Collect field assignments"
             },
             {
               "id": "payload",
               "action": "vmf.payload",
               "settings": {"max_working_bytes": 65536},
-              "inputs": {"layout": {"var": "layout"}, "fields": {"node": "join", "output": "values"}},
+              "inputs": {"layout": {"var": "layout"}, "fields": {"node": "join", "output": "array"}},
               "label": "Assemble VMF payload"
             }
           ],

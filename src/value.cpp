@@ -1,5 +1,6 @@
 #include "plugin_support.h"
 #include "buffer_plan.h"
+#include "composite.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -74,7 +75,44 @@ bool sp_plan_borrowed_input(size_t port)
 	if (!active_plan || port >= active_plan->input_count ||
 		port >= SP_PORT_LIMIT)
 		return reject_lifetime();
+	for (auto *e = active_plan->forwards; e; e = e->next)
+		if (e->input == port)
+			return reject_lifetime();
 	active_plan->lifetimes.borrowed_inputs |= UINT64_C(1) << port;
+	return true;
+}
+
+bool sp_plan_forward_member(size_t output, const char *output_path,
+	size_t input, const char *input_path)
+{
+	if (!active_plan || input >= SP_PORT_LIMIT ||
+	    input >= active_plan->input_count ||
+	    output >= active_plan->output_count || !active_plan->input_types ||
+	    !active_plan->output_types ||
+	    (active_plan->lifetimes.borrowed_inputs & (UINT64_C(1) << input)))
+		return reject_lifetime();
+	char from[SP_TYPE_EXPRESSION_MAX_BYTES + 1], to[sizeof(from)];
+	if (!sp_composite_path(active_plan->input_types[input], input_path,
+	                      from) ||
+	    !sp_composite_path(active_plan->output_types[output], output_path,
+	                      to) ||
+	    strcmp(from, to))
+		return reject_lifetime();
+	for (auto *e = active_plan->forwards; e; e = e->next)
+		if (e->output == output && e->input == input &&
+		    !strcmp(e->output_path, output_path) &&
+		    !strcmp(e->input_path, input_path))
+			return true;
+	size_t n = strlen(output_path) + 1;
+	auto *edge = static_cast<sp_member_forward *>(malloc(
+		sizeof(sp_member_forward) + n + strlen(input_path) + 1));
+	if (!edge)
+		return reject_lifetime();
+	char *storage = reinterpret_cast<char *>(edge + 1);
+	memcpy(storage, output_path, n);
+	strcpy(storage + n, input_path);
+	*edge = {active_plan->forwards, output, input, storage, storage + n};
+	active_plan->forwards = edge;
 	return true;
 }
 

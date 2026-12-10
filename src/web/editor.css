@@ -58,7 +58,7 @@ aside { background: var(--panel); padding: 16px; overflow: auto; }
 #palette section + section { margin-top: 16px; }
 #palette h3 { color: var(--faint); font-size: 11px; letter-spacing: .12em; text-transform: uppercase; margin-bottom: 6px; }
 #palette button { display: block; text-align: left; width: 100%; margin: 4px 0; padding: 5px 8px; }
-.workspace { display: flex; flex-direction: column; min-width: 0; }
+.workspace { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .workspace-title { border-bottom: 1px solid var(--border); min-height: 42px; }
 #count, p, small, #run-diagnostic { color: var(--faint); }
 #board {

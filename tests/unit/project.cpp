@@ -36,6 +36,18 @@ TEST(ProjectCompiler, RejectsConflictingAndOutOfRangeLifetimes)
 	rejects(sp_plan_fresh_output(1, 2));
 	rejects(sp_plan_callback_scratch(2));
 	rejects(sp_plan_fresh_output(SIZE_MAX, 1));
+	const char *inputs[] = {"tuple<text,optional<u64>>"};
+	const char *outputs[] = {"u64", "text"};
+	plan.input_types = inputs;
+	plan.output_types = outputs;
+	rejects(sp_plan_forward_member(0, "", 0, "10"));
+	plan.lifetimes.borrowed_inputs = 0;
+	rejects(sp_plan_forward_member(0, "", 0, "11"));
+	rejects(sp_plan_forward_member(1, "", 0, "10"));
+	rejects(sp_plan_forward_member(1, "0", 0, "0"));
+	EXPECT_TRUE(sp_plan_forward_member(0, "", 0, "10"));
+	rejects(sp_plan_borrowed_input(0));
+	free(plan.forwards);
 	sp_use_buffer_plan(previous);
 }
 
@@ -63,6 +75,8 @@ sp_status echo(void *, uint64_t id, const sp_value *const *in, size_t,
 {
 	if (id == 3)
 		return sp_fail(diag, "synthetic failure");
+	if (!in[0])
+		return SP_OK;
 	sp_span text = sp_get_span(in[0]);
 	return sp_emit_owned(emit, context, 0,
 		sp_make_text_class(reinterpret_cast<const char *>(text.data),
@@ -97,12 +111,13 @@ sp_status fixed_source(void *, uint64_t, bool, const sp_value *const *, size_t,
 }
 
 const sp_port text_port[] = {{"text", "text", 0}};
+const sp_port maybe_text[] = {{"text", "text", SP_OPTIONAL}};
 const sp_port probe_port[] = {{"in", "any", SP_OPTIONAL}};
 const sp_action source_action = {"project.source", "Synthetic source", nullptr,
-	0, text_port, 1, nullptr, 0, SP_SOURCE, nullptr, count_open, source,
+	0, maybe_text, 1, nullptr, 0, SP_SOURCE, nullptr, count_open, source,
 	nullptr};
-const sp_action echo_action = {"project.echo", "Synthetic echo", text_port, 1,
-	text_port, 1, nullptr, 0, 0, nullptr, nullptr, echo, nullptr};
+const sp_action echo_action = {"project.echo", "Synthetic echo", maybe_text, 1,
+	maybe_text, 1, nullptr, 0, 0, nullptr, nullptr, echo, nullptr};
 const sp_action probe_action = {"project.probe", "Synthetic probe", probe_port,
 	1, nullptr, 0, nullptr, 0, 0, nullptr, nullptr, probe, nullptr};
 const sp_producer fixed_source_action = {
@@ -656,16 +671,17 @@ TEST(ProjectRunner, PreservesCallerBindingsAcrossNestedRecursiveCalls)
 		   "acc":{"var":"last"}}}],"tailcall":{"pipeline":"walk",
 		  "inputs":{"batches":{"var":"rest"},
 		   "last":{"node":"last","output":"value"}}}}]},
-		"wrap":{"inputs":{"tag":{"type":"text","mode":"optional"}},
-		 "result":{"type":"tuple"},"clauses":[{"nodes":[
+		"wrap":{"inputs":{"tag":{"type":"optional<text>"}},
+		 "result":{"type":"tuple<optional<text>,u64>"},
+		 "clauses":[{"nodes":[
 		  {"id":"walk","call":"walk","inputs":{
 		   "batches":{"type":"u64[][]",
 		    "value":[[],[9,2],[],[1,42],[],[]]},
 		   "last":{"type":"u64","value":0}}},
-		  {"id":"join","action":"core.join","inputs":{
-		   "item.0":{"var":"tag"},
-		   "item.1":{"node":"walk","output":"value"}}}],
-		  "return":{"node":"join","output":"values"}}]}
+		  {"id":"join","action":"tuple.pack2","inputs":{
+		   "first":{"var":"tag"},
+		   "second":{"node":"walk","output":"value"}}}],
+		  "return":{"node":"join","output":"tuple"}}]}
 	})";
 	const char *cards = R"(,
 		{"id":"wrap","call":"wrap","inputs":{
@@ -684,7 +700,7 @@ TEST(ProjectRunner, PreservesCallerBindingsAcrossNestedRecursiveCalls)
 		EXPECT_EQ(event + 1, samples[i].event);
 		const sp_value *tuple = samples[i].value;
 		ASSERT_EQ(2u, sp_get_count(tuple));
-		const sp_value *tag = sp_get_item(tuple, 0);
+		const sp_value *tag = sp_get_item(sp_get_item(tuple, 0), 0);
 		if (tags[event])
 			EXPECT_EQ(tags[event], text(tag));
 		else

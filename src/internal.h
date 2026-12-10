@@ -46,7 +46,6 @@ bool sp_matches(const char *type, const char *actual);
 #define SP_LIST_DYNAMIC SIZE_MAX
 #define SP_LIST_VARIABLE (SIZE_MAX - 1)
 #define SP_LIST_TAIL (SIZE_MAX - 2)
-#define SP_TYPE_EXPRESSION_MAX_BYTES (SP_TYPE_MAX_BYTES + 2)
 bool sp_list_type(const char *type, char *item, size_t capacity,
 	size_t *length);
 bool sp_list_name(char *out, const char *item, size_t length,
@@ -54,6 +53,7 @@ bool sp_list_name(char *out, const char *item, size_t length,
 bool sp_fixed_type(const char *type);
 bool sp_item_type(const char *array, char *out, size_t capacity);
 bool sp_callable(const sp_action *action);
+const char *sp_invocation_output_type(void *context, size_t port);
 sp_value *sp_array_tail_class(const sp_value *value, size_t class_index);
 sp_value *sp_make_builtin_object(
 	const char *type, void *data, sp_destroy destroy);
@@ -63,6 +63,7 @@ sp_value *sp_from_json(const sp_registry *registry, const char *type,
 	yyjson_val *value, sp_diagnostic *diag, size_t depth = 0,
 	bool fixed_lists = false);
 
+sp_status sp_register_new_core(const sp_host_v5 *host);
 sp_status sp_builtin_register(const sp_host_v3 *host);
 sp_status sp_builtin_cast_plan(sp_settings settings,
 	const char *const *input_types, const sp_value_bound *inputs,

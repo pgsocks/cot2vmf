@@ -251,7 +251,7 @@ def vmf_layouts(runner, root):
              value={"type": type_, "value": value})
         for i, (key, index, type_, value) in enumerate(fields)
     ]
-    join = card("join", "core.join", **{
+    join = card("join", "array.make", {"type": "optional<field>"}, **{
         f"item.{i}": output(field["id"], "field")
         for i, field in enumerate(assignments)
     })
@@ -264,7 +264,7 @@ def vmf_layouts(runner, root):
             flow = flow_file(root, [
                 card("read", "file.read", {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}),
                 producer, *assignments, join,
-                card("assemble", "vmf.payload", {"max_working_bytes": 65536}, layout=layout_ref, fields=output("join", "values")),
+                card("assemble", "vmf.payload", {"max_working_bytes": 65536}, layout=layout_ref, fields=output("join", "array")),
                 card("encode", f"vmf.encode-{profile.lower()}", {"max_encoded_bytes": 1024, "max_json_bytes": 4096, "max_working_bytes": 2097152}, layout=layout_ref,
                      payload=output("assemble", "payload")),
                 card("write", "file.write", {"path": str(target)}, data=output("encode", "data")),
@@ -289,7 +289,7 @@ def vmf_layouts(runner, root):
         card("read", "file.read", {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}), layout, other,
         *assignments, join,
         card("assemble", "vmf.payload", {"max_working_bytes": 65536}, layout=output("layout", "layout"),
-             fields=output("join", "values")),
+             fields=output("join", "array")),
         encoder,
         card("write", "file.write", {"path": str(target)}, data=output("encode", "data")),
     ]
@@ -419,7 +419,7 @@ def vmf_controls(runner, root):
              value=literal("u64", 2)),
         card("presence", "vmf.group-presence", {"key": "details"},
              value=literal("bool", False)),
-        card("controls", "array.make", {"type": "vmf.control"}, **{
+        card("controls", "array.make", {"type": "optional<vmf.control>"}, **{
             "item.0": output("count", "control"),
             "item.1": output("presence", "control"),
         }),
@@ -644,8 +644,9 @@ def vmf_typed_decode(runner, root):
         card("select", "vmf.select-field",
              {"descriptor": 1, "key": "reading", "type": "u64"},
              pdu=output("decode", "pdu")),
-        card("value-text", "core.cast", {"type": "text"},
-             value=output("select", "value")),
+        card("selected", "optional.default", value=output("select", "value"),
+             fallback={"type": "u64", "value": 0}),
+        card("value-text", "core.cast", {"type": "text"}, value=output("selected", "value")),
         card("value-octets", "core.cast", {"type": "octets"},
              value=output("value-text", "value")),
         card("save-value", "file.write", {"path": str(value)},
@@ -769,8 +770,10 @@ def tak(runner, root, encoder, protobuf, named=False, multiple=False):
             card("source", "tak.server", settings),
             card("xpath", "xml.xpath", {"expression": xpath},
                  xml=output("source", "xml")),
+            card("selected", "optional.default", value=output("xpath", "text"),
+                 fallback={"type": "text", "value": ""}),
             card("octets", "core.cast", {"type": "octets"},
-                 value=output("xpath", "text")),
+                 value=output("selected", "value")),
             card("write", "file.write", {"path": str(dest)},
                  data=output("octets", "value")),
         ])
@@ -826,13 +829,40 @@ def plugins(runner, root, module):
             card("parse", "json.parse", text=output("text", "value")),
             card("select", "json.select", {"pointer": "/a~1b/1"},
                  value=output("parse", "value")),
-            card("serialize", "json.serialize", value=output("select", "value")),
+            card("selected", "optional.default", value=output("select", "value"),
+                 fallback={"type": "json", "value": None}),
+            card("serialize", "json.serialize", value=output("selected", "value")),
             card("octets", "core.cast", {"type": "octets"},
                  value=output("serialize", "text")),
             card("save", "file.write", {"path": str(target)}, data=output("octets", "value")),
         ])
         run(runner, *args, "run", path)
         assert target.read_text() == "18446744073709551615"
+
+
+def nested_tuples(runner, root):
+    source = root / "source"
+    source.write_bytes(b"nested tuple")
+    target = root / "result"
+    # Deliberately declare a consumer before its generic producer.
+    unpack = card("outer", "tuple.unpack3", tuple=output("triple", "tuple"))
+    pair = card("pair", "tuple.pack2", first=output("read", "data"),
+                second={"type": "optional<text>", "value": {"none": True}})
+    nodes = [
+        card("read", "file.read", {"path": str(source), "max_bytes": 16}),
+        unpack, pair,
+        card("triple", "tuple.pack3", first={"type": "bool", "value": True},
+             second=output("pair", "tuple"), third={"type": "i64", "value": -3}),
+        card("inner", "tuple.unpack2", tuple=output("outer", "second")),
+        card("save", "file.write", {"path": str(target)}, data=output("inner", "first")),
+    ]
+    path = flow_file(root, nodes, native=True)
+    run(runner, "run", path)
+    assert target.read_bytes() == source.read_bytes()
+    del pair["inputs"]["second"]
+    invalid = subprocess.run([runner, "validate", flow_file(root, nodes, native=True)],
+                             cwd=ROOT, text=True, capture_output=True, timeout=TIMEOUT)
+    assert invalid.returncode and "pair.second: required binding" in invalid.stderr, invalid
 
 
 def transform_lifetimes(runner, root):
@@ -851,7 +881,9 @@ def transform_lifetimes(runner, root):
             "item.0": output("first", "value"), "item.1": output("second", "value")}),
         card("picked", "array.index", {"type": "u64"}, array=output("both", "array"),
              index={"type": "u64", "value": 0}),
-        card("result", "core.cast", {"type": "text"}, value=output("picked", "value")),
+        card("selected", "optional.default", value=output("picked", "value"),
+             fallback={"type": "u64", "value": 0}),
+        card("result", "core.cast", {"type": "text"}, value=output("selected", "value")),
         card("bytes", "core.cast", {"type": "octets"}, value=output("result", "value")),
         card("save", "file.write", {"path": str(target)}, data=output("bytes", "value")),
     ]
@@ -883,7 +915,9 @@ def buffered_json(runner, root):
         card("text", "core.cast", {"type": "text"}, value=output("read", "data")),
         card("parse", "json.parse", text=output("text", "value")),
         card("select", "json.select", {"pointer": "/note"}, value=output("parse", "value")),
-        card("extract", "json.scalar", {"type": "text"}, value=output("select", "value")),
+        card("selected", "optional.default", value=output("select", "value"),
+             fallback={"type": "json", "value": ""}),
+        card("extract", "json.scalar", {"type": "text"}, value=output("selected", "value")),
         card("bytes", "core.cast", {"type": "octets"}, value=output("extract", "value")),
         card("write", "file.write", {"path": str(target)}, data=output("bytes", "value")),
     ]
@@ -915,8 +949,8 @@ def buffered_json(runner, root):
 
     # Joining the original input and extracted text keeps both live.
     # Their sum exceeds the budget although each value fits on its own.
-    project["entry"]["nodes"] = nodes + [card("both", "core.join", **{
-        "item.0": output("read", "data"), "item.1": output("extract", "value")})]
+    project["entry"]["nodes"] = nodes + [card("both", "tuple.pack2",
+        first=output("read", "data"), second=output("extract", "value"))]
     payload = b'{"note":"abcdefgh"}'
     assert any(row["node"] == "extract" and row["status"] == "error"
                for row in rejects(payload, len(payload)))
@@ -949,7 +983,9 @@ def buffered_json(runner, root):
     project["entry"]["nodes"] = [
         nodes[0],
         card("choose", "core.fallback", {"type": "octets"}, **{"item.0": output("read", "data")}),
-        {"id": "text", "call": "as_text", "inputs": {"data": output("choose", "value")}},
+        card("chosen", "optional.default", value=output("choose", "value"),
+             fallback={"type": "octets", "value": ""}),
+        {"id": "text", "call": "as_text", "inputs": {"data": output("chosen", "value")}},
         *nodes[2:],
     ]
     path.write_text(json.dumps(project))
@@ -1038,10 +1074,14 @@ def lattice_field_nodes(path, target, prefix, *, port="part"):
     nodes = [
         card(f"{prefix}-path", "lattice.field.path", {"path": path},
              event=output("lattice", "event")),
+        card(f"{prefix}-match", "optional.each", value=output(f"{prefix}-path", "event")),
         card(f"{prefix}-info", "lattice.field.info",
-             event=output(f"{prefix}-path", "event")),
+             event=output(f"{prefix}-match", "value")),
     ]
     value = output(f"{prefix}-info", port)
+    if port in ("part", "signed", "unsigned", "boolean", "real", "real_bits"):
+        nodes.append(card(f"{prefix}-present", "optional.each", value=value))
+        value = output(f"{prefix}-present", "value")
     if port != "part":
         nodes += [
             card(f"{prefix}-text", "core.cast", {"type": "text"}, value=value),
@@ -1107,8 +1147,10 @@ def lattice_components(runner, root, module, server):
             card("geo-path", "lattice.field.path",
                  {"path": "entity.geo_shape.line.positions.latitude_degrees"},
                  event=output("lattice", "event")),
-            card("geo-info", "lattice.field.info", event=output("geo-path", "event")),
-            card("geo-text", "core.cast", {"type": "text"}, value=output("geo-info", "real")),
+            card("geo-match", "optional.each", value=output("geo-path", "event")),
+            card("geo-info", "lattice.field.info", event=output("geo-match", "value")),
+            card("geo-point", "optional.each", value=output("geo-info", "real")),
+            card("geo-text", "core.cast", {"type": "text"}, value=output("geo-point", "value")),
             card("geo-bytes", "core.cast", {"type": "octets"}, value=output("geo-text", "value")),
             card("geo-send", "udp.send", {"address": HOST, "port": sink.getsockname()[1]},
                  data=output("geo-bytes", "value")),
@@ -1136,8 +1178,10 @@ def lattice_live(runner, root, module, server, expected_helpers):
             card("lattice", "lattice.entity.stream", {"max_message_bytes": 65536}),
             card("event-type", "lattice.field.path", {"path": "event_type"},
                  event=output("lattice", "event")),
-            card("event-info", "lattice.field.info", event=output("event-type", "event")),
-            card("event-text", "core.cast", {"type": "text"}, value=output("event-info", "signed")),
+            card("event-match", "optional.each", value=output("event-type", "event")),
+            card("event-info", "lattice.field.info", event=output("event-match", "value")),
+            card("event-number", "optional.each", value=output("event-info", "signed")),
+            card("event-text", "core.cast", {"type": "text"}, value=output("event-number", "value")),
             card("event-octets", "core.cast", {"type": "octets"}, value=output("event-text", "value")),
             card("send", "udp.send", {"address": HOST, "port": sink.getsockname()[1]},
                  data=output("event-octets", "value")),
@@ -1270,6 +1314,7 @@ def run_scenario(scenario, runner, module, encoder, consumer, lattice_events_mod
             "tak-multiple": lambda: tak(runner, root, encoder, protobuf=False, multiple=True),
             "plugins": lambda: plugins(runner, root, module),
             "json-child-events": lambda: json_child_events(runner, root),
+            "nested-tuples": lambda: nested_tuples(runner, root),
             "transform-lifetimes": lambda: transform_lifetimes(runner, root),
             "buffered-json": lambda: buffered_json(runner, root),
             "runtime": lambda: run(consumer, module),

@@ -545,16 +545,17 @@ static sp_status path_filter(void *data, uint64_t,
 }
 
 static const sp_port event_input[] = {{"event", "lattice.field_event", 0}};
-static const sp_port event_output[] = {{"event", "lattice.field_event", 0}};
+static const sp_port event_output[] = {
+	{"event", "lattice.field_event", SP_OPTIONAL}};
 static const sp_port info_outputs[] = {
 	{"root_id", "u64", 0}, {"message_id", "u64", 0},
 	{"parent_id", "u64", 0}, {"field_number", "u64", 0},
 	{"kind", "u64", 0}, {"protobuf_type", "u64", 0},
 	{"repeated_index", "i64", 0}, {"part_offset", "u64", 0},
-	{"total_bytes", "u64", 0}, {"part", "octets", 0},
-	{"signed", "i64", 0}, {"unsigned", "u64", 0},
-	{"real", "f64", 0}, {"boolean", "bool", 0},
-	{"real_bits", "u64", 0}};
+	{"total_bytes", "u64", 0}, {"part", "octets", SP_OPTIONAL},
+	{"signed", "i64", SP_OPTIONAL}, {"unsigned", "u64", SP_OPTIONAL},
+	{"real", "f64", SP_OPTIONAL}, {"boolean", "bool", SP_OPTIONAL},
+	{"real_bits", "u64", SP_OPTIONAL}};
 static const sp_setting path_settings[] = {{"path", "text", 1}};
 static const sp_action field_actions[] = {
 	{"lattice.field.info", "Lattice Field Event", event_input, 1,

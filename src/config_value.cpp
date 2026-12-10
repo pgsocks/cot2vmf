@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "composite.h"
 #include "json_value.h"
 
 #include <stdlib.h>
@@ -62,10 +63,9 @@ bool sp_literal(
 	if (!sp_registry_type(registry, type))
 		return false;
 	if (sp_json_scalar_matches(sp_json_scalar_type(type), value) ||
-	    binary_literal(type, value) ||
-	    (!strcmp(type, "tuple") && yyjson_is_arr(value)))
+	    binary_literal(type, value))
 		return true;
-	char item[32];
+	char item[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
 	size_t length;
 	if (sp_list_type(type, item, sizeof(item), &length)) {
 		if (!yyjson_is_arr(value) || (length != SP_LIST_DYNAMIC &&
@@ -125,15 +125,7 @@ static sp_value *sequence(const sp_registry *registry, const char *type,
 	yyjson_val *iterator;
 	yyjson_arr_foreach(values, i, end, iterator)
 	{
-		yyjson_val *item = iterator;
-		const char *item_type = element_type;
-		if (!element_type) {
-			if (yyjson_is_null(item))
-				continue;
-			item_type = sp_string(yyjson_obj_get(item, "type"));
-			item = yyjson_obj_get(item, "value");
-		}
-		items[i] = sp_from_json(registry, item_type, item, diag,
+		items[i] = sp_from_json(registry, element_type, iterator, diag,
 			depth + 1, fixed_lists);
 		if (!items[i]) {
 			valid = false;
@@ -145,6 +137,41 @@ static sp_value *sequence(const sp_registry *registry, const char *type,
 	for (size_t j = 0; j < count; ++j)
 		sp_value_release(items[j]);
 	free(items);
+	return result;
+}
+
+static sp_value *composite_literal(const sp_registry *registry,
+	const char *type, const sp_type_part *parts, size_t arity,
+	yyjson_val *value, sp_diagnostic *diag, size_t depth, bool fixed_lists)
+{
+	if (arity == 1) {
+		if (yyjson_obj_size(value) != 1)
+			return nullptr;
+		if (yyjson_is_true(yyjson_obj_get(value, "none")))
+			return sp_make_optional(type, nullptr);
+		value = yyjson_obj_get(value, "some");
+		if (!value)
+			return nullptr;
+	} else if (!yyjson_is_arr(value) || yyjson_arr_size(value) != arity) {
+		return nullptr;
+	}
+	const sp_value *items[3] = {};
+	size_t i = 0;
+	for (; i < arity; ++i) {
+		char member[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
+		memcpy(member, parts[i].data, parts[i].size);
+		member[parts[i].size] = 0;
+		yyjson_val *item = arity == 1 ? value :
+			yyjson_arr_get(value, i);
+		items[i] = sp_from_json(registry, member, item, diag,
+			depth + 1, fixed_lists);
+		if (!items[i])
+			break;
+	}
+	sp_value *result = i == arity ?
+		sp_internal_make_sequence(type, items, arity) : nullptr;
+	while (i)
+		sp_value_release(items[--i]);
 	return result;
 }
 
@@ -221,7 +248,7 @@ sp_value *sp_from_json(const sp_registry *registry, const char *type,
 	if (registered)
 		return registered_literal(registry, registered, value, diag,
 			depth, fixed_lists);
-	char item[32];
+	char item[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
 	size_t length;
 	if (sp_list_type(type, item, sizeof(item), &length)) {
 		if (length != SP_LIST_DYNAMIC &&
@@ -233,9 +260,11 @@ sp_value *sp_from_json(const sp_registry *registry, const char *type,
 		return sequence(registry, type, item, value, diag, depth,
 			fixed_lists);
 	}
-	if (!strcmp(type, "tuple"))
-		return sequence(registry, type, nullptr, value, diag, depth,
-			fixed_lists);
+	sp_type_part parts[3];
+	size_t arity;
+	if (sp_composite_parts(type, parts, &arity))
+		return composite_literal(registry, type, parts, arity, value,
+			diag, depth, fixed_lists);
 	sp_json_scalar_kind kind = sp_json_scalar_type(type);
 	if (kind != SP_JSON_NOT_SCALAR)
 		return sp_json_to_scalar(kind, value);

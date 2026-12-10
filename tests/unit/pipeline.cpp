@@ -157,7 +157,8 @@ sp_status poll_chunks(void *state, uint64_t, const sp_value *const *, size_t,
 		sp_make_text_class(buffer->data, buffer->used, 1));
 }
 
-const sp_port source_ports[] = {{"out", "text", 0}, {"optional", "text", 0}};
+const sp_port source_ports[] = {{"out", "text", 0},
+	{"optional", "text", SP_OPTIONAL}};
 const sp_port record_ports[] = {{"out", "test.record", 0}};
 const sp_port probe_ports[] = {{"in", "any", SP_OPTIONAL}};
 const sp_port index_ports[] = {{"in", "u64", 0}};
@@ -317,8 +318,11 @@ TEST(Registry, MaterializesRegisteredValuesThroughNestedLiterals)
 		 "inputs":{"array":{"type":"fixture.reading[]",
 		  "value":[[18446744073709551615]]},
 		  "index":{"type":"u64","value":0}}},
+		{"id":"selected","action":"optional.default","inputs":{
+		 "value":{"node":"pick","output":"value"},
+		 "fallback":{"type":"fixture.reading","value":[0]}}},
 		{"id":"read","call":"unwrap","inputs":{"item":{
-		 "node":"pick","output":"value"}}},
+		 "node":"selected","output":"value"}}},
 		{"id":"probe","action":"test.probe","inputs":{"in":{
 		 "node":"read","output":"value"}}}
 	 ]},
@@ -504,24 +508,26 @@ TEST(Events, AssignsTypedVmfFieldsAndAcceptsAbsentValues)
 		{"id":"legacy","action":"vmf.field",
 		 "settings":{"key":"code","type":"text"},
 		 "inputs":{"value":{"node":"source","output":"out"}}},
-		{"id":"join","action":"core.join","inputs":{
-		 "item.0":{"node":"field","output":"field"},
-		 "item.1":{"node":"legacy","output":"field"}}},
+		{"id":"join","action":"tuple.pack2","inputs":{
+		 "first":{"node":"field","output":"field"},
+		 "second":{"node":"legacy","output":"field"}}},
 		{"id":"probe","action":"test.probe",
-		 "inputs":{"in":{"node":"join","output":"values"}}}
+		 "inputs":{"in":{"node":"join","output":"tuple"}}}
 	]})";
 	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
 	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
 	ASSERT_EQ(3u, samples.size());
 	for (const auto &sample : samples) {
 		ASSERT_EQ(2u, sp_get_count(sample.value));
-		const sp_value *fixed = sp_get_item(sample.value, 0);
+		const sp_value *fixed = sp_get_item(
+			sp_get_item(sample.value, 0), 0);
 		if (sample.id == 3)
 			EXPECT_STREQ("field", sp_value_type(fixed));
 		else
 			EXPECT_EQ(nullptr, fixed);
 		EXPECT_STREQ(
-			"field", sp_value_type(sp_get_item(sample.value, 1)));
+			"field", sp_value_type(
+				sp_get_item(sp_get_item(sample.value, 1), 0)));
 	}
 }
 
@@ -545,6 +551,50 @@ TEST(Compiler, RejectsIncompatiblePortsAndCyclesBeforeOpen)
 	]})";
 	EXPECT_EQ(SP_ERROR, run.compile(cycle));
 	EXPECT_NE(string::npos, string(run.diag.text).find("cycle"));
+	EXPECT_EQ(0u, opened);
+}
+
+TEST(Compiler, RequiresEveryTupleMemberBeforeOpening)
+{
+	for (size_t n : {2u, 3u}) {
+		const char *ports[] = {"first", "second", "third"};
+		for (size_t missing = 0; missing < n; ++missing) {
+			Graph run;
+			string flow = R"({"format":"stream-pipeline/1",)"
+				R"("nodes":[{"id":"read",)"
+				R"("action":"test.source"},)"
+				R"({"id":"pack","action":"tuple.pack)" +
+				std::to_string(n) + R"(","inputs":{)";
+			bool first = true;
+			for (size_t i = 0; i < n; ++i) {
+				if (i == missing)
+					continue;
+				if (!first)
+					flow += ",";
+				first = false;
+				flow += string("\"") + ports[i] +
+					R"(":{"node":"read","output":"out"})";
+			}
+			flow += "}}]}";
+			EXPECT_EQ(SP_ERROR, run.compile(flow.c_str()));
+			EXPECT_NE(string::npos, string(run.diag.text).find(
+				string("pack.") + ports[missing]));
+			EXPECT_EQ(0u, opened);
+		}
+	}
+}
+
+TEST(Compiler, RejectsTupleMembersFromIndependentSources)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"left","action":"test.source"},
+		{"id":"right","action":"test.source"},
+		{"id":"pack","action":"tuple.pack2","inputs":{
+		"first":{"node":"left","output":"out"},
+		"second":{"node":"right","output":"out"}}}]})";
+	EXPECT_EQ(SP_ERROR, run.compile(flow));
+	EXPECT_NE(string::npos, string(run.diag.text).find("unavailable"));
 	EXPECT_EQ(0u, opened);
 }
 
@@ -720,15 +770,15 @@ TEST(Events, BlockingRunContinuesAfterAPumpedFailure)
 			  nullptr, &event, &run.diag));
 }
 
-TEST(Events, RunsJoinAfterAbsenceAndIsolatesFailedBranches)
+TEST(Events, PacksExplicitOptionalAndIsolatesFailedBranches)
 {
 	Graph run;
 	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
-		{"id":"join","action":"core.join","inputs":{
-			"item.0":{"node":"cast","output":"value"},
-			"item.1":{"node":"source","output":"optional"}}},
+		{"id":"join","action":"tuple.pack2","inputs":{
+			"first":{"node":"cast","output":"value"},
+			"second":{"node":"source","output":"optional"}}},
 		{"id":"dependent","action":"test.probe",
-		 "inputs":{"in":{"node":"join","output":"values"}}},
+		 "inputs":{"in":{"node":"join","output":"tuple"}}},
 		{"id":"independent","action":"test.probe",
 		 "inputs":{"in":{"node":"source","output":"out"}}},
 		{"id":"cast","action":"core.cast","settings":{"type":"u64"},
@@ -744,23 +794,24 @@ TEST(Events, RunsJoinAfterAbsenceAndIsolatesFailedBranches)
 	EXPECT_EQ("17", text(samples[0].value));
 	EXPECT_EQ(1u, samples[1].id);
 	const sp_value *first = samples[1].value;
-	EXPECT_STREQ("tuple", sp_value_type(first));
+	EXPECT_STREQ("tuple<u64,optional<text>>", sp_value_type(first));
 	ASSERT_EQ(2u, sp_get_count(first));
 	EXPECT_STREQ("u64", sp_value_type(sp_get_item(first, 0)));
 	EXPECT_EQ(17u, sp_get_u64(sp_get_item(first, 0)));
-	EXPECT_EQ(nullptr, sp_get_item(first, 1));
+	EXPECT_EQ(0u, sp_get_count(sp_get_item(first, 1)));
 	EXPECT_EQ(2u, samples[2].id);
 	EXPECT_EQ("invalid", text(samples[2].value));
 	EXPECT_EQ(3u, samples[3].id);
 	EXPECT_EQ("17", text(samples[3].value));
 	EXPECT_EQ(3u, samples[4].id);
 	const sp_value *last = samples[4].value;
-	EXPECT_STREQ("tuple", sp_value_type(last));
+	EXPECT_STREQ("tuple<u64,optional<text>>", sp_value_type(last));
 	ASSERT_EQ(2u, sp_get_count(last));
 	EXPECT_STREQ("u64", sp_value_type(sp_get_item(last, 0)));
 	EXPECT_EQ(17u, sp_get_u64(sp_get_item(last, 0)));
-	EXPECT_STREQ("text", sp_value_type(sp_get_item(last, 1)));
-	EXPECT_EQ("yes", text(sp_get_item(last, 1)));
+	const sp_value *tag = sp_get_item(sp_get_item(last, 1), 0);
+	EXPECT_STREQ("text", sp_value_type(tag));
+	EXPECT_EQ("yes", text(tag));
 }
 
 TEST(Events, RoutesConditionsAndBuildsIndexesAndMeasuresArrays)
@@ -780,9 +831,15 @@ TEST(Events, RoutesConditionsAndBuildsIndexesAndMeasuresArrays)
 		 "inputs":{"item.0":{"node":"condition","output":"true"},
 		  "item.1":{"node":"constant","output":"value"},
 		  "item.2":{"node":"condition","output":"false"}}},
+		{"id":"available","action":"optional.default","inputs":{
+		 "value":{"node":"fallback","output":"value"},
+		 "fallback":{"type":"text","value":""}}},
+		{"id":"selected","action":"optional.default","inputs":{
+		 "value":{"node":"condition","output":"false"},
+		 "fallback":{"type":"text","value":""}}},
 		{"id":"array","action":"array.make","settings":{"type":"text"},
-		 "inputs":{"item.0":{"node":"fallback","output":"value"},
-		  "item.1":{"node":"condition","output":"false"}}},
+		 "inputs":{"item.0":{"node":"available","output":"value"},
+		  "item.1":{"node":"selected","output":"value"}}},
 		{"id":"index","action":"array.index","settings":{"type":"text"},
 		 "inputs":{"array":{"node":"array","output":"array"},
 		  "index":{"type":"u64","value":0}}},
@@ -805,18 +862,18 @@ TEST(Events, RoutesConditionsAndBuildsIndexesAndMeasuresArrays)
 	}
 }
 
-TEST(Events, SharesNativeObjectsAcrossBranchesAndJoinSlots)
+TEST(Events, SharesNativeObjectsAcrossBranchesAndTupleSlots)
 {
 	Graph run;
 	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
 		{"id":"source","action":"test.record-source"},
 		{"id":"direct","action":"test.probe",
 		 "inputs":{"in":{"node":"source","output":"out"}}},
-		{"id":"join","action":"core.join","inputs":{
-		 "item.0":{"node":"source","output":"out"},
-		 "item.1":{"node":"source","output":"out"}}},
+		{"id":"join","action":"tuple.pack2","inputs":{
+		 "first":{"node":"source","output":"out"},
+		 "second":{"node":"source","output":"out"}}},
 		{"id":"joined","action":"test.probe",
-		 "inputs":{"in":{"node":"join","output":"values"}}}
+		 "inputs":{"in":{"node":"join","output":"tuple"}}}
 	]})";
 	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
 	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
@@ -1229,9 +1286,10 @@ TEST(Events, VmfPayloadLiteralAndMetadataResideInFlowPool)
 	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
 		{"id":"source","action":"test.source"},
 		{"id":"probe","action":"test.literal-pool","inputs":{"in":{
-		 "type":"payload","value":{"fields":[{"type":"field","value":{
-		 "key":"reading","occurrence":[1],"type":"u64",
-		 "value":42}}]}}}}]})";
+		 "type":"payload","value":{"fields":[{
+		 "key":"reading","occurrence":[1],"type":"u64","value":42},
+		 {"type":"field","value":{"key":"other","type":"bool",
+		 "value":true}}]}}}}]})";
 	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
 	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
 	sp_pump_event event = {};
@@ -1256,12 +1314,12 @@ TEST(Compiler, MaterializesExactBitsAndIntegerArraysAtStartup)
 		 "settings":{"type":"u64[]"},
 		 "inputs":{"value":{"type":"u64[]","value":[
 		 0,18446744073709551615]}}},
-		{"id":"join","action":"core.join","inputs":{
-		 "item.0":{"node":"bits","output":"value"},
-		 "item.1":{"node":"numbers","output":"value"},
-		 "item.2":{"node":"source","output":"out"}}},
+		{"id":"join","action":"tuple.pack3","inputs":{
+		 "first":{"node":"bits","output":"value"},
+		 "second":{"node":"numbers","output":"value"},
+		 "third":{"node":"source","output":"out"}}},
 		{"id":"probe","action":"test.probe",
-		 "inputs":{"in":{"node":"join","output":"values"}}}
+		 "inputs":{"in":{"node":"join","output":"tuple"}}}
 	]})";
 	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
 	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
@@ -1357,23 +1415,46 @@ TEST(Values, FixedListsRequireExactLengthsAndMemberTypes)
 	sp_value_release(value);
 }
 
-TEST(Values, SequenceNestingStopsAtThePublicDepthLimit)
+TEST(Values, TupleMembersAreRequiredAndTypesArePositional)
 {
-	sp_value *sequence = sp_make_sequence("tuple", nullptr, 0);
-	ASSERT_NE(nullptr, sequence);
-	for (size_t depth = 1; depth < SP_VALUE_MAX_DEPTH; ++depth) {
-		const sp_value *entries[] = {sequence};
-		sp_value *next = sp_make_sequence("tuple", entries, 1);
-		sp_value_release(sequence);
-		ASSERT_NE(nullptr, next) << "depth " << depth + 1;
-		sequence = next;
-	}
+	sp_value *integer = sp_make_u64(42);
+	sp_value *none = sp_make_optional("optional<bool>", nullptr);
+	const sp_value *items[] = {integer, none, integer};
+	EXPECT_EQ(nullptr, sp_make_tuple("tuple", items, 2));
+	EXPECT_EQ(nullptr, sp_make_sequence("tuple<u64,optional<bool>>",
+		items, 2));
+	EXPECT_EQ(nullptr, sp_make_tuple("tuple<u64,u64>", items, 2));
+	EXPECT_EQ(nullptr, sp_make_tuple("tuple<u64,optional<bool>>",
+		items, 1));
+	sp_value *tuple = sp_make_tuple("tuple<u64,optional<bool>,u64>",
+		items, 3);
+	ASSERT_NE(nullptr, tuple);
+	EXPECT_EQ(none, sp_get_item(tuple, 1));
+	EXPECT_EQ(0u, sp_get_count(none));
+	EXPECT_EQ(42u, sp_get_u64(sp_get_item(tuple, 2)));
+	const sp_value *missing[] = {integer, nullptr};
+	EXPECT_EQ(nullptr, sp_make_tuple("tuple<u64,bool>", missing, 2));
+	EXPECT_EQ(nullptr, sp_make_optional("optional<bool>", integer));
+	sp_value_release(tuple);
+	sp_value_release(none);
+	sp_value_release(integer);
+}
 
-	const sp_value *entries[] = {sequence};
-	sp_value *past_limit = sp_make_sequence("tuple", entries, 1);
-	EXPECT_EQ(nullptr, past_limit);
-	sp_value_release(past_limit);
-	sp_value_release(sequence);
+TEST(Values, NestedOptionalRetainsMembersAndChecksTypeExpressionLimit)
+{
+	std::string type = "u64";
+	sp_value *value = sp_make_u64(42);
+	do {
+		type = "optional<" + type + ">";
+		sp_value *outer = sp_make_optional(type.c_str(), value);
+		ASSERT_NE(nullptr, outer);
+		EXPECT_EQ(value, sp_get_item(outer, 0));
+		sp_value_release(value);
+		value = outer;
+	} while (type.size() + 10 <= SP_TYPE_EXPRESSION_MAX_BYTES);
+	type = "optional<" + type + ">";
+	EXPECT_EQ(nullptr, sp_make_optional(type.c_str(), value));
+	sp_value_release(value);
 }
 
 TEST(Xml, RejectsDtdBeforeXPathCanObserveIt)

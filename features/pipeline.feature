@@ -44,6 +44,9 @@ Feature: Run a typed stream pipeline
   Scenario: Expand nested JSON arrays under a bounded event queue
     Then the "json-child-events" pipeline check succeeds
 
+  Scenario: Unpack a nested tuple and reject a disconnected member before running
+    Then the "nested-tuples" pipeline check succeeds
+
   Scenario: Carry each queued number through a named chain of scalar transforms
     Then the "transform-lifetimes" pipeline check succeeds
 

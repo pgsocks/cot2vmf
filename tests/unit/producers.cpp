@@ -304,6 +304,161 @@ static sp_status register_producers(const sp_host_v5 *host)
 	return SP_OK;
 }
 
+enum result_case {
+	COMPLETE, MISSING_PORT, DUPLICATE_PORT, WRONG_TYPE, FAILURE
+};
+static result_case behavior;
+
+static sp_status publish_result(void *, uint64_t,
+	const sp_value *const *inputs, size_t, sp_emit emit, void *context,
+	sp_diagnostic *)
+{
+	if (emit(context, 0, inputs[0]) != SP_OK)
+		return SP_ERROR;
+	switch (behavior) {
+	case COMPLETE:
+		return emit(context, 1, inputs[0]);
+	case MISSING_PORT:
+		break;
+	case DUPLICATE_PORT:
+		EXPECT_EQ(SP_ERROR, emit(context, 0, inputs[0]));
+		break;
+	case WRONG_TYPE:
+		EXPECT_EQ(SP_ERROR, emit(context, 1, inputs[1]));
+		break;
+	case FAILURE:
+		return SP_ERROR;
+	}
+	return SP_OK;
+}
+
+static sp_status register_result_fixture(const sp_host_v5 *host)
+{
+	static const sp_port inputs[] = {
+		{"value", "u64", 0}, {"wrong", "bool", 0}};
+	static const sp_port outputs[] = {
+		{"first", "u64", 0}, {"second", "u64", 0}};
+	static const sp_action action = {"fixture.result", "Result", inputs, 2,
+		outputs, 2, nullptr, 0, 0, nullptr, nullptr, publish_result,
+		nullptr};
+	if (host->add_action(host->context, &action) != SP_OK ||
+	    host->add_memory_plan(host->context, &action,
+			plan_fixture) != SP_OK)
+		return SP_ERROR;
+	return host->require_class_allocations(host->context, &action);
+}
+
+static void check_result(result_case test, sp_pump_status expected)
+{
+	producer_fixture run;
+	behavior = test;
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+		register_producers, &run.diagnostic));
+	ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+		register_result_fixture, &run.diagnostic));
+	ASSERT_EQ(SP_OK, run.compile(R"({
+		"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"fixture.batch"},
+		{"id":"result","action":"fixture.result","inputs":{
+			"value":{"node":"source","output":"value"},
+			"wrong":{"type":"bool","value":true}}}]})"))
+		<< run.diagnostic.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diagnostic));
+	sp_pump_event event = {};
+	EXPECT_EQ(expected, sp_graph_pump(run.graph, nullptr, nullptr, nullptr,
+		&event, &run.diagnostic)) << run.diagnostic.text;
+	if (expected == SP_PUMP_ERROR) {
+		EXPECT_EQ(0u, event.id);
+		EXPECT_NE(nullptr, std::strstr(run.diagnostic.text, "result"));
+		EXPECT_EQ(SP_PUMP_ERROR, sp_graph_pump(run.graph, nullptr,
+			nullptr, nullptr, &event, &run.diagnostic));
+	} else {
+		EXPECT_EQ(test == FAILURE, event.failed);
+	}
+}
+
+TEST(ActionResults, PublishesAllPortsOrReturnsEventFailure)
+{
+	check_result(COMPLETE, SP_PUMP_EVENT);
+	check_result(FAILURE, SP_PUMP_EVENT);
+}
+
+TEST(ActionResults, StopsForMalformedResultEvenWithUnwiredOutputs)
+{
+	check_result(MISSING_PORT, SP_PUMP_ERROR);
+	check_result(DUPLICATE_PORT, SP_PUMP_ERROR);
+	check_result(WRONG_TYPE, SP_PUMP_ERROR);
+}
+
+static sp_status missing_legacy_output(void *, uint64_t,
+	const sp_value *const *, size_t, sp_emit, void *, sp_diagnostic *)
+{
+	return SP_OK;
+}
+
+static sp_status incomplete_batch(void *, uint64_t, bool,
+	const sp_value *const *, size_t, sp_event_writer *writer,
+	sp_diagnostic *)
+{
+	sp_event_permit permit;
+	if (!sp_event_try_reserve(writer, &permit) ||
+		publish_u64(writer, permit, 1) != SP_OK ||
+		!sp_event_try_reserve(writer, &permit))
+		return SP_ERROR;
+	const sp_value *missing = nullptr;
+	EXPECT_EQ(SP_ERROR, sp_event_push(writer, permit, &missing, 1));
+	return SP_END;
+}
+
+static sp_status register_incomplete(const sp_host_v5 *host)
+{
+	static const sp_action legacy = {"fixture.legacy", "Legacy", nullptr,
+		0, output, 1, nullptr, 0, SP_SOURCE, nullptr, nullptr,
+		missing_legacy_output, nullptr};
+	static const sp_producer producer = {
+		{"fixture.incomplete", "Incomplete", nullptr, 0, output, 1,
+			nullptr, 0, SP_SOURCE}, incomplete_batch, nullptr};
+	static const sp_allocation_class numbers = {
+		sp_value_allocation_size(0), 0, 1};
+	if (host->add_action(host->context, &legacy) != SP_OK ||
+		host->add_producer(host->context, &producer) != SP_OK ||
+		host->add_allocation_classes(host->context, &producer.action,
+			&numbers, 1) != SP_OK)
+		return SP_ERROR;
+	for (const sp_action *action : {&legacy, &producer.action})
+		if (host->add_memory_plan(host->context, action, plan_fixture)
+				!= SP_OK ||
+			host->require_class_allocations(host->context, action)
+				!= SP_OK)
+			return SP_ERROR;
+	return SP_OK;
+}
+
+TEST(ActionResults, DiscardsBatchAndStopsOnMissingRequiredSourceOutput)
+{
+	for (auto name : {"fixture.legacy", "fixture.incomplete"}) {
+		producer_fixture run;
+		ASSERT_EQ(SP_OK, sp_registry_register_v5(&run.registry,
+			register_incomplete, &run.diagnostic));
+		std::string flow = R"({"format":"stream-pipeline/1",)"
+			R"("event_queue_capacity":2,)"
+			R"("nodes":[{"id":"source","action":")";
+		flow += name;
+		flow += R"("}]})";
+		ASSERT_EQ(SP_OK, run.compile(flow.c_str()))
+			<< run.diagnostic.text;
+		ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diagnostic));
+		size_t initial = sp_graph_live_allocations(run.graph);
+		sp_pump_event event = {};
+		EXPECT_EQ(SP_PUMP_ERROR, sp_graph_pump(run.graph, nullptr,
+			nullptr, nullptr, &event, &run.diagnostic));
+		EXPECT_NE(nullptr, std::strstr(run.diagnostic.text, "source"));
+		EXPECT_NE(nullptr, std::strstr(run.diagnostic.text, "value"));
+		EXPECT_EQ(0u, event.id);
+		EXPECT_EQ(initial, sp_graph_live_allocations(run.graph));
+	}
+}
+
 TEST(ProducerAbi, RegistersLegacyProducerDescriptors)
 {
 	producer_fixture run;
@@ -542,8 +697,11 @@ TEST(ProducerAbi, PropagatesBoundsThroughForwardingCards)
 		 "settings":{"type":"text"},"inputs":{
 		 "item.0":{"node":"condition","output":"true"},
 		 "item.1":{"node":"condition","output":"false"}}},
+		{"id":"present","action":"optional.default","inputs":{
+		 "value":{"node":"fallback","output":"value"},
+		 "fallback":{"type":"text","value":""}}},
 		{"id":"result","action":"fixture.planned-text",
-		 "inputs":{"value":{"node":"fallback","output":"value"}}}
+		 "inputs":{"value":{"node":"present","output":"value"}}}
 		]}})")) << run.diagnostic.text;
 	EXPECT_EQ(1u, planned_cards);
 }
@@ -801,9 +959,9 @@ TEST(ProducerCompiler, RejectsConnectionsAcrossEventDomains)
 		{"id":"source","action":"fixture.batch"},
 		{"id":"items","action":"json.array-items",
 		"inputs":{"value":{"type":"json","value":[1,2]}}},
-		{"id":"join","action":"core.join","inputs":{
-		"item.0":{"node":"source","output":"value"},
-		"item.1":{"node":"items","output":"value"}}}]})"));
+		{"id":"join","action":"tuple.pack2","inputs":{
+		"first":{"node":"source","output":"value"},
+		"second":{"node":"items","output":"value"}}}]})"));
 	EXPECT_NE(nullptr, std::strstr(run.diagnostic.text, "event domains"));
 }
 

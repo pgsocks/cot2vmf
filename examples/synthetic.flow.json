@@ -92,6 +92,14 @@
       }
     },
     {
+      "id": "code-value",
+      "action": "optional.default",
+      "inputs": {
+        "value": {"node": "code", "output": "text"},
+        "fallback": {"type": "text", "value": "0"}
+      }
+    },
+    {
       "id": "code-cast",
       "action": "core.cast",
       "settings": {
@@ -99,8 +107,8 @@
       },
       "inputs": {
         "value": {
-          "node": "code",
-          "output": "text"
+          "node": "code-value",
+          "output": "value"
         }
       }
     },
@@ -133,6 +141,14 @@
       }
     },
     {
+      "id": "count-value",
+      "action": "optional.default",
+      "inputs": {
+        "value": {"node": "count", "output": "text"},
+        "fallback": {"type": "text", "value": "0"}
+      }
+    },
+    {
       "id": "count-cast",
       "action": "core.cast",
       "settings": {
@@ -140,8 +156,8 @@
       },
       "inputs": {
         "value": {
-          "node": "count",
-          "output": "text"
+          "node": "count-value",
+          "output": "value"
         }
       }
     },
@@ -174,6 +190,14 @@
       }
     },
     {
+      "id": "first-value",
+      "action": "optional.default",
+      "inputs": {
+        "value": {"node": "first", "output": "text"},
+        "fallback": {"type": "text", "value": "0"}
+      }
+    },
+    {
       "id": "first-cast",
       "action": "core.cast",
       "settings": {
@@ -181,8 +205,8 @@
       },
       "inputs": {
         "value": {
-          "node": "first",
-          "output": "text"
+          "node": "first-value",
+          "output": "value"
         }
       }
     },
@@ -218,6 +242,14 @@
       }
     },
     {
+      "id": "second-value",
+      "action": "optional.default",
+      "inputs": {
+        "value": {"node": "second", "output": "text"},
+        "fallback": {"type": "text", "value": "0"}
+      }
+    },
+    {
       "id": "second-cast",
       "action": "core.cast",
       "settings": {
@@ -225,8 +257,8 @@
       },
       "inputs": {
         "value": {
-          "node": "second",
-          "output": "text"
+          "node": "second-value",
+          "output": "value"
         }
       }
     },
@@ -308,7 +340,8 @@
     },
     {
       "id": "join",
-      "action": "core.join",
+      "action": "array.make",
+      "settings": {"type": "optional<field>"},
       "inputs": {
         "item.0": {
           "node": "code-field",
@@ -351,7 +384,7 @@
         },
         "fields": {
           "node": "join",
-          "output": "values"
+          "output": "array"
         }
       }
     },

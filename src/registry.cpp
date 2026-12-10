@@ -1,3 +1,4 @@
+#include "port_signature.h"
 #include "internal.h"
 #include "io_plugin.h"
 #include "json_value.h"
@@ -103,9 +104,17 @@ const sp_type_descriptor *sp_registry_find_type(
 
 bool sp_registry_type(const sp_registry *registry, const char *name)
 {
-	if (!name || strlen(name) > SP_TYPE_MAX_BYTES)
+	if (!name || strlen(name) > SP_TYPE_EXPRESSION_MAX_BYTES)
 		return false;
-	char item[SP_TYPE_MAX_BYTES + 1];
+	char item[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
+	size_t count = sp_composite_arity(name);
+	if (count) {
+		for (size_t i = 0; i < count; ++i)
+			if (!sp_composite_member(name, i, item, sizeof(item)) ||
+			    !sp_registry_type(registry, item))
+				return false;
+		return true;
+	}
 	if (sp_item_type(name, item, sizeof(item)))
 		return sp_registry_type(registry, item);
 	if (sp_core_type(name) || sp_registry_find_type(registry, name))
@@ -124,7 +133,7 @@ bool sp_callable(const sp_action *action)
 
 static bool port_type(const char *type, bool input)
 {
-	return type && (sp_type(type) || !strcmp(type, "$type") ||
+	return type && (valid_signature(type) || !strcmp(type, "$type") ||
 			       !strcmp(type, "$type[]") ||
 			       (input && !strcmp(type, "any")));
 }
@@ -139,13 +148,23 @@ static bool ports_valid(const sp_port *ports, size_t count, bool input)
 			strchr(port->name, '.') ||
 			!port_type(port->type, input) ||
 			(port->flags & ~(SP_OPTIONAL | SP_INDEXED)) ||
-			(!input && port->flags))
+			(!input && (port->flags & SP_INDEXED)))
 			return false;
 		for (size_t j = 0; j < i; ++j)
 			if (!strcmp(port->name, ports[j].name))
 				return false;
 	}
 	return true;
+}
+
+static uint32_t signature_parameters(const sp_port *ports, size_t count)
+{
+	uint32_t parameters = 0;
+	for (size_t i = 0; i < count; ++i)
+		for (const char *p = ports[i].type; *p; ++p)
+			if (*p == '$' && p[1] >= 'A' && p[1] <= 'Z')
+				parameters |= UINT32_C(1) << (p[1] - 'A');
+	return parameters;
 }
 
 static sp_status record_action(sp_registry *registry, const sp_action *action,
@@ -165,6 +184,9 @@ static sp_status record_action(sp_registry *registry, const sp_action *action,
 		(action->setting_count && !action->settings) ||
 		!ports_valid(action->inputs, action->input_count, true) ||
 		!ports_valid(action->outputs, action->output_count, false))
+		return SP_ERROR;
+	if (signature_parameters(action->outputs, action->output_count) &
+	    ~signature_parameters(action->inputs, action->input_count))
 		return SP_ERROR;
 	for (size_t i = 0; i < action->setting_count; ++i) {
 		const sp_setting *setting = action->settings + i;
@@ -608,6 +630,7 @@ sp_status sp_registry_init(
 	if (sp_json_register_type_v4(&bounded) != SP_OK ||
 		sp_json_register_backing(&planned) != SP_OK ||
 		sp_builtin_register(&host) != SP_OK ||
+		sp_register_new_core(&planned) != SP_OK ||
 		sp_io_register(&planned) != SP_OK ||
 		sp_tak_register(&bounded) != SP_OK ||
 		sp_xml_register(&host) != SP_OK ||

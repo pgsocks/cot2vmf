@@ -259,12 +259,13 @@ static sp_status cot_normalize(void *, uint64_t, const sp_value *const *in,
 
 static const sp_port xml[] = {{"xml", "xml", 0}};
 static const sp_port text[] = {{"text", "text", 0}};
+static const sp_port selected[] = {{"text", "text", SP_OPTIONAL}};
 static const sp_setting expression[] = {
 	{"expression", "text", 1}, {"namespaces", "json", 0}};
 static const sp_action actions[] = {
 	{"xml.parse", "Parse XML", text, 1, xml, 1, nullptr, 0, 0, nullptr,
 		nullptr, xml_parse, nullptr},
-	{"xml.xpath", "Select XPath", xml, 1, text, 1, expression, 2, 0,
+	{"xml.xpath", "Select XPath", xml, 1, selected, 1, expression, 2, 0,
 		xpath_prepare, nullptr, xpath, xpath_destroy},
 	{"cot.validate", "Validate CoT", xml, 1, xml, 1, nullptr, 0, 0, nullptr,
 		nullptr, cot_validate, nullptr},

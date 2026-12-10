@@ -811,11 +811,7 @@ TEST(MemoryPlanner, ClassOutputsAreBoundedAndRejectForeignSlots)
 
 TEST(MemoryPlanner, ForwardingCardsDoNotReserveDuplicateValues)
 {
-	const char *projects[] = {
-		R"({"format":"stream-pipeline/3","records":{},"pipelines":{},
-			"event_queue_capacity":1,
-			"entry":{"name":"main","nodes":[
-			{"id":"source","action":"test.sized"}]}})",
+	std::string project =
 		R"({"format":"stream-pipeline/3","records":{},"pipelines":{},
 			"event_queue_capacity":1,
 			"entry":{"name":"main","nodes":[
@@ -831,7 +827,7 @@ TEST(MemoryPlanner, ForwardingCardsDoNotReserveDuplicateValues)
 			 "settings":{"type":"text"},"inputs":{
 			 "item.0":{"node":"condition","output":"true"},
 			 "item.1":{"node":"condition","output":"false"}}}
-			]}})"};
+			]}})";
 	sp_registry registry = {};
 	sp_diagnostic diagnostic = {};
 	ASSERT_EQ(SP_OK, sp_registry_init(&registry, false, &diagnostic));
@@ -839,21 +835,18 @@ TEST(MemoryPlanner, ForwardingCardsDoNotReserveDuplicateValues)
 		&diagnostic));
 	planned_limit = 16;
 	planned_resident = planned_scratch = planned_output = 0;
-	size_t literals = 0;
-	ASSERT_TRUE(sp_memory_reservation(sp_value_storage_size() + 4, 1,
-		&literals));
-	ASSERT_TRUE(
-	        sp_memory_reservation(sp_value_storage_size(), 1, &literals));
 	size_t baseline = 0;
 	for (size_t i = 0; i < 2; ++i) {
 		sp_graph *graph = nullptr;
-		ASSERT_EQ(SP_OK, sp_compile(&registry, projects[i],
-			std::strlen(projects[i]), &graph, &diagnostic))
+		if (i)
+			project.insert(project.find("abc"), 65536, 'x');
+		ASSERT_EQ(SP_OK, sp_compile(&registry, project.data(),
+			project.size(), &graph, &diagnostic))
 			<< diagnostic.text;
 		if (!i)
 			baseline = sp_graph_memory_bytes(graph);
 		else
-			EXPECT_EQ(baseline + literals,
+			EXPECT_EQ(baseline + 65536,
 			          sp_graph_memory_bytes(graph));
 		sp_graph_destroy(graph);
 	}
@@ -1089,8 +1082,11 @@ TEST(MemoryPlanner, PrimitiveFixedArraysUseBoundedClasses)
 		{"id":"index","action":"array.index","settings":{"type":"u64"},
 		 "inputs":{"array":{"node":"array","output":"array"},
 		 "index":{"type":"u64","value":1}}},
+		{"id":"get","action":"optional.default","inputs":{
+		 "value":{"node":"index","output":"value"},
+		 "fallback":{"type":"u64","value":0}}},
 		{"id":"check","action":"test.array-check","inputs":{"value":{
-		 "node":"index","output":"value"}}}
+		 "node":"get","output":"value"}}}
 		]}})";
 	sp_registry registry = {};
 	sp_graph *graph = nullptr;
@@ -1142,6 +1138,7 @@ static size_t transform_scratch;
 static bool declare_lifetimes;
 static bool fail_transform;
 static std::vector<unsigned> observed_bytes;
+static std::vector<size_t> observed_bounds;
 static std::vector<uintptr_t> output_addresses;
 static std::vector<const sp_value *> retained_results;
 
@@ -1207,9 +1204,11 @@ static sp_status observe_byte(void *, uint64_t, const sp_value *const *inputs,
 }
 
 static sp_status plan_observer(sp_settings, const char *const *,
-	const sp_value_bound *, size_t, const char *const *, sp_value_bound *,
+	const sp_value_bound *inputs, size_t, const char *const *,
+	sp_value_bound *,
 	size_t, sp_action_memory *, sp_diagnostic *)
 {
+	observed_bounds.push_back(inputs[0].bounded ? inputs[0].bytes : 0);
 	return !declare_lifetimes || sp_plan_borrowed_input(0) ?
 		SP_OK : SP_ERROR;
 }
@@ -1272,10 +1271,13 @@ static std::string transform_chain(ChainUse use = ChainUse::Linear)
 	if (use == ChainUse::Retain)
 		project += R"({"id":"a","action":"test.class-source"},
 			{"id":"b","action":"test.class-source"},
-			{"id":"start","action":"core.fallback",
+			{"id":"pick","action":"core.fallback",
 			 "settings":{"type":"octets"},"inputs":{
 			 "item.0":{"node":"a","output":"value"},
-			 "item.1":{"node":"b","output":"value"}}})";
+			 "item.1":{"node":"b","output":"value"}}},
+			{"id":"start","action":"optional.default","inputs":{
+			 "value":{"node":"pick","output":"value"},
+			 "fallback":{"type":"octets","value":""}}})";
 	else
 		project += R"({"id":"start","action":"test.class-source"})";
 	std::string previous = "start";
@@ -1287,9 +1289,11 @@ static std::string transform_chain(ChainUse use = ChainUse::Linear)
 			"\",\"output\":\"value\"}}}";
 		previous = id;
 		if (!i && use == ChainUse::Alias)
-			project += R"(,{"id":"alias","action":"core.fallback",
-				"settings":{"type":"octets"},"inputs":{"item.0":{"node":"step0",
-				"output":"value"}}})";
+			project += R"(,{"id":"alias",
+				"action":"optional.default",
+				"inputs":{"value":{"node":"step0",
+				"output":"value"},
+				"fallback":{"type":"octets","value":""}}})";
 	}
 	const char *sink = use == ChainUse::Retain ? "test.retain" :
 		"test.observe";
@@ -1390,6 +1394,86 @@ TEST_F(TransformStorage, KeepsBranchedAndForwardedResultsReadable)
 		EXPECT_EQ((std::vector<unsigned>{'x' + 8, 'y'}),
 			observed_bytes);
 	}
+}
+
+TEST_F(TransformStorage, ReusesAnUnusedNestedTupleMemberSlot)
+{
+	std::string project = R"({"format":"stream-pipeline/3","records":{},
+		"pipelines":{},"entry":{"name":"main","nodes":[
+		{"id":"source","action":"test.class-source"},
+		{"id":"first","action":"test.advance","inputs":{
+		 "value":{"node":"source","output":"value"}}},
+		{"id":"second","action":"test.advance","inputs":{
+		 "value":{"node":"source","output":"value"}}},
+		{"id":"inner","action":"tuple.pack2","inputs":{
+		 "first":{"node":"first","output":"value"},
+		 "second":{"node":"second","output":"value"}}},
+		{"id":"outer","action":"tuple.pack2","inputs":{
+		 "first":{"node":"inner","output":"tuple"},
+		 "second":{"type":"bool","value":true}}},
+		{"id":"outer-split","action":"tuple.unpack2","inputs":{
+		 "tuple":{"node":"outer","output":"tuple"}}},
+		{"id":"split","action":"tuple.unpack2","inputs":{
+		 "tuple":{"node":"outer-split","output":"first"}}},
+		{"id":"next","action":"test.advance","inputs":{
+		 "value":{"node":"split","output":"first"}}},
+		{"id":"done","action":"test.observe","inputs":{
+		 "value":{"node":"next","output":"value"}}},
+		{"id":"saved","action":"test.observe","inputs":{
+		 "value":{"node":"split","output":"first"}}}
+		]}})";
+	ASSERT_NO_FATAL_FAILURE(compile(project));
+	size_t baseline = sp_graph_memory_bytes(graph);
+	transform_bound += 65536;
+	observed_bounds.clear();
+	ASSERT_NO_FATAL_FAILURE(compile(project));
+	EXPECT_EQ((std::vector<size_t>{transform_bound, transform_bound}),
+		observed_bounds);
+	EXPECT_EQ(baseline + 2 * 65536u, sp_graph_memory_bytes(graph));
+	ASSERT_NO_FATAL_FAILURE(run());
+	EXPECT_FALSE(event.failed);
+	EXPECT_EQ((std::vector<unsigned>{'z', 'y'}), observed_bytes);
+	ASSERT_EQ(3u, output_addresses.size());
+	EXPECT_NE(output_addresses[0], output_addresses[2]);
+	EXPECT_EQ(output_addresses[1], output_addresses[2]);
+
+	project.insert(project.rfind("]}}"), R"(,
+		{"id":"keep-second","action":"test.observe","inputs":{
+		 "value":{"node":"split","output":"second"}}})");
+	ASSERT_NO_FATAL_FAILURE(compile(project));
+	baseline = sp_graph_memory_bytes(graph);
+	transform_bound += 65536;
+	ASSERT_NO_FATAL_FAILURE(compile(project));
+	EXPECT_EQ(baseline + 3 * 65536u, sp_graph_memory_bytes(graph));
+	ASSERT_NO_FATAL_FAILURE(run());
+	EXPECT_FALSE(event.failed);
+	EXPECT_EQ((std::vector<unsigned>{'z', 'y', 'y'}), observed_bytes);
+	ASSERT_EQ(3u, output_addresses.size());
+	EXPECT_NE(output_addresses[0], output_addresses[2]);
+	EXPECT_NE(output_addresses[1], output_addresses[2]);
+}
+
+TEST_F(TransformStorage, KnownNoneKeepsTheFallbacksFiniteBound)
+{
+	const char *project = R"({"format":"stream-pipeline/3","records":{},
+		"pipelines":{},"entry":{"name":"main","nodes":[
+		{"id":"source","action":"test.class-source"},
+		{"id":"none","action":"core.constant",
+		 "settings":{"type":"optional<octets>"},
+		 "inputs":{"value":{"type":"optional<octets>",
+		 "value":{"none":true}}}},
+		{"id":"pick","action":"optional.default","inputs":{
+		 "value":{"node":"none","output":"value"},
+		 "fallback":{"type":"octets","value":"79"}}},
+		{"id":"saved","action":"test.observe","inputs":{
+		 "value":{"node":"pick","output":"value"}}}
+		]}})";
+	observed_bounds.clear();
+	ASSERT_NO_FATAL_FAILURE(compile(project));
+	EXPECT_EQ((std::vector<size_t>{1}), observed_bounds);
+	ASSERT_NO_FATAL_FAILURE(run());
+	EXPECT_FALSE(event.failed);
+	EXPECT_EQ((std::vector<unsigned>{'y'}), observed_bytes);
 }
 
 TEST_F(TransformStorage, OpaqueConsumerMayRetainResultsAcrossRootEvents)

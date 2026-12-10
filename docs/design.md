@@ -192,7 +192,7 @@ round-robin order between batches. Each push consumes a reservation from
 the shared queue. The runner gives each dispatched event a monotonically
 increasing ID. Two messages with the same CoT UID have distinct event IDs.
 Other sources start absent for that event. Each graph runs in dependency
-order, so a join runs after all its connected inputs settle.
+order, so a tuple is packed after all its member inputs settle.
 
 An entry-graph producer can expand a parent into child events. The runner
 drains descendants before resuming the parent's queue. Each child runs in
@@ -232,8 +232,8 @@ Gateway with a zero-wait poll.
 XML source text is parsed without network access, external resources, or DTDs.
 Every build uses a per-parser deny-all resource loader. System libxml2 builds
 require version 2.14 or later. The XPath action compiles one configured
-expression at startup and returns the string value of the result or an
-absent value for an empty node set.
+expression at startup and returns Some with the string value of the result,
+or None for an empty node set.
 [libxml2 parser API][libxml]
 
 The VMF Layout card translates ordered card settings to one profile-independent
@@ -249,14 +249,15 @@ Import `examples/synthetic-v3.flow.json` in the editor and inspect the
 `extract_sample` pipeline for field-specific XPath cards. The entry passes
 the result as one typed sample record to `build_payload`. That pipeline
 counts the sample array, calls `last_sample` for the second wire occurrence,
-and joins all field assignments. The entry encodes the returned payload for
-C and D and sends the datagrams to loopback ports 42021 and 42022.
+and collects the optional field assignments in a fixed-size array. The entry
+encodes the returned payload for C and D and sends the datagrams to
+loopback ports 42021 and 42022.
 
 The named-pipelines acceptance scenario reloads the same project with a UDP
 source and ephemeral receiver ports. Three input messages share a CoT UID.
-The first has code 17. The second omits the code, and the `recover_code`
-pipeline returns 23. The third supplies note `XYZ` and a malformed code
-that the failed clause replaces with 31. The check decodes both datagrams
+The first has code 17. The second omits the code and receives the configured
+default of 23. The third supplies note `XYZ` and a malformed code that the
+failed clause replaces with 31. The check decodes both datagrams
 per event and compares their message identities, repeated samples, optional
 note, five bits, and octet tag.
 

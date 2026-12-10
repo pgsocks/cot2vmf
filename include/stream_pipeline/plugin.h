@@ -24,6 +24,7 @@ extern "C" {
 /* Default limits used by existing cards, type names, and nesting. */
 #define SP_VALUE_MAX_BYTES (8u * 1024u * 1024u)
 #define SP_TYPE_MAX_BYTES 31u
+#define SP_TYPE_EXPRESSION_MAX_BYTES 1023u
 #define SP_VALUE_MAX_DEPTH 512u
 
 /* Immutable, typed value. NULL is absence. An owned reference can outlive
@@ -140,13 +141,27 @@ sp_value *sp_make_octets_class(const void *data, size_t size,
 sp_value *sp_make_bits_class(const void *data, size_t count,
 	size_t class_index);
 
-/* Copy the type string and each item. "tuple" permits heterogeneous
- * items and NULL slots. T[N] uses a decimal length N matching count and
- * requires a present value of type T at every position. The legacy T[]
- * form accepts any count. items may be NULL for count zero. The item pointer
- * list must fit in addressable memory. Nesting counts this sequence and is
- * bounded by SP_VALUE_MAX_DEPTH. Members are independently copied to
- * host-allocated storage; unsupported backed members cause failure.
+/* Tuple and Optional constructors retain immutable members on success.
+ * The supplied type is the full concrete signature, e.g. "tuple<u64,text>"
+ * or "optional<u64>". All tuple positions require a matching present value.
+ * For an Optional, pass NULL for None. sp_get_count returns zero for None
+ * and one for Some; sp_get_item borrows the item. Failure returns NULL
+ * without changing ownership. Class constructors accept in-pool members.
+ */
+sp_value *sp_make_tuple(const char *type, const sp_value *const *items,
+	size_t count);
+sp_value *sp_make_tuple_class(const char *type, const sp_value *const *items,
+	size_t count, size_t class_index);
+sp_value *sp_make_optional(const char *type, const sp_value *item);
+sp_value *sp_make_optional_class(const char *type, const sp_value *item,
+	size_t class_index);
+/* Wrapper allocation class size for a concrete tuple or optional type.
+ * Member storage is reserved separately. Invalid types return zero. */
+size_t sp_composite_allocation_size(const char *type);
+
+/* Copy a typed list and its members. T[N] requires exactly N matching
+ * members. Legacy T[] accepts any count. items may be NULL for count zero.
+ * Copies live in host storage; unsupported backed members cause failure.
  */
 sp_value *sp_make_sequence(
 	const char *type, const sp_value *const *items, size_t count);
@@ -350,7 +365,10 @@ sp_backing *sp_unsafe_get_backing_handle(
 sp_value *sp_make_copyable_object(const sp_type_descriptor *type, void *data,
 	void (*destroy)(void *data), void *(*copy)(const void *data));
 
-/* An optional input receives NULL on absence. An omitted output is absent.
+/* An SP_OPTIONAL input of type T receives a borrowed T or NULL.
+ * An SP_OPTIONAL output of type T publishes optional<T>. Omitting that
+ * output produces None. To publish an optional<T> explicitly, declare
+ * that type without the SP_OPTIONAL flag.
  * An indexed port expands to name.0, name.1, ... in ascending order.
  * "$type" and "$type[]" resolve using the action's string setting "type".
  * A T[] input descriptor accepts exact T[N] lengths in version 3 flows.
@@ -388,9 +406,10 @@ typedef sp_status (*sp_prepare)(void **state, sp_settings settings,
 typedef sp_status (*sp_open)(void *state, sp_diagnostic *diagnostic);
 
 /* The runner retains emitted values on success. The caller keeps ownership
- * of its reference. Emit one non-NULL value per output at most once. Return
- * SP_ERROR if emit rejects a value. An error discards all
- * outputs from the invocation. Emit and its context expire on return.
+ * of its reference. Emit each required output once on success and each
+ * optional output at most once. Return SP_ERROR if emit rejects a value.
+ * An error discards all outputs from the invocation. Emit and its context
+ * expire on return.
  */
 typedef sp_status (*sp_emit)(void *context, size_t port, const sp_value *value);
 
@@ -486,7 +505,8 @@ static inline bool sp_event_try_reserve(
 }
 
 /* Transfer one event to the queue by retaining its output values. Supply
- * one slot per declared output in declaration order, with NULL for absence.
+ * one value per declared output in declaration order. For a legacy
+ * SP_OPTIONAL output, NULL publishes None and a T publishes Some(T).
  * A successful push consumes the permit. The caller keeps its references.
  * Push with a stale/reused permit or an invalid output returns SP_ERROR.
  * Unused permits are returned automatically when the poll returns. */
@@ -588,6 +608,14 @@ bool sp_plan_fresh_output(size_t class_index, size_t port);
  * output, or kept by an SDK or by the action's state.
  */
 bool sp_plan_borrowed_input(size_t port);
+/* The output at output_path comes from the input at input_path. Paths
+ * contain zero-based tuple/optional member digits (0..2), or are empty
+ * for the whole value. Declare every possible forwarding route for this
+ * input. All other references to it must expire with the callback.
+ * Multiple possible sources for a single output path are permitted.
+ * Both paths must resolve to the same concrete type. */
+bool sp_plan_forward_member(size_t output, const char *output_path,
+	size_t input, const char *input_path);
 
 /* Plan memory without external I/O or side effects. Types and bounds are
  * borrowed for the call. Write one bound per resolved output and the

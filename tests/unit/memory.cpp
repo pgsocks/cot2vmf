@@ -263,8 +263,11 @@ TEST(FlowMemory, CopiesSequenceOutOfThePool)
 		ASSERT_NE(nullptr, scope.pool);
 		sp_value *item = sp_make_text("abc", 3);
 		ASSERT_NE(nullptr, item);
-		const sp_value *items[] = {item, nullptr};
-		sp_value *tuple = sp_internal_make_sequence("tuple", items, 2);
+		sp_value *none = sp_make_optional("optional<bool>", nullptr);
+		const sp_value *items[] = {item, none};
+		sp_value *tuple = sp_make_tuple("tuple<text,optional<bool>>",
+			items, 2);
+		sp_value_release(none);
 		ASSERT_NE(nullptr, tuple);
 		copy = sp_value_copy(tuple);
 		ASSERT_NE(nullptr, copy);
@@ -275,7 +278,9 @@ TEST(FlowMemory, CopiesSequenceOutOfThePool)
 	sp_span bytes = sp_get_span(sp_get_item(copy, 0));
 	ASSERT_EQ(3u, bytes.size);
 	EXPECT_EQ(0, memcmp(bytes.data, "abc", 3));
-	EXPECT_EQ(nullptr, sp_get_item(copy, 1));
+	ASSERT_NE(nullptr, sp_get_item(copy, 1));
+	EXPECT_STREQ("optional<bool>", sp_value_type(sp_get_item(copy, 1)));
+	EXPECT_EQ(0u, sp_get_count(sp_get_item(copy, 1)));
 	sp_value_release(copy);
 	EXPECT_EQ(nullptr, sp_value_copy(nullptr));
 }
@@ -931,8 +936,9 @@ TEST(FlowMemory, ClassSequenceCopiesMembersAndRejectsBacking)
 	sp_memory_pool *previous = sp_memory_use(pool);
 	sp_memory_account *old = sp_memory_use_account(account);
 	const sp_value *unsupported[] = {backed};
-	EXPECT_EQ(nullptr, sp_make_sequence_class_copy("tuple", unsupported, 1,
-		0, 1, 2));
+	std::string type = std::string(sp_value_type(backed)) + "[1]";
+	EXPECT_EQ(nullptr, sp_make_sequence_class_copy(type.c_str(),
+		unsupported, 1, 0, 1, 2));
 	sp_value *copy = sp_make_sequence_class_copy("text[1][1]", items, 1,
 		0, 1, 2);
 	ASSERT_NE(nullptr, copy);
@@ -947,6 +953,43 @@ TEST(FlowMemory, ClassSequenceCopiesMembersAndRejectsBacking)
 	EXPECT_EQ(0, memcmp(span.data, "abc", 3));
 	sp_value_release(copy);
 	sp_value_release(backed);
+	sp_memory_use_account(old);
+	sp_memory_use(previous);
+	sp_memory_pool_release(pool);
+}
+
+TEST(FlowMemory, LongShrinkingListTypesFitTailViewClasses)
+{
+	const char *element = "tuple<optional<u64>,optional<text>>";
+	std::string type = std::string(element) + "[2]";
+	sp_value *a = sp_make_optional("optional<u64>", nullptr);
+	sp_value *b = sp_make_optional("optional<text>", nullptr);
+	const sp_value *members[] = {a, b};
+	sp_value *tuple = sp_make_tuple(element, members, 2);
+	const sp_value *items[] = {tuple, tuple};
+	sp_value *list = sp_make_sequence(type.c_str(), items, 2);
+	ASSERT_NE(nullptr, list);
+	sp_value_release(tuple);
+	sp_value_release(a);
+	sp_value_release(b);
+	const sp_memory_class_layout layout = {
+		0, 0, sp_value_allocation_size(type.size() + 1), 2};
+	sp_memory_pool *pool = sp_memory_pool_create_classes(4096, 1,
+		&layout, 1);
+	ASSERT_NE(nullptr, pool);
+	auto *previous = sp_memory_use(pool);
+	auto *account = sp_memory_account_at(pool, 0, 4096);
+	auto *old = sp_memory_use_account(account);
+	sp_value *tail = sp_array_tail_class(list, 0);
+	sp_value *empty = sp_array_tail_class(tail, 0);
+	EXPECT_EQ(std::string(element) + "[1]",
+		tail ? sp_value_type(tail) : "");
+	EXPECT_EQ(std::string(element) + "[0]",
+		empty ? sp_value_type(empty) : "");
+	sp_value_release(list);
+	EXPECT_EQ(1u, sp_get_count(tail));
+	sp_value_release(tail);
+	sp_value_release(empty);
 	sp_memory_use_account(old);
 	sp_memory_use(previous);
 	sp_memory_pool_release(pool);
@@ -1456,18 +1499,18 @@ TEST(FlowMemory, CompileRejectsExactShapeOverflowBeforePrepare)
 	EXPECT_EQ(0u, prepares);
 }
 
-TEST(FlowMemory, CompileRejectsUnboundedRecursiveTupleArguments)
+TEST(FlowMemory, CompilesRecursiveArgumentsWithConcreteTupleShape)
 {
 	program_scope program;
 	ASSERT_EQ(SP_OK, sp_registry_init(
 		&program.registry, false, &program.diag));
-	EXPECT_EQ(SP_ERROR, program.compile(R"({
+	EXPECT_EQ(SP_OK, program.compile(R"({
 		"format":"stream-pipeline/3",
 		"records":{},
 		"pipelines":{"walk":{
 			"inputs":{"items":{"type":"u64[N]"},
-				  "acc":{"type":"tuple"}},
-			"result":{"type":"tuple"},
+				  "acc":{"type":"tuple<u64,text>"}},
+			"result":{"type":"tuple<u64,text>"},
 			"decreases":"items",
 			"clauses":[
 				{"patterns":{"items":{"tag":"empty"}},
@@ -1483,10 +1526,7 @@ TEST(FlowMemory, CompileRejectsUnboundedRecursiveTupleArguments)
 			{"id":"input","action":"file.read",
 			 "settings":{"path":"/unopened","max_bytes":1}}
 		]}
-	})"));
-	EXPECT_NE(nullptr, strstr(program.diag.text,
-		"recursive input has no bounded tuple shape"))
-		<< program.diag.text;
+	})")) << program.diag.text;
 }
 
 static sp_status prepare_probe(void **state, sp_settings,
