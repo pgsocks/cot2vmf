@@ -1,6 +1,9 @@
-add_library(stream_vmf_static STATIC vmf.cpp header_card.cpp decode_cards.cpp
+add_library(stream_vmf MODULE vmf.cpp header_card.cpp decode_cards.cpp
 	codec_storage.cpp)
-target_include_directories(stream_vmf_static INTERFACE
-	"${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(stream_vmf_static PRIVATE
-	sp_plugin_support stream_json_values vmf::schema_json yyjson)
+target_link_libraries(stream_vmf PRIVATE
+	sp_plugin_support stream_json_values vmf::schema_json)
+target_link_options(stream_vmf PRIVATE "LINKER:--exclude-libs,ALL")
+set_target_properties(stream_vmf PROPERTIES
+	PREFIX "" CXX_VISIBILITY_PRESET hidden INSTALL_RPATH "$ORIGIN"
+	LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/src")
+install(TARGETS stream_vmf LIBRARY DESTINATION "${runtime_install_dir}")

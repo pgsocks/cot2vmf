@@ -3,7 +3,7 @@
 #include "io_plugin.h"
 #include "json_value.h"
 #include "memory.h"
-#include "vmf_plugin.h"
+#include "plugins/vmf/vmf_plugin.h"
 
 #include <stream_pipeline/json_plugin.h>
 
@@ -559,15 +559,6 @@ static sp_status register_subcards(registration *transaction,
 	return entry(&host);
 }
 
-static sp_status register_vmf_subcards(registration *transaction)
-{
-	static const char *const settings[] = {"elements"};
-	static const sp_subcard layout = {
-		"vmf.message", "layout", "Message fields", SP_SUBCARD_VMF_LAYOUT,
-		settings, SP_COUNT(settings), nullptr, 0};
-	return add_subcard(transaction, &layout);
-}
-
 static sp_host_v4 host_v4(registration *transaction)
 {
 	return {SP_ABI_V4, transaction, add_action, add_type, add_producer,
@@ -629,8 +620,6 @@ sp_status sp_registry_init(
 		sp_register_new_core(&planned) != SP_OK ||
 		sp_register_array_each(&planned) != SP_OK ||
 		sp_io_register(&planned) != SP_OK ||
-		sp_vmf_register_v5(&planned) != SP_OK ||
-		register_vmf_subcards(&transaction) != SP_OK ||
 		(json && sp_json_register_v5(&planned) != SP_OK) ||
 		transaction.failed) {
 		sp_registry_destroy(registry);
@@ -766,10 +755,16 @@ sp_status sp_registry_load(
 	}
 	auto subcards = reinterpret_cast<sp_register_subcards_fn_v1>(
 		dlsym(module, SP_SUBCARD_MODULE_ENTRY_V1));
-	if (register_module(registry, v5, v4, entry, legacy, subcards) != SP_OK) {
+	auto *vmf = static_cast<const sp_vmf_compiler *>(
+		dlsym(module, SP_VMF_COMPILER_ENTRY));
+	if ((vmf && (registry->vmf || !v5 || !subcards)) ||
+	    register_module(registry, v5, v4, entry, legacy, subcards) !=
+		    SP_OK) {
 		dlclose(module);
 		return sp_fail(diag, "registration failed for %s", path);
 	}
+	if (vmf)
+		registry->vmf = vmf;
 	registry->modules[registry->module_count++] = module;
 	return SP_OK;
 }
@@ -779,6 +774,7 @@ void sp_registry_destroy(sp_registry *registry)
 	while (registry->backing_lease_count)
 		sp_backing_lease_release(registry->backing_leases[
 			--registry->backing_lease_count]);
+	registry->vmf = nullptr;
 	while (registry->module_count)
 		dlclose(registry->modules[--registry->module_count]);
 	registry->count = 0;
@@ -849,7 +845,7 @@ char *sp_catalog(const sp_registry *registry)
 	yyjson_mut_doc_set_root(doc, array);
 	for (size_t i = 0; i < registry->count; ++i) {
 		const sp_action *action = registry->actions[i];
-		if (sp_vmf_internal_action(action))
+		if (registry->vmf && registry->vmf->internal_action(action))
 			continue;
 		yyjson_mut_val *obj = yyjson_mut_obj(doc);
 		yyjson_mut_arr_append(array, obj);

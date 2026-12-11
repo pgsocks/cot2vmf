@@ -8,6 +8,7 @@
 #define SP_LABEL_LIMIT SP_OUTCOME_LABEL_MAX_BYTES
 
 struct sp_backing_lease;
+struct sp_vmf_compiler;
 
 struct sp_registry {
 	const sp_action *actions[256];
@@ -33,6 +34,7 @@ struct sp_registry {
 	size_t backing_lease_count;
 	const sp_subcard *subcards[256];
 	size_t subcard_count;
+	const sp_vmf_compiler *vmf;
 };
 
 struct sp_graph;

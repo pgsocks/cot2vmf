@@ -115,6 +115,7 @@ def udp_send(conn, data, port):
 
 
 def decoded(runner, root, layout, profile, bytes_):
+    modules = module_options(runner, "vmf")
     encoded = root / f"vmf-{profile}.bin"
     report = root / f"decoded-{profile}.json"
     encoded.write_bytes(bytes_)
@@ -126,7 +127,7 @@ def decoded(runner, root, layout, profile, bytes_):
         card("octets", "core.cast", {"type": "octets"}, value=output("serialize", "text")),
         card("report", "file.write", {"path": str(report)}, data=output("octets", "value")),
     ], f"decoder-{profile}.json")
-    run(runner, "run", path)
+    run(runner, *modules, "run", path)
     return json.loads(report.read_text())
 
 
@@ -151,14 +152,14 @@ def set_output_ports(nodes, sink_c, sink_d):
             node["settings"]["port"] = socket_.getsockname()[1]
 
 
-def transport_modules(runner):
+def module_options(runner, *modules):
     directory = Path(runner).parent
-    return ("--module", directory / "stream_xml.so",
-            "--module", directory / "stream_tak.so")
+    return tuple(arg for module in modules
+                 for arg in ("--module", directory / f"stream_{module}.so"))
 
 
 def translate(runner, root, udp=False):
-    modules = transport_modules(runner)
+    modules = module_options(runner, "xml", "tak", "vmf")
     with bound_udp() as sink_c, bound_udp() as sink_d, bound_udp() as sender:
         nodes = json.loads(SYNTHETIC.read_text())["nodes"]
         set_output_ports(nodes, sink_c, sink_d)
@@ -188,7 +189,7 @@ def translate(runner, root, udp=False):
 
 
 def named_pipelines(runner, root):
-    modules = transport_modules(runner)
+    modules = module_options(runner, "xml", "tak", "vmf")
     project = json.loads(SYNTHETIC_V3.read_text())
     nodes = project["entry"]["nodes"]
     layout = next(node for node in nodes if node["id"] == "layout")
@@ -234,6 +235,7 @@ def named_pipelines(runner, root):
 
 
 def vmf_layouts(runner, root):
+    modules = module_options(runner, "vmf")
     elements = [{"optional": [
         {"repeat": {"count": 2, "body": [
             {"key": "present", "type": "bool"},
@@ -277,7 +279,7 @@ def vmf_layouts(runner, root):
                      payload=output("assemble", "payload")),
                 card("write", "file.write", {"path": str(target)}, data=output("encode", "data")),
             ])
-            run(runner, "run", flow)
+            run(runner, *modules, "run", flow)
             packets.append(target.read_bytes())
         assert packets[0] == packets[1], profile
         report = decoded(runner, root, layout, profile, packets[0])
@@ -301,19 +303,21 @@ def vmf_layouts(runner, root):
         encoder,
         card("write", "file.write", {"path": str(target)}, data=output("encode", "data")),
     ]
-    result = subprocess.run([runner, "run", flow_file(root, nodes)], cwd=ROOT,
-                            text=True, capture_output=True, timeout=TIMEOUT)
+    result = subprocess.run([runner, *modules, "run", flow_file(root, nodes)],
+                            cwd=ROOT, text=True, capture_output=True, timeout=TIMEOUT)
     assert "explicit layout rebinding" in result.stdout and not target.exists(), result
 
     nodes.append(card("rebind", "vmf.rebind", {"max_working_bytes": 65536}, layout=output("other", "layout"),
                       payload=output("assemble", "payload")))
     encoder["inputs"]["payload"] = output("rebind", "payload")
-    run(runner, "run", flow_file(root, nodes))
+    run(runner, *modules, "run", flow_file(root, nodes))
     report = decoded(runner, root, other, "C", target.read_bytes())
     assert report["identity"]["number"] == 2, report
 
 
 def vmf_message(runner, root):
+    modules = module_options(runner, "vmf")
+
     def literal(type_, value):
         return {"type": type_, "value": value}
 
@@ -336,8 +340,8 @@ def vmf_message(runner, root):
                 card("write", "file.write", {"path": str(packet)},
                      data=output("encode", "data")),
             ], native=True)
-            run(runner, "validate", flow)
-            events = logged(run(runner, "run", flow))
+            run(runner, *modules, "validate", flow)
+            events = logged(run(runner, *modules, "run", flow))
             assert any(row["node"] == "message" and row["status"] == "ok"
                        for row in events), events
             wire = packet.read_bytes()
@@ -368,8 +372,9 @@ def vmf_message(runner, root):
     packet = root / "message-D.bin"
     packet.unlink()
     constants.write_text(json.dumps(project))
-    missing = subprocess.run([runner, "run", constants], cwd=ROOT, text=True,
-                             capture_output=True, timeout=TIMEOUT)
+    missing = subprocess.run([runner, *modules, "run", constants],
+                             cwd=ROOT, text=True, capture_output=True,
+                             timeout=TIMEOUT)
     assert (missing.returncode and "length_required at code" in missing.stdout
             and not packet.exists()), missing
 
@@ -396,12 +401,14 @@ def vmf_message(runner, root):
     limited = json.loads(nested.read_text())
     limited["entry"]["nodes"][1]["settings"]["max_working_bytes"] = 1
     nested.write_text(json.dumps(limited))
-    failed = subprocess.run([runner, "run", nested], cwd=ROOT, text=True,
-                            capture_output=True, timeout=TIMEOUT)
+    failed = subprocess.run([runner, *modules, "run", nested],
+                            cwd=ROOT, text=True, capture_output=True,
+                            timeout=TIMEOUT)
     assert failed.returncode and "VMF" in (failed.stdout + failed.stderr), failed
 
 
 def vmf_shared_buffer(runner, root):
+    modules = module_options(runner, "vmf")
     readings = [3, 7]
     settings = {"message_number": "K01.1", "message_standard": "MIL-STD-6017B",
                 "elements": [{"key": "sample", "number_of_bits": 5}]}
@@ -423,7 +430,7 @@ def vmf_shared_buffer(runner, root):
         def send(budget):
             project["buffer_pool_bytes"] = budget
             path.write_text(json.dumps(project))
-            rows = logged(run(runner, "run", path))
+            rows = logged(run(runner, *modules, "run", path))
             assert sum(row["node"] == "send" and row["status"] == "ok" for row in rows) == 2, rows
             return [sink.recv(1024) for _ in readings]
 
@@ -437,6 +444,8 @@ def vmf_shared_buffer(runner, root):
 
 
 def vmf_controls(runner, root):
+    modules = module_options(runner, "vmf")
+
     def literal(type_, value):
         return {"type": type_, "value": value}
 
@@ -480,8 +489,8 @@ def vmf_controls(runner, root):
              data=output("encode", "data")),
     ]
     path = flow_file(root, nodes)
-    run(runner, "validate", path)
-    run(runner, "run", path)
+    run(runner, *modules, "validate", path)
+    run(runner, *modules, "run", path)
     actual = decoded(runner, root, layout, "D", packet.read_bytes())
     assert actual["fields"] == [
         {"key": "reading", "occurrence": [i], "type": "u64", "value": value}
@@ -490,7 +499,7 @@ def vmf_controls(runner, root):
 
     batch = next(node for node in nodes if node["id"] == "batch")
     batch["settings"]["max_items"] = 1
-    limited = subprocess.run([runner, "run", flow_file(root, nodes)],
+    limited = subprocess.run([runner, *modules, "run", flow_file(root, nodes)],
                              cwd=ROOT, text=True, capture_output=True,
                              timeout=TIMEOUT)
     assert limited.returncode and "max_items" in limited.stdout, limited
@@ -502,12 +511,12 @@ def vmf_controls(runner, root):
              values=literal("u64[]", []), occurrences=literal("u64[][]", [])),
     ])
     assert any(row["node"] == "empty" and row["status"] == "ok"
-               for row in logged(run(runner, "run", empty)))
+               for row in logged(run(runner, *modules, "run", empty)))
 
     for setting in ("max_encoded_bytes", "max_working_bytes"):
         saved = encoder["settings"][setting]
         encoder["settings"][setting] = 1
-        limited = subprocess.run([runner, "run", flow_file(root, nodes)],
+        limited = subprocess.run([runner, *modules, "run", flow_file(root, nodes)],
                                  cwd=ROOT, text=True, capture_output=True,
                                  timeout=TIMEOUT)
         assert limited.returncode and "limit" in (limited.stdout + limited.stderr), limited
@@ -516,8 +525,8 @@ def vmf_controls(runner, root):
     packet.unlink()
     batch["inputs"]["values"]["value"].append(33)
     batch["inputs"]["occurrences"]["value"].append([2])
-    failure = subprocess.run([runner, "run", flow_file(root, nodes)], cwd=ROOT,
-                             text=True, capture_output=True, timeout=TIMEOUT)
+    failure = subprocess.run([runner, *modules, "run", flow_file(root, nodes)],
+                             cwd=ROOT, text=True, capture_output=True, timeout=TIMEOUT)
     assert (failure.returncode and "unused VMF field" in failure.stdout
             and not packet.exists()), failure
     batch["inputs"]["values"]["value"].pop()
@@ -527,8 +536,8 @@ def vmf_controls(runner, root):
     controls["inputs"]["item.2"] = output("extra-count", "control")
     nodes.append(card("extra-count", "vmf.repeat-count", {"key": "extras"},
                       value=literal("u64", 1)))
-    failure = subprocess.run([runner, "run", flow_file(root, nodes)], cwd=ROOT,
-                             text=True, capture_output=True, timeout=TIMEOUT)
+    failure = subprocess.run([runner, *modules, "run", flow_file(root, nodes)],
+                             cwd=ROOT, text=True, capture_output=True, timeout=TIMEOUT)
     assert (failure.returncode and "unused VMF control" in failure.stdout
             and not packet.exists()), failure
     nodes.pop()
@@ -537,7 +546,7 @@ def vmf_controls(runner, root):
     # A literal is checked at compile time when its field has a startup layout.
     nodes.append(card("bad", "vmf.field.u64", {"key": "note"},
                       layout=ref, value=literal("u64", 256)))
-    failure = subprocess.run([runner, "validate", flow_file(root, nodes)],
+    failure = subprocess.run([runner, *modules, "validate", flow_file(root, nodes)],
                              cwd=ROOT, text=True, capture_output=True,
                              timeout=TIMEOUT)
     assert failure.returncode and "VMF field note" in failure.stderr, failure
@@ -546,7 +555,7 @@ def vmf_controls(runner, root):
     nodes.pop()
     nodes.append(card("bad-type", "vmf.field.octets", {"key": "note"},
                       layout=ref, value=output("read", "data")))
-    failure = subprocess.run([runner, "validate", flow_file(root, nodes)],
+    failure = subprocess.run([runner, *modules, "validate", flow_file(root, nodes)],
                              cwd=ROOT, text=True, capture_output=True,
                              timeout=TIMEOUT)
     assert (failure.returncode and
@@ -570,7 +579,7 @@ def vmf_header_flow(root, settings):
 
 
 def vmf_precedence(runner, root):
-    modules = transport_modules(runner)
+    modules = module_options(runner, "xml", "tak", "vmf")
     for chosen, expected in [
         (None, {"C": 7, "D": 0}),
         ({"precedence": "priority"}, {"C": 6, "D": 1}),
@@ -614,6 +623,7 @@ def vmf_precedence(runner, root):
                             text=True, capture_output=True, timeout=TIMEOUT)
     assert result.returncode and "VMF" in result.stderr, result
 
+    modules = module_options(runner, "vmf")
     for profile in ("C", "D"):
         response = targets[profile]
         report = root / "response.json"
@@ -631,7 +641,7 @@ def vmf_precedence(runner, root):
                  layout=output("layout", "layout"), header=output("header", "header")),
             card("write", "file.write", {"path": str(response)}, data=output("encode", "data")),
         ])
-        run(runner, "run", flow)
+        run(runner, *modules, "run", flow)
         flow = flow_file(root, [
             card("read", "file.read", {"path": str(response), "max_bytes": response.stat().st_size}),
             card("inspect", "vmf.inspect-envelope", {"profile": profile, "max_working_bytes": 2097152},
@@ -641,7 +651,7 @@ def vmf_precedence(runner, root):
             card("octets", "core.cast", {"type": "octets"}, value=output("json", "text")),
             card("write", "file.write", {"path": str(report)}, data=output("octets", "value")),
         ])
-        run(runner, "run", flow)
+        run(runner, *modules, "run", flow)
         actual = json.loads(report.read_text())
         assert actual["header_octets"] == response.stat().st_size, actual
         assert actual["originator"] == 472 and actual["recipients"] == [473], actual
@@ -664,7 +674,7 @@ def vmf_precedence(runner, root):
              layout=output("layout", "layout"), header=output("header", "header")),
         card("write", "file.write", {"path": str(response)}, data=output("encode", "data")),
     ])
-    run(runner, "run", flow)
+    run(runner, *modules, "run", flow)
     flow = flow_file(root, [
         card("read", "file.read", {"path": str(response), "max_bytes": response.stat().st_size}),
         card("inspect", "vmf.inspect-envelope", {"profile": "C", "max_working_bytes": 2097152},
@@ -674,13 +684,14 @@ def vmf_precedence(runner, root):
         card("octets", "core.cast", {"type": "octets"}, value=output("json", "text")),
         card("save", "file.write", {"path": str(report)}, data=output("octets", "value")),
     ])
-    run(runner, "run", flow)
+    run(runner, *modules, "run", flow)
     actual = json.loads(report.read_text())
     assert actual["originator"] == "ALPHA" and actual["recipients"] == ["BRAVO"], actual
     assert actual["information_addressees"] == ["CHARLIE"], actual
 
 
 def vmf_typed_decode(runner, root):
+    modules = module_options(runner, "vmf")
     packet = root / "typed-packet.bin"
     value = root / "typed-value.txt"
     report = root / "typed-report.json"
@@ -721,7 +732,7 @@ def vmf_typed_decode(runner, root):
         ]
 
     path = flow_file(root, nodes + report_nodes("decode"))
-    run(runner, "run", path)
+    run(runner, *modules, "run", path)
     assert value.read_text() == "119"
     decoded = json.loads(report.read_text())
     assert decoded["profile"] == "C"
@@ -743,19 +754,19 @@ def vmf_typed_decode(runner, root):
         card("select", "vmf.select-field", {"descriptor": 1, "key": "reading",
              "type": "text", "max_output_bytes": 0}, pdu=output("decode", "pdu")),
     ]
-    limited = subprocess.run([runner, "run", flow_file(root, bounded)], cwd=ROOT,
-                             text=True, capture_output=True, timeout=TIMEOUT)
+    limited = subprocess.run([runner, *modules, "run", flow_file(root, bounded)],
+                             cwd=ROOT, text=True, capture_output=True, timeout=TIMEOUT)
     assert limited.returncode and "max_output_bytes" in limited.stdout, limited
 
     packet.write_bytes(original + b"\x00")
     path = flow_file(root, nodes + report_nodes("decode"))
-    failure = subprocess.run([runner, "run", path], cwd=ROOT, text=True,
+    failure = subprocess.run([runner, *modules, "run", path], cwd=ROOT, text=True,
                              capture_output=True, timeout=TIMEOUT)
     assert f"VMF PDU has trailing input at byte {len(original)}" in failure.stdout, failure
 
     packet.write_bytes(bytes.fromhex("ef00000015000000"))
     inspect = card("inspect", "vmf.inspect-envelope", {"profile": "D", "max_working_bytes": 2097152}, data=data)
-    run(runner, "run", flow_file(root, [read, inspect] + report_nodes("inspect")))
+    run(runner, *modules, "run", flow_file(root, [read, inspect] + report_nodes("inspect")))
     decoded = json.loads(report.read_text())
     assert decoded["profile"] == "D" and decoded["wire_version"] == 15
     assert decoded["header_octets"] == 8 and decoded["messages"] == []
@@ -887,7 +898,7 @@ def tak(runner, root, encoder, protobuf, named=False, multiple=False):
         else:
             messages = (message,)
         with active(runner, path, "--events", str(count),
-                    options=transport_modules(runner)) as proc:
+                    options=module_options(runner, "xml", "tak")) as proc:
             try:
                 client, _ = sock.accept()
             except TimeoutError:
@@ -908,9 +919,7 @@ def plugins(runner, root, module):
     options = ["--no-static-json", "--module", module]
     assert linked == json.loads(run(runner, *options, "catalog"))
     assert types == json.loads(run(runner, *options, "types"))
-    assert {"json", "layout", "field", "payload"} <= {
-        type_["name"] for type_ in types
-    }
+    assert "json" in {type_["name"] for type_ in types}
     for suffix, args in [("linked", []), ("shared", options)]:
         source = root / "source.json"
         source.write_text('{"a/b":[0,18446744073709551615]}')
@@ -935,7 +944,7 @@ def plugins(runner, root, module):
 def transport_catalog(runner):
     xml_cards = {"xml.parse", "xml.xpath", "cot.validate", "cot.normalize"}
     tak_cards = {"tak.server", "tak.datagram"}
-    modules = transport_modules(runner)
+    modules = module_options(runner, "xml", "tak")
 
     def catalog(*options):
         return {item["name"] for item in json.loads(run(runner, *options, "catalog"))}
@@ -945,6 +954,32 @@ def transport_catalog(runner):
     assert "xml" not in {item["name"] for item in json.loads(run(runner, "types"))}
     assert catalog(*modules[:2]) == lean | xml_cards
     assert catalog(*modules) == lean | xml_cards | tak_cards
+
+
+def vmf_module(runner, root):
+    def actions(*options):
+        return {item["name"] for item in json.loads(run(runner, *options, "catalog"))}
+
+    def types(*options):
+        return {item["name"] for item in json.loads(run(runner, *options, "types"))}
+
+    vmf_types = {"layout", "field", "payload", "vmf.control"}
+    assert not any(action.startswith("vmf.") for action in actions())
+    assert types().isdisjoint(vmf_types)
+    flow = flow_file(root, [
+        card("source", "file.read", {"path": str(FIXTURE),
+             "max_bytes": FIXTURE.stat().st_size}),
+        card("layout", "vmf.layout", {"message_number": "K01.1",
+             "message_standard": "MIL-STD-6017B", "elements": []}),
+    ])
+    missing = subprocess.run([runner, "validate", flow], cwd=ROOT,
+                             text=True, capture_output=True, timeout=TIMEOUT)
+    assert missing.returncode and "unknown action vmf.layout" in missing.stderr, missing
+
+    options = module_options(runner, "vmf")
+    assert {"vmf.layout", "vmf.encode-c", "vmf.encode-d"} <= actions(*options)
+    assert vmf_types <= types(*options)
+    run(runner, *options, "validate", flow)
 
 
 def nested_tuples(runner, root):
@@ -1556,6 +1591,7 @@ def run_scenario(scenario, runner, module, encoder, consumer, lattice_events_mod
             "tak-multiple": lambda: tak(runner, root, encoder, protobuf=False, multiple=True),
             "plugins": lambda: plugins(runner, root, module),
             "transport-modules": lambda: transport_catalog(runner),
+            "vmf-module": lambda: vmf_module(runner, root),
             "json-child-events": lambda: json_child_events(runner, root),
             "nested-tuples": lambda: nested_tuples(runner, root),
             "optional-readings": lambda: optional_readings(runner, root),

@@ -1326,9 +1326,9 @@ bool sp_literal_memory_required(const sp_value *value, size_t *total)
 	if (!value)
 		return true;
 	const char *type = sp_value_type(value);
-	if (!strcmp(type, "field") || !strcmp(type, "payload"))
-		return literal_handlers.memory &&
-		       literal_handlers.memory(value, total);
+	if (literal_handlers.memory &&
+	    (!strcmp(type, "field") || !strcmp(type, "payload")))
+		return literal_handlers.memory(value, total);
 	if (value->form == OBJECT)
 		return !strcmp(type, "xml"); /* Deferred legacy XML. */
 	size_t extra = 0;
@@ -1367,9 +1367,9 @@ sp_value *sp_literal_copy_to_current_pool(const sp_value *value)
 	if (!value || !sp_memory_has_current())
 		return nullptr;
 	const char *type = sp_value_type(value);
-	if (!strcmp(type, "field") || !strcmp(type, "payload"))
-		return literal_handlers.copy ? literal_handlers.copy(value)
-		                             : nullptr;
+	if (literal_handlers.copy &&
+	    (!strcmp(type, "field") || !strcmp(type, "payload")))
+		return literal_handlers.copy(value);
 	if (value->form == OBJECT)
 		return !strcmp(type, "xml")
 		               ? const_cast<sp_value *>(

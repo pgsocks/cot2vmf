@@ -249,9 +249,12 @@ struct Graph {
 	sp_diagnostic diag = {};
 	sp_graph *graph = nullptr;
 
-	Graph()
+	explicit Graph(const char *module = nullptr)
 	{
 		EXPECT_EQ(SP_OK, sp_registry_init(&registry, true, &diag));
+		if (module)
+			EXPECT_EQ(SP_OK, sp_registry_load(&registry, module,
+				&diag)) << diag.text;
 		EXPECT_EQ(SP_OK, sp_registry_register_v5(&registry,
 			register_fixtures, &diag));
 		opened = 0;
@@ -297,10 +300,7 @@ TEST(Registry, SameV3DescriptorsFromCStaticAndSharedClients)
 	EXPECT_STREQ(static_types, shared_types);
 	free(static_types);
 	free(shared_types);
-	const char *types[] = {"json", "layout", "field", "payload"};
-	for (const char *type : types)
-		EXPECT_NE(nullptr, sp_registry_find_type(&linked, type))
-			<< type;
+	EXPECT_NE(nullptr, sp_registry_find_type(&linked, "json"));
 	EXPECT_EQ(SP_ERROR, sp_registry_load(&shared, JSON_MODULE, &diag));
 	EXPECT_EQ(linked.count, shared.count);
 	EXPECT_EQ(linked.type_count, shared.type_count);
@@ -350,14 +350,28 @@ TEST(Registry, MaterializesRegisteredValuesThroughNestedLiterals)
 	}
 }
 
-TEST(Registry, ListsViewsFromBuiltInAndSharedModuleInCatalog)
+TEST(Registry, ListsViewsFromSharedModulesInCatalog)
 {
 	sp_registry registry;
 	sp_diagnostic diag = {};
 	ASSERT_EQ(SP_OK, sp_registry_init(&registry, true, &diag)) << diag.text;
+	char *catalog = sp_catalog(&registry);
+	EXPECT_NE(nullptr, catalog);
+	if (catalog)
+		EXPECT_EQ(nullptr, std::strstr(catalog, "vmf."));
+	free(catalog);
+	const char *types[] = {"layout", "field", "payload", "vmf.pdu"};
+	for (const char *type : types)
+		EXPECT_EQ(nullptr, sp_registry_find_type(&registry, type))
+			<< type;
 	EXPECT_EQ(SP_OK, sp_registry_load(&registry, TYPE_MODULE, &diag))
 		<< diag.text;
-	char *catalog = sp_catalog(&registry);
+	ASSERT_EQ(SP_OK, sp_registry_load(&registry, VMF_MODULE, &diag))
+		<< diag.text;
+	for (const char *type : types)
+		EXPECT_NE(nullptr, sp_registry_find_type(&registry, type))
+			<< type;
+	catalog = sp_catalog(&registry);
 	EXPECT_NE(nullptr, catalog);
 	if (catalog) {
 		EXPECT_NE(nullptr, std::strstr(catalog,
@@ -449,7 +463,7 @@ TEST(Registry, ResolvesOpaqueTypesFromAbiV2Modules)
 
 TEST(Registry, ExposesConcreteVmfFieldPorts)
 {
-	Graph run;
+	Graph run(VMF_MODULE);
 	const char *types[] = {
 		"bool", "u64", "i64", "text", "bits", "octets"};
 	for (const char *type : types) {
@@ -478,7 +492,7 @@ TEST(Registry, ExposesConcreteVmfFieldPorts)
 
 TEST(Compiler, RejectsIncompatibleVmfFieldBindingsAndSettings)
 {
-	Graph run;
+	Graph run(VMF_MODULE);
 	const char *mismatch = R"({"format":"stream-pipeline/1","nodes":[
 		{"id":"source","action":"test.source"},
 		{"id":"field","action":"vmf.field.u64",
@@ -502,7 +516,7 @@ TEST(Compiler, PlansVmfFieldStateFromTheKeyAndOccurrenceDepth)
 {
 	auto measure = [](const string &key, const string &path,
 		size_t *bytes) {
-		Graph run;
+		Graph run(VMF_MODULE);
 		string flow = R"({"format":"stream-pipeline/1","nodes":[
 			{"id":"source","action":"test.source"},
 			{"id":"field","action":"vmf.field.text",
@@ -524,7 +538,7 @@ TEST(Compiler, PlansVmfFieldStateFromTheKeyAndOccurrenceDepth)
 
 TEST(Events, AssignsTypedVmfFieldsAndAcceptsAbsentValues)
 {
-	Graph run;
+	Graph run(VMF_MODULE);
 	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
 		{"id":"source","action":"test.source"},
 		{"id":"field","action":"vmf.field.text",
@@ -1343,7 +1357,7 @@ TEST(Events, JsonSerializationEnforcesExplicitByteLimit)
 
 TEST(Events, VmfFieldLiteralAndMetadataResideInFlowPool)
 {
-	Graph run;
+	Graph run(VMF_MODULE);
 	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
 		{"id":"source","action":"test.source"},
 		{"id":"probe","action":"test.literal-pool","inputs":{"in":{
@@ -1362,7 +1376,7 @@ TEST(Events, VmfFieldLiteralAndMetadataResideInFlowPool)
 
 TEST(Events, VmfPayloadLiteralAndMetadataResideInFlowPool)
 {
-	Graph run;
+	Graph run(VMF_MODULE);
 	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
 		{"id":"source","action":"test.source"},
 		{"id":"probe","action":"test.literal-pool","inputs":{"in":{
@@ -1394,7 +1408,7 @@ TEST(Events, RetainsPoolOwnedVmfPduAfterFlowDestruction)
 		 "in":{"node":"p","output":"pdu"}}}]})";
 	const sp_value *retained = nullptr;
 	{
-		Graph run;
+		Graph run(VMF_MODULE);
 		ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
 		ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag));
 		for (unsigned i = 0; i < 2; ++i) {

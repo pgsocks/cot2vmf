@@ -33,3 +33,5 @@ add_test(NAME installed_transport_modules COMMAND installed_consumer
 	--transport-modules
 	"${module_directory}/stream_xml${CMAKE_SHARED_LIBRARY_SUFFIX}"
 	"${module_directory}/stream_tak${CMAKE_SHARED_MODULE_SUFFIX}")
+add_test(NAME installed_vmf_module COMMAND installed_consumer --vmf-module
+	"${module_directory}/stream_vmf${CMAKE_SHARED_MODULE_SUFFIX}")

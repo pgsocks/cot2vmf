@@ -708,7 +708,7 @@ static vmf_envelope_version encoder_profile(const sp_action *action)
 		VMF_ENVELOPE_D;
 }
 
-sp_status sp_vmf_prepare_encoder(const sp_action *action, void **state,
+static sp_status sp_vmf_prepare_encoder(const sp_action *action, void **state,
 	sp_settings settings, const sp_value *const *in,
 	const sp_vmf_encoder_plan *plan, sp_diagnostic *diag)
 {
@@ -835,7 +835,7 @@ static sp_status measure_encoder(const vmf_schema_set *set,
 			vmf_status_string(status));
 }
 
-sp_status sp_vmf_size_encoder(const sp_action *action,
+static sp_status sp_vmf_size_encoder(const sp_action *action,
 	const sp_value *literal, sp_settings layout, sp_vmf_encoder_plan *plan,
 	sp_diagnostic *diag)
 {
@@ -1168,7 +1168,7 @@ struct payload_value {
 	assignments entries;
 };
 
-const sp_value *sp_vmf_payload_layout(const sp_value *value)
+static const sp_value *sp_vmf_payload_layout(const sp_value *value)
 {
 	const auto *payload = static_cast<const payload_value *>(
 		sp_unsafe_get_backing(value, "payload"));
@@ -1398,7 +1398,8 @@ static bool add_literal_allocation(size_t size, size_t *total)
 	return true;
 }
 
-bool sp_vmf_literal_memory_required(const sp_value *value, size_t *total)
+static bool sp_vmf_literal_memory_required(const sp_value *value,
+	size_t *total)
 {
 	if (!value || !total)
 		return false;
@@ -1441,7 +1442,7 @@ bool sp_vmf_literal_memory_required(const sp_value *value, size_t *total)
 	return true;
 }
 
-sp_value *sp_vmf_literal_copy_to_current_pool(const sp_value *value)
+static sp_value *sp_vmf_literal_copy_to_current_pool(const sp_value *value)
 {
 	if (!value)
 		return nullptr;
@@ -1962,29 +1963,29 @@ static const sp_action actions[] = {
 		SP_COUNT(decode_settings), 0, decode_prepare, nullptr, decode,
 		destroy_codec}};
 
-bool sp_vmf_field_batch(const sp_action *action)
+static bool sp_vmf_field_batch(const sp_action *action)
 {
 	return action->invoke == field_batch;
 }
 
-bool sp_vmf_subcard_action(const sp_action *action)
+static bool sp_vmf_subcard_action(const sp_action *action)
 {
 	return action && (action->invoke == control_value ||
 		sp_vmf_field_batch(action) ||
 		(action->invoke == field_value && action->input_count == 3));
 }
 
-bool sp_vmf_internal_action(const sp_action *action)
+static bool sp_vmf_internal_action(const sp_action *action)
 {
 	return action == &message_assembly_action;
 }
 
-bool sp_vmf_is_encoder(const sp_action *action)
+static bool sp_vmf_is_encoder(const sp_action *action)
 {
 	return action && action->invoke == encode;
 }
 
-bool sp_vmf_payload_takes_layout(const sp_action *action)
+static bool sp_vmf_payload_takes_layout(const sp_action *action)
 {
 	return action && (action->invoke == assemble ||
 		action->invoke == assemble_message || action->invoke == rebind_payload);
@@ -2087,7 +2088,7 @@ static sp_status validate_control_target(const sp_action *action,
 		key, vmf_status_string(status));
 }
 
-sp_status sp_vmf_validate_subcard(const sp_action *action,
+static sp_status sp_vmf_validate_subcard(const sp_action *action,
 	const sp_value *layout, sp_settings settings,
 	const sp_value *const *inputs, size_t count, sp_diagnostic *diag)
 {
@@ -2115,7 +2116,7 @@ sp_status sp_vmf_validate_subcard(const sp_action *action,
 	return status;
 }
 
-bool sp_vmf_requires_layout(const sp_action *action)
+static bool sp_vmf_requires_layout(const sp_action *action)
 {
 	return action->prepare == codec_prepare ||
 	       action->prepare == payload_prepare ||
@@ -2330,7 +2331,7 @@ static sp_status plan_encode(sp_settings settings, const char *const *,
 	return SP_OK;
 }
 
-sp_status sp_vmf_apply_encoder_plan(sp_settings settings,
+static sp_status sp_vmf_apply_encoder_plan(sp_settings settings,
 	size_t buffer_capacity, sp_vmf_encoder_plan *plan, size_t *classes,
 	sp_diagnostic *diag)
 {
@@ -2373,7 +2374,7 @@ static sp_status plan_decode(sp_settings settings, const char *const *in_types,
 	return SP_OK;
 }
 
-sp_status sp_vmf_register(const sp_host_v3 *host)
+static sp_status sp_vmf_register(const sp_host_v3 *host)
 {
 	if (!host || host->abi_version != SP_ABI_V3 || !host->add_type)
 		return SP_ERROR;
@@ -2390,7 +2391,8 @@ sp_status sp_vmf_register(const sp_host_v3 *host)
 				 status;
 }
 
-sp_status sp_vmf_register_v5(const sp_host_v5 *host)
+extern "C" __attribute__((visibility("default")))
+sp_status sp_register_v5(const sp_host_v5 *host)
 {
 	if (!host || host->abi_version != SP_ABI_V5)
 		return SP_ERROR;
@@ -2401,6 +2403,10 @@ sp_status sp_vmf_register_v5(const sp_host_v5 *host)
 		host->add_action(host->context, &message_assembly_action) != SP_OK ||
 		sp_vmf_header_plans(host) != SP_OK ||
 		sp_vmf_decode_plans(host) != SP_OK)
+		return SP_ERROR;
+	const sp_action_memory message_memory = {};
+	if (host->add_action_memory(host->context, &message_action,
+			&message_memory) != SP_OK)
 		return SP_ERROR;
 	const sp_type_descriptor *const reference_types[] = {
 		&layout_type, &field_type_descriptor, &payload_type, &control_type};
@@ -2512,3 +2518,25 @@ sp_status sp_vmf_register_v5(const sp_host_v5 *host)
 			return SP_ERROR;
 	return SP_OK;
 }
+
+extern "C" __attribute__((visibility("default")))
+sp_status sp_register_subcards_v1(const sp_host_subcards_v1 *host)
+{
+	static const char *const settings[] = {"elements"};
+	static const sp_subcard layout = {
+		"vmf.message", "layout", "Message fields",
+		SP_SUBCARD_VMF_LAYOUT, settings, SP_COUNT(settings), nullptr,
+		0};
+	if (!host || host->abi_version != SP_SUBCARD_ABI_V1 ||
+	    !host->add_subcard)
+		return SP_ERROR;
+	return host->add_subcard(host->context, &layout);
+}
+
+extern "C" __attribute__((visibility("default")))
+const sp_vmf_compiler sp_vmf_compiler_v1 = {
+	{sp_vmf_literal_memory_required, sp_vmf_literal_copy_to_current_pool},
+	sp_vmf_requires_layout, sp_vmf_field_batch, sp_vmf_subcard_action,
+	sp_vmf_internal_action, sp_vmf_is_encoder, sp_vmf_payload_takes_layout,
+	sp_vmf_payload_layout, sp_vmf_size_encoder, sp_vmf_apply_encoder_plan,
+	sp_vmf_prepare_encoder, sp_vmf_validate_subcard};

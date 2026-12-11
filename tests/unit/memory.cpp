@@ -1410,6 +1410,8 @@ TEST(FlowMemory, VmfDecoderCacheUsesTheDeclaredLayoutCount)
 	program_scope program;
 	ASSERT_EQ(SP_OK, sp_registry_init(&program.registry, true,
 		&program.diag));
+	ASSERT_EQ(SP_OK, sp_registry_load(&program.registry, VMF_MODULE,
+		&program.diag)) << program.diag.text;
 	size_t last_cache = 0;
 	for (const char *layout : {"", "layout[1]", "layout[]"}) {
 		const char *name = *layout ? "vmf.decode-pdu" :

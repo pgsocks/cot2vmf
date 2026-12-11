@@ -14,10 +14,9 @@ const host = "127.0.0.1";
 const root = path.resolve(__dirname, "../..");
 const ref = (node, output) => ({node, output});
 
-function transportModules() {
+function moduleOptions(...modules) {
 	const directory = path.dirname(path.resolve(runner));
-	return ["--module", path.join(directory, "stream_xml.so"),
-		"--module", path.join(directory, "stream_tak.so")];
+	return modules.flatMap(module => ["--module", path.join(directory, `stream_${module}.so`)]);
 }
 
 function delay(ms) {
@@ -115,7 +114,7 @@ async function decode(dir, layout, revision, bytes) {
 		{id: "result", action: "file.write", settings: {path: output},
 			inputs: {data: ref("bytes", "value")}},
 	]}));
-	await run(runner, ["run", flowPath], {timeout: 7000});
+	await run(runner, [...moduleOptions("vmf"), "run", flowPath], {timeout: 7000});
 	return JSON.parse(await fs.readFile(output, "utf8"));
 }
 
@@ -126,7 +125,7 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 	const legacyField = {id: "legacy-field", action: "vmf.field", settings: {key: "legacy", type: "text"}};
 	await fs.writeFile(target, JSON.stringify({format: "stream-pipeline/1", nodes: [legacyField]}));
 	const httpPort = await freeHttp();
-	const service = spawn(runner, [...transportModules(), "serve", target, "--port", String(httpPort)],
+	const service = spawn(runner, [...moduleOptions("xml", "tak", "vmf"), "serve", target, "--port", String(httpPort)],
 		{stdio: ["ignore", "ignore", "inherit"]});
 	const sinkC = await udp();
 	const sinkD = await udp();
@@ -407,7 +406,7 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await page.getByRole("button", {name: "Stop flow", exact: true}).click();
 		await expect(page.locator("#state")).toHaveText("Stopped");
 
-		headless = spawn(runner, [...transportModules(), "run", target, "--events", "1"],
+		headless = spawn(runner, [...moduleOptions("xml", "tak", "vmf"), "run", target, "--events", "1"],
 			{stdio: "ignore"});
 		const exited = once(headless, "exit");
 		await waitUdp(sourcePort);
@@ -449,7 +448,7 @@ test("save and reload optional and literal boolean toggles", async ({page}) => {
 			inputs: {value: {type: "bool", value: true}}},
 	]}));
 	const httpPort = await freeHttp();
-	const service = spawn(runner, ["serve", target, "--port", String(httpPort)],
+	const service = spawn(runner, [...moduleOptions("vmf"), "serve", target, "--port", String(httpPort)],
 		{stdio: ["ignore", "ignore", "inherit"]});
 	try {
 		const url = `http://${host}:${httpPort}`;
@@ -787,7 +786,7 @@ test("wire nested tuple cards and require all members before saving", async ({pa
 			{id: "split", action: "tuple.unpack2", inputs: {tuple: ref("packed", "tuple")}},
 		]}}));
 	const port = await freeHttp();
-	const service = spawn(path.resolve(runner), ["serve", file, "--port", String(port)], {stdio: "ignore"});
+	const service = spawn(path.resolve(runner), [...moduleOptions("vmf"), "serve", file, "--port", String(port)], {stdio: "ignore"});
 	try {
 		const url = `http://${host}:${port}`;
 		await waitHttp(url, service);
@@ -827,7 +826,7 @@ test("wire nested tuple cards and require all members before saving", async ({pa
 		await expect(page.getByRole("status")).toHaveText("Flow saved");
 		await page.reload();
 		await expect(page.getByRole("button", {name: "Configure pack3-1"})).toContainText(shape);
-		await run(runner, ["run", file], {timeout: 7000});
+		await run(runner, [...moduleOptions("vmf"), "run", file], {timeout: 7000});
 
 		const invalid = JSON.parse(await fs.readFile(file, "utf8"));
 		invalid.entry.nodes.find(node => node.id === "pack2-1").inputs.second = ref("other", "data");
@@ -878,7 +877,7 @@ test("wire VMF field cards on the board and reopen their mappings",
 			first, encoder, sink,
 		])));
 		const port = await freeHttp();
-		const service = spawn(path.resolve(runner), ["serve", target, "--port", String(port)],
+		const service = spawn(path.resolve(runner), [...moduleOptions("vmf"), "serve", target, "--port", String(port)],
 			{stdio: ["ignore", "ignore", "inherit"]});
 		try {
 			const url = `http://${host}:${port}`;
@@ -920,7 +919,7 @@ test("wire VMF field cards on the board and reopen their mappings",
 			};
 			await page.getByRole("button", {name: "Configure message", exact: true}).click();
 			await shot("vmf-library-demo");
-			await run(runner, ["run", target], {timeout: 7000});
+			await run(runner, [...moduleOptions("vmf"), "run", target], {timeout: 7000});
 			const encoded = await fs.readFile(packetPath);
 			expect(encoded.subarray(-3).toString("hex")).toBe("834602");
 
@@ -987,7 +986,7 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-project-"));
 	const target = path.join(dir, "flow.json");
 	const httpPort = await freeHttp();
-	const service = spawn(path.resolve(runner), [...transportModules(), "serve", "--port", String(httpPort)],
+	const service = spawn(path.resolve(runner), [...moduleOptions("xml", "tak", "vmf"), "serve", "--port", String(httpPort)],
 		{cwd: dir, stdio: ["ignore", "ignore", "inherit"]});
 	const sinkC = await udp();
 	const sinkD = await udp();
@@ -1235,7 +1234,7 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		await click("Stop flow");
 		await expect(page.locator("#state")).toHaveText("Stopped");
 
-		headless = spawn(runner, [...transportModules(), "run", target, "--events", "1"],
+		headless = spawn(runner, [...moduleOptions("xml", "tak", "vmf"), "run", target, "--events", "1"],
 			{stdio: "ignore"});
 		const exited = once(headless, "exit");
 		await waitUdp(sourcePort);

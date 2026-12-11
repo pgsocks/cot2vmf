@@ -170,9 +170,12 @@ struct ProjectRun {
 	sp_diagnostic diag = {};
 	sp_graph *graph = nullptr;
 
-	ProjectRun()
+	explicit ProjectRun(const char *module = nullptr)
 	{
 		EXPECT_EQ(SP_OK, sp_registry_init(&registry, true, &diag));
+		if (module)
+			EXPECT_EQ(SP_OK, sp_registry_load(&registry, module,
+				&diag)) << diag.text;
 		EXPECT_EQ(SP_OK, sp_registry_register_v5(&registry,
 			register_project_actions, &diag));
 		opened = 0;
@@ -572,7 +575,7 @@ string vmf_message(const char *mappings, size_t working = 65536)
 
 TEST(ProjectCompiler, BoundsVmfMessageStorageByItsMappings)
 {
-	ProjectRun run;
+	ProjectRun run(VMF_MODULE);
 	auto compile = [&](size_t working) {
 		string cards = "," + vmf_message(R"([{"id":"note",
 			"action":"vmf.field.text","settings":{"key":"note"},
@@ -594,7 +597,7 @@ TEST(ProjectCompiler, BoundsVmfMessageStorageByItsMappings)
 
 TEST(ProjectCompiler, PlansVmfFieldBatchesFromTheirFixedLength)
 {
-	ProjectRun run;
+	ProjectRun run(VMF_MODULE);
 	auto compile = [&](size_t max_items) {
 		string batch = R"(,{"id":"batch","action":"vmf.fields.u64",
 			"settings":{"key":"sample","max_items":)";
@@ -616,7 +619,7 @@ TEST(ProjectCompiler, PlansVmfFieldBatchesFromTheirFixedLength)
 TEST(ProjectRunner, EmitsEmptyVmfFieldBatches)
 {
 	for (bool fixed : {false, true}) {
-		ProjectRun run;
+		ProjectRun run(VMF_MODULE);
 		string length = fixed ? "[0]" : "[]";
 		string cards = R"(,{"id":"batch","action":"vmf.fields.u64",
 			"settings":{"key":"sample","max_items":0},
@@ -637,7 +640,7 @@ TEST(ProjectRunner, EmitsEmptyVmfFieldBatches)
 
 TEST(ProjectCompiler, RejectsInvalidVmfMessageMappingsBeforeOpening)
 {
-	ProjectRun run;
+	ProjectRun run(VMF_MODULE);
 	const char *const invalid[][2] = {
 		{R"([{"id":"map","action":"vmf.field.u64",
 		 "settings":{"key":"code"}},
@@ -674,7 +677,7 @@ TEST(ProjectCompiler, RejectsInvalidVmfMessageMappingsBeforeOpening)
 
 TEST(ProjectCompiler, RejectsVmfMessageCyclesAndPrivateActions)
 {
-	ProjectRun run;
+	ProjectRun run(VMF_MODULE);
 	const string mapping = vmf_message(R"([{"id":"map",
 		"action":"vmf.field.u64","settings":{"key":"code"},
 		"inputs":{"value":{"node":"cycle","output":"value"}}}])");
@@ -734,7 +737,7 @@ TEST(ProjectRunner, EncodesPayloadFromNamedVmfMessagePipeline)
 	vector<uint8_t> bytes;
 	size_t reserved = 0;
 	for (const string &card : {capped, implicit, large, small}) {
-		ProjectRun run;
+		ProjectRun run(VMF_MODULE);
 		size_t pool = bytes.empty() ? 1024 : bytes.size();
 		ASSERT_EQ(SP_OK, run.compile(flow(pool, card + probe)))
 			<< run.diag.text;
@@ -755,7 +758,7 @@ TEST(ProjectRunner, EncodesPayloadFromNamedVmfMessagePipeline)
 			EXPECT_EQ(bytes, actual);
 	}
 	{
-		ProjectRun short_pool;
+		ProjectRun short_pool(VMF_MODULE);
 		ASSERT_EQ(SP_OK, short_pool.compile(
 			flow(bytes.size() - 1, implicit + probe)))
 			<< short_pool.diag.text;
@@ -763,20 +766,20 @@ TEST(ProjectRunner, EncodesPayloadFromNamedVmfMessagePipeline)
 	}
 	for (const char *setting : {R"(,"max_json_bytes":4096)",
 				    R"(,"unused_fields":"error")"}) {
-		ProjectRun obsolete;
+		ProjectRun obsolete(VMF_MODULE);
 		EXPECT_EQ(SP_ERROR, obsolete.compile(flow(bytes.size(),
 			encoder("encode", setting) + probe)));
 	}
 	const char *report = R"(,{"id":"probe","action":"project.probe",
 		"inputs":{"in":{"node":"encode","output":"report"}}})";
 	{
-		ProjectRun obsolete;
+		ProjectRun obsolete(VMF_MODULE);
 		EXPECT_EQ(SP_ERROR, obsolete.compile(flow(bytes.size(),
 			implicit + report)));
 		EXPECT_NE(string::npos,
 			string(obsolete.diag.text).find("encode.report"));
 	}
-	ProjectRun live;
+	ProjectRun live(VMF_MODULE);
 	const char *join = R"(,{"id":"pair","action":"tuple.pack2","inputs":{
 		"first":{"node":"encode","output":"data"},
 		"second":{"node":"other","output":"data"}}})";
@@ -814,7 +817,7 @@ TEST(ProjectRunner, SizesOneEncoderForBothDeclaredLayouts)
 		"payload":{"node":"compose","output":"value"}}},
 		{"id":"probe","action":"project.probe","inputs":{
 		"in":{"node":"encode","output":"data"}}})";
-	ProjectRun run;
+	ProjectRun run(VMF_MODULE);
 	ASSERT_EQ(SP_OK, run.compile(project(definitions, cards, "{}", true)))
 		<< run.diag.text;
 	size_t memory = sp_graph_memory_bytes(run.graph) -

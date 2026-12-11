@@ -50,6 +50,9 @@ Feature: Run a typed stream pipeline
   Scenario: Discover XML and TAK cards through explicitly loaded modules
     Then the "transport-modules" pipeline check succeeds
 
+  Scenario: Discover and validate VMF cards after loading the VMF module
+    Then the "vmf-module" pipeline check succeeds
+
   Scenario: Expand nested JSON arrays under a bounded event queue
     Then the "json-child-events" pipeline check succeeds
 

@@ -29,7 +29,7 @@ add_dependencies(stream_lattice_benchmark lattice_fixture_server
 add_executable(acceptance_steps steps.cpp)
 target_link_libraries(acceptance_steps PRIVATE cucumber-cpp GTest::gtest)
 add_dependencies(acceptance_steps
-	stream-pipeline stream_json stream_xml stream_tak encode_fixture_cot
+	stream-pipeline stream_json stream_xml stream_tak stream_vmf encode_fixture_cot
 	runtime_fixture
 	stream_lattice_events_async_fixture lattice_fixture_server
 	lattice_lifecycle_fixture)

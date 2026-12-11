@@ -3,7 +3,7 @@
 #include "buffer_plan.h"
 #include "json_value.h"
 #include "record.h"
-#include "vmf_plugin.h"
+#include "plugins/vmf/vmf_plugin.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -554,13 +554,15 @@ static sp_status declare_outputs(sp_graph *graph, node *card,
 	sp_diagnostic *diag)
 {
 	const sp_action *action = card->action;
+	const sp_vmf_compiler *vmf = graph->registry->vmf;
 	card->pipeline_owned_outputs =
 		sp_registry_action_abi(graph->registry, action) == SP_ABI_V5;
 	card->class_outputs = sp_registry_class_outputs(graph->registry, action);
 	for (size_t j = 0; j < action->output_count; ++j) {
 		const char *signature = action->outputs[j].type;
 		if (generic_signature(signature) || (graph->project &&
-		    graph->project->fixed_lists && sp_vmf_field_batch(action)))
+		    graph->project->fixed_lists && vmf &&
+		    vmf->field_batch(action)))
 			continue;
 		char type[SP_TYPE_EXPRESSION_MAX_BYTES + 1];
 		if (!resolve_type(graph, card, signature, type, sizeof(type)) ||
@@ -653,7 +655,7 @@ static sp_status declare_vmf_message(sp_graph *graph, node *owner,
 					card->id);
 		card->vmf_owner = owner;
 		card->action = find_action(graph->registry, name);
-		if (!sp_vmf_subcard_action(card->action))
+		if (!graph->registry->vmf->subcard_action(card->action))
 			return sp_fail(diag, "%s: unsupported sub-card action %s",
 				card->id, name ? name : "(missing)");
 		if (check_settings(graph->registry, card, diag) != SP_OK ||
@@ -681,7 +683,8 @@ static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 		yyjson_val *settings = yyjson_obj_get(value, "settings");
 		yyjson_val *inputs = yyjson_obj_get(value, "inputs");
 		yyjson_val *subcards = yyjson_obj_get(value, "subcards");
-		const bool message = name && !strcmp(name, "vmf.message");
+		const bool message = registry->vmf && name &&
+			!strcmp(name, "vmf.message");
 		if (!id || !*id || strlen(id) > 63 || find_node(graph, id))
 			return sp_fail(
 				diag, "card %zu: invalid or duplicate id", i);
@@ -723,7 +726,8 @@ static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 					"the source's message output with a "
 					"typed lattice.get.* accessor or "
 					"lattice.each-item", id, name);
-			if (!card->action || !strcmp(name, "vmf.message-assembly"))
+			if (!card->action || (registry->vmf &&
+			    registry->vmf->internal_action(card->action)))
 				return sp_fail(diag, "%s: unknown action %s",
 					id, name ? name : "(missing)");
 			card->producer =
@@ -888,6 +892,7 @@ static sp_status infer_batch(sp_graph *graph, node *card, bool *ready,
 static sp_status resolve_signatures(sp_graph *graph, sp_diagnostic *diag)
 {
 	bool fixed = graph->project && graph->project->fixed_lists;
+	const sp_vmf_compiler *vmf = graph->registry->vmf;
 	/* Both generic ports and exact batch lengths may depend on cards
 	 * declared later in the document. Publish only concrete outputs. */
 	size_t previous = SIZE_MAX;
@@ -899,8 +904,8 @@ static sp_status resolve_signatures(sp_graph *graph, sp_diagnostic *diag)
 			if (card->resolved)
 				continue;
 			bool ready = true;
-			sp_status status = fixed &&
-				sp_vmf_field_batch(card->action) ?
+			sp_status status = fixed && vmf &&
+				vmf->field_batch(card->action) ?
 				infer_batch(graph, card, &ready, diag) :
 				infer_ports(graph, card, &ready, diag);
 			if (status != SP_OK)
@@ -1084,7 +1089,8 @@ static sp_status bind_input(sp_graph *graph, node *card, const sp_port *port,
 	bind->mode = card->target ? card->target->inputs[index].mode
 		     : (port->flags & SP_OPTIONAL) ? SP_OPTIONAL_ARGUMENT
 						   : SP_REQUIRED_ARGUMENT;
-	if (!index && sp_vmf_is_encoder(card->action) &&
+	if (!index && graph->registry->vmf &&
+	    graph->registry->vmf->is_encoder(card->action) &&
 	    (!graph->project || value))
 		bind->mode = SP_REQUIRED_ARGUMENT;
 	return connect_binding(graph, bind, type, card->id, name, value,
@@ -1173,7 +1179,8 @@ static sp_status bind_nodes(sp_graph *graph, sp_diagnostic *diag)
 			return sp_fail(diag,
 				"%s: unknown, duplicate, or gapped input",
 				card->id);
-		if (sp_vmf_is_encoder(card->action) &&
+		if (graph->registry->vmf &&
+		    graph->registry->vmf->is_encoder(card->action) &&
 		    !binding_assigned(card->in) &&
 		    !binding_assigned(card->in + 1))
 			return sp_fail(diag, "%s: provide a layout or payload",
@@ -1449,6 +1456,7 @@ static const sp_value *startup_value(const binding *bind)
 
 static sp_status prepare_nodes(sp_graph *graph, sp_diagnostic *diag)
 {
+	const sp_vmf_compiler *vmf = graph->registry->vmf;
 	for (size_t i = 0; i < graph->count; ++i) {
 		node *card = graph->order[i];
 		const sp_value *inputs[SP_PORT_LIMIT];
@@ -1466,17 +1474,17 @@ static sp_status prepare_nodes(sp_graph *graph, sp_diagnostic *diag)
 				return sp_fail(diag, "%s: absent startup input",
 					card->id);
 		}
-		if (!graph->project && sp_vmf_requires_layout(card->action) &&
-			!inputs[0])
+		if (!graph->project && vmf &&
+		    vmf->requires_layout(card->action) && !inputs[0])
 			return sp_fail(diag, "%s: layout must bind at startup",
 				card->id);
-		if (sp_vmf_is_encoder(card->action) &&
-		    !binding_assigned(card->in)) {
+		bool encoder = vmf && vmf->is_encoder(card->action);
+		if (encoder && !binding_assigned(card->in)) {
 			const node *assembly = card->in[1].producer;
 			if (inputs[1])
-				inputs[0] = sp_vmf_payload_layout(inputs[1]);
+				inputs[0] = vmf->payload_layout(inputs[1]);
 			else if (assembly &&
-				 sp_vmf_payload_takes_layout(assembly->action))
+				 vmf->payload_takes_layout(assembly->action))
 				inputs[0] = startup_value(assembly->in);
 		}
 		sp_diagnostic detail = {};
@@ -1507,12 +1515,12 @@ static sp_status prepare_nodes(sp_graph *graph, sp_diagnostic *diag)
 			sp_settings settings = {data ? data : "{}", size};
 			if (card->vmf_owner) {
 				const node *schema = card->vmf_owner->vmf_schema;
-				status = sp_vmf_validate_subcard(card->action,
+				status = vmf->validate_subcard(card->action,
 					schema->out[0].value, settings, inputs,
 					card->input_count, &detail);
 			}
-			if (status == SP_OK && sp_vmf_is_encoder(card->action))
-				status = sp_vmf_prepare_encoder(card->action,
+			if (status == SP_OK && encoder)
+				status = vmf->prepare_encoder(card->action,
 					&card->state, settings, inputs,
 					&card->vmf_encoder, &detail);
 			else if (status == SP_OK && card->action->prepare)
@@ -1624,6 +1632,8 @@ static sp_status compile_cards(const sp_registry *registry, sp_graph *graph,
 	size_t index, count;
 	yyjson_val *value;
 	yyjson_arr_foreach(nodes, index, count, value) {
+		if (!registry->vmf)
+			break;
 		if (!yyjson_equals_str(yyjson_obj_get(value, "action"),
 			"vmf.message"))
 			continue;
@@ -2389,9 +2399,10 @@ static bool literal_layout(layout_search *search, const sp_value *value,
 			index) : sp_get_item(value, index);
 		return literal_layout(search, member, path + 1);
 	}
+	const sp_vmf_compiler *vmf = search->entry->registry->vmf;
 	if (!strcmp(sp_value_type(value), "payload"))
-		value = sp_vmf_payload_layout(value);
-	return value && sp_vmf_size_encoder(search->encoder->action, value, {},
+		value = vmf->payload_layout(value);
+	return value && vmf->size_encoder(search->encoder->action, value, {},
 		&search->encoder->vmf_encoder, search->diag) == SP_OK;
 }
 
@@ -2486,6 +2497,7 @@ static bool layout_path_matches(const char *path, const char *prefix)
 static bool layout_output(layout_search *search, const sp_graph *graph,
 	const node *source, size_t port, const char *path)
 {
+	const sp_vmf_compiler *vmf = graph->registry->vmf;
 	if (source->raw_types[port]) {
 		if (*path != '0')
 			return false;
@@ -2496,13 +2508,13 @@ static bool layout_output(layout_search *search, const sp_graph *graph,
 		size_t size = 0;
 		char *settings = yyjson_val_write(source->settings, 0, &size);
 		node *encoder = search->encoder;
-		bool ok = settings && sp_vmf_size_encoder(encoder->action,
+		bool ok = settings && vmf->size_encoder(encoder->action,
 			nullptr, {settings, size}, &encoder->vmf_encoder,
 			search->diag) == SP_OK;
 		free(settings);
 		return ok;
 	}
-	if (sp_vmf_payload_takes_layout(source->action) && !*path)
+	if (vmf->payload_takes_layout(source->action) && !*path)
 		return find_layout(search, graph, source->in, "");
 	if (source->kind == CALL_CARD) {
 		if (source->call_mode == SP_CALL_FLAT_MAP &&
@@ -2589,9 +2601,12 @@ static bool find_layout(layout_search *search, const sp_graph *graph,
 static sp_status size_vmf_encoders(const sp_graph *entry, sp_graph *graph,
 	sp_diagnostic *diag)
 {
+	const sp_vmf_compiler *vmf = entry->registry->vmf;
+	if (!vmf)
+		return SP_OK;
 	for (size_t i = 0; i < graph->count; ++i) {
 		node *card = graph->order[i];
-		if (!sp_vmf_is_encoder(card->action))
+		if (!vmf->is_encoder(card->action))
 			continue;
 		card->vmf_encoder.header_input = binding_assigned(card->in + 2);
 		sp_diagnostic detail = {};
@@ -2605,7 +2620,7 @@ static sp_status size_vmf_encoders(const sp_graph *entry, sp_graph *graph,
 				"VMF encoder needs a declared layout");
 		size_t size = 0;
 		char *settings = yyjson_val_write(card->settings, 0, &size);
-		sp_status status = settings ? sp_vmf_apply_encoder_plan(
+		sp_status status = settings ? vmf->apply_encoder_plan(
 			{settings, size}, entry->buffer_capacity,
 			&card->vmf_encoder, card->class_sizes, &detail) :
 			sp_fail(&detail, "could not copy VMF settings");
@@ -3670,9 +3685,9 @@ sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
 		}
 	}
 	sp_memory_pool *outer = sp_memory_use(nullptr);
-	sp_literal_handlers old_handlers =
-	        sp_literal_use_handlers({sp_vmf_literal_memory_required,
-	                                 sp_vmf_literal_copy_to_current_pool});
+	sp_literal_handlers old_handlers = sp_literal_use_handlers(
+		registry->vmf ? registry->vmf->literals :
+				sp_literal_handlers{});
 	sp_status status;
 	if (format && (!strcmp(format, "stream-pipeline/2") ||
 			      !strcmp(format, "stream-pipeline/3"))) {

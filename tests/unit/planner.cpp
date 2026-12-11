@@ -89,6 +89,8 @@ TEST(MemoryPlanner, SharesVmfReportScratchAndReservesRetainedDocuments)
 	sp_registry registry = {};
 	sp_diagnostic diag = {};
 	ASSERT_EQ(SP_OK, sp_registry_init(&registry, true, &diag));
+	ASSERT_EQ(SP_OK, sp_registry_load(&registry, VMF_MODULE, &diag))
+		<< diag.text;
 	auto measure = [&](size_t report, size_t decode, size_t *total) {
 		std::string project = R"({"format":"stream-pipeline/3",
 			"records":{},"pipelines":{},

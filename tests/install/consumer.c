@@ -194,15 +194,76 @@ done:
 	return result;
 }
 
+static void count_encoded(void *user, const sp_outcome *outcome)
+{
+	if (!strcmp(outcome->node, "encode") &&
+	    !strcmp(outcome->status, "ok"))
+		++*(unsigned *)user;
+}
+
+static int vmf_module(const char *module)
+{
+	sp_runtime *runtime = NULL;
+	sp_flow *flow = NULL;
+	sp_diagnostic diag = {0};
+	char *catalog = NULL;
+	unsigned encoded = 0;
+	int result = 1;
+	static const char project[] =
+		"{\"format\":\"stream-pipeline/1\",\"nodes\":["
+		"{\"id\":\"source\",\"action\":\"installed.produce\"},"
+		"{\"id\":\"layout\",\"action\":\"vmf.layout\",\"settings\":{"
+		"\"message_number\":\"K01.1\","
+		"\"message_standard\":\"MIL-STD-6017B\","
+		"\"elements\":[{\"key\":\"code\",\"number_of_bits\":5}]}},"
+		"{\"id\":\"encode\",\"action\":\"vmf.encode-c\","
+		"\"settings\":{\"max_encoded_bytes\":1024,"
+		"\"max_working_bytes\":2097152},"
+		"\"inputs\":{\"layout\":{\"node\":\"layout\","
+		"\"output\":\"layout\"},\"payload\":{\"type\":\"payload\","
+		"\"value\":{\"fields\":[{\"key\":\"code\",\"type\":\"u64\","
+		"\"value\":3}]}}}}]}";
+
+	CHECK(sp_runtime_create(false, &runtime, &diag) == SP_OK);
+	catalog = sp_runtime_catalog(runtime);
+	CHECK(catalog && !strstr(catalog, "\"vmf.encode-c\""));
+	sp_runtime_free(catalog);
+	catalog = NULL;
+	CHECK(sp_runtime_load_module(runtime, module, &diag) == SP_OK);
+	catalog = sp_runtime_catalog(runtime);
+	CHECK(catalog && strstr(catalog, "\"vmf.encode-c\"") &&
+		strstr(catalog, "\"editor\":\"vmf-layout\""));
+	CHECK(sp_runtime_register_v5(runtime, register_actions, &diag) ==
+		SP_OK);
+	CHECK(sp_flow_compile(runtime, project, sizeof(project) - 1, &flow,
+		&diag) == SP_OK);
+	sp_runtime_destroy(runtime);
+	runtime = NULL;
+	CHECK(sp_flow_open(flow, &diag) == SP_OK);
+	CHECK(sp_flow_run(flow, 0, NULL, count_encoded, &encoded, &diag) ==
+		SP_OK);
+	CHECK(encoded == 2);
+	result = 0;
+
+done:
+	sp_runtime_free(catalog);
+	sp_flow_destroy(flow);
+	sp_runtime_destroy(runtime);
+	return result;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 4 && !strcmp(argv[1], "--transport-modules"))
 		return transport_modules(argv[2], argv[3]);
+	if (argc == 3 && !strcmp(argv[1], "--vmf-module"))
+		return vmf_module(argv[2]);
 	if (argc != 2 && argc != 3) {
 		fprintf(stderr,
 			"Usage: %s JSON_MODULE [V2_FIXTURE]\n"
-			"       %s --transport-modules XML_MODULE TAK_MODULE\n",
-			argv[0], argv[0]);
+			"       %s --transport-modules XML_MODULE TAK_MODULE\n"
+			"       %s --vmf-module VMF_MODULE\n",
+			argv[0], argv[0], argv[0]);
 		return 2;
 	}
 
