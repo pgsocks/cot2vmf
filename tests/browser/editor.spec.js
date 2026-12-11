@@ -153,6 +153,7 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 			"Text Field", "Bit Field", "Octet Field"])
 			await expect(vmfFields.getByRole("button", {name: label, exact: true})).toBeVisible();
 		await expect(palette.getByRole("button", {name: "VMF Field", exact: true})).toHaveCount(0);
+		await expect(palette.getByRole("button", {name: "VMF JSON Report", exact: true})).toBeVisible();
 		const search = palette.getByRole("searchbox");
 		await search.fill("VMF Field");
 		await expect(vmfFields.getByRole("button")).toHaveCount(6);
@@ -233,9 +234,13 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		const optionalPath = await add("Select XPath");
 		await setting("expression", "/event/detail/sample/@note");
 		await connect("xml", valid, "xml");
+		const note = await add("Optional Default");
+		await connect("value", optionalPath, "text");
+		await choose("fallback binding", "literal");
+		await setting("fallback literal", "N/A");
 		const optional = await add("Text Field");
 		await setting("key", "note");
-		await connect("value", optionalPath, "text");
+		await connect("value", note, "value");
 		const flags = [];
 		for (const [index, hex] of ["0a", "1f"].entries()) {
 			flags.push(await add("Bit Field"));
@@ -282,12 +287,17 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		const header = await add("VMF Header");
 		await choose("precedence", "priority");
 		const c = await add("Encode VMF C");
-		for (const [key, value] of Object.entries({max_encoded_bytes: 1024, max_json_bytes: 4096, max_working_bytes: 2097152})) await setting(key, value);
+		const limits = {max_encoded_bytes: 1024, max_working_bytes: 2097152};
+		for (const [key, value] of Object.entries(limits)) await setting(key, value);
+		await expect(config.getByLabel("max_json_bytes", {exact: true})).toHaveCount(0);
+		await expect(config.getByLabel("unused_fields", {exact: true})).toHaveCount(0);
+		await expect(cardTile(c).locator(".port.output")).toHaveText(["data · octets ∘"]);
 		await connect("layout", layout, "layout");
 		await connect("payload", payload, "payload");
 		await connect("header", header, "header");
 		const d = await add("Encode VMF D");
-		for (const [key, value] of Object.entries({max_encoded_bytes: 1024, max_json_bytes: 4096, max_working_bytes: 2097152})) await setting(key, value);
+		for (const [key, value] of Object.entries(limits)) await setting(key, value);
+		await expect(cardTile(d).locator(".port.output")).toHaveText(["data · octets ∘"]);
 		await connect("layout", layout, "layout");
 		await connect("payload", payload, "payload");
 		await connect("header", header, "header");
@@ -405,6 +415,7 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 			expect(result.identity).toEqual({area: 1, number: 1, umf: 2, version: index ? 7 : 8});
 			expect(result.fields).toEqual([
 				{key: "code", occurrence: [], type: "u64", value: 17},
+				{key: "note", occurrence: [], type: "text", value: "N/A"},
 				{key: "flag", occurrence: [0], type: "bits", value: {hex: "0a", count: 5}},
 				{key: "flag", occurrence: [1], type: "bits", value: {hex: "1f", count: 5}},
 			]);
@@ -848,8 +859,7 @@ test("wire VMF field cards on the board and reopen their mappings",
 					{key: "value", number_of_bits: 13},
 				]}, subcards: []};
 		const encoder = {id: "encoder", action: "vmf.encode-c",
-			settings: {max_working_bytes: 2097152, max_json_bytes: 4096,
-				max_encoded_bytes: 1024},
+			settings: {max_working_bytes: 2097152, max_encoded_bytes: 1024},
 			inputs: {payload: ref("message", "payload")}};
 		const sink = {id: "save", action: "file.write", label: "Write demo packet",
 			settings: {path: packetPath}, inputs: {data: ref("encoder", "data")}};
@@ -1148,7 +1158,7 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		const encoders = {};
 		for (const [revision, socket] of [["C", sinkC], ["D", sinkD]]) {
 			const encoded = encoders[revision] = await add("Encode VMF " + revision);
-			for (const [key, value] of Object.entries({max_encoded_bytes: 1024, max_json_bytes: 4096, max_working_bytes: 2097152})) await fill(key, value);
+			for (const [key, value] of Object.entries({max_encoded_bytes: 1024, max_working_bytes: 2097152})) await fill(key, value);
 			await connect("layout", layout, "layout");
 			await connect("payload", payload, "payload");
 			await add("Send UDP");

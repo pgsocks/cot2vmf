@@ -11,7 +11,7 @@ Feature: Run a typed stream pipeline
   Scenario: Author a nested VMF layout or bind an equivalent schema literal
     Then the "vmf-layouts" pipeline check succeeds
 
-  Scenario: Encode a VMF Message from its own field and control mappings
+  Scenario: Encode explicit VMF defaults and reject missing active fields
     Then the "vmf-message" pipeline check succeeds
 
   Scenario: Two VMF messages reuse a shared buffer sized for one packet
@@ -20,7 +20,7 @@ Feature: Run a typed stream pipeline
   Scenario: Resolve routine and explicit precedence on VMF C and D wire headers
     Then the "vmf-precedence" pipeline check succeeds
 
-  Scenario: Encode a D-only recurrence and inspect dormant assignments
+  Scenario: Encode a D-only recurrence and reject dormant assignments
     Then the "vmf-controls" pipeline check succeeds
 
   Scenario: Inspect VMF headers and select native fields in a multi-message PDU

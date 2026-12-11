@@ -1034,11 +1034,6 @@ function addSetting(form, card, setting, owner) {
 		});
 		return;
 	}
-	if (key === "unused_fields") {
-		picker(form, key, [["report", "Report"], ["error", "Reject PDU"]], value || "report",
-			next => { setEntry(card.settings, key, next); edit(); });
-		return;
-	}
 	if (key === "field" && card.action === "record.get") {
 		const keys = Object.keys(members(card.settings.type) || {});
 		picker(form, key, [["", "Choose a field"], ...keys.map(name => [name, name])],

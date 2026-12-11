@@ -265,7 +265,7 @@ def vmf_layouts(runner, root):
                 card("read", "file.read", {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}),
                 producer, *assignments, join,
                 card("assemble", "vmf.payload", {"max_working_bytes": 65536}, layout=layout_ref, fields=output("join", "array")),
-                card("encode", f"vmf.encode-{profile.lower()}", {"max_encoded_bytes": 1024, "max_json_bytes": 4096, "max_working_bytes": 2097152}, layout=layout_ref,
+                card("encode", f"vmf.encode-{profile.lower()}", {"max_encoded_bytes": 1024, "max_working_bytes": 2097152}, layout=layout_ref,
                      payload=output("assemble", "payload")),
                 card("write", "file.write", {"path": str(target)}, data=output("encode", "data")),
             ])
@@ -283,7 +283,7 @@ def vmf_layouts(runner, root):
     other = card("other", "vmf.layout",
                  {**layout["settings"], "message_number": "K01.2"})
     target = root / "rebound.bin"
-    encoder = card("encode", "vmf.encode-c", {"max_encoded_bytes": 1024, "max_json_bytes": 4096, "max_working_bytes": 2097152}, layout=output("other", "layout"),
+    encoder = card("encode", "vmf.encode-c", {"max_encoded_bytes": 1024, "max_working_bytes": 2097152}, layout=output("other", "layout"),
                    payload=output("assemble", "payload"))
     nodes = [
         card("read", "file.read", {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}), layout, other,
@@ -323,8 +323,7 @@ def vmf_message(runner, root):
                      {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}),
                 *constants, message,
                 card("encode", f"vmf.encode-{profile.lower()}",
-                     {"max_encoded_bytes": 1024, "max_json_bytes": 4096,
-                      "max_working_bytes": 2097152, "unused_fields": "error"},
+                     {"max_encoded_bytes": 1024, "max_working_bytes": 2097152},
                      payload=output("message", "payload")),
                 card("write", "file.write", {"path": str(packet)},
                      data=output("encode", "data")),
@@ -340,23 +339,35 @@ def vmf_message(runner, root):
             assert report["fields"] == fields, report
         return flow
 
-    exercise(
+    constants = exercise(
         [{"key": "code", "number_of_bits": 5},
          {"key": "value", "number_of_bits": 13}],
         [card(key, "vmf.field.u64", {"key": key},
               value=output(f"constant-{key}", "value"))
          for key in ("code", "value")],
         [{"key": key, "occurrence": [], "type": "u64", "value": value}
-         for key, value in (("code", 3), ("value", 4660))],
+         for key, value in (("code", 0), ("value", 4660))],
         ("C", "D"),
         [card(f"constant-{key}", "core.constant", {"type": "u64"},
               value=literal("u64", value))
-         for key, value in (("code", 3), ("value", 4660))],
-        bytes.fromhex("834602"),
+         for key, value in (("code", 0), ("value", 4660))],
+        bytes.fromhex("804602"),
     )
+    project = json.loads(constants.read_text())
+    message = next(node for node in project["entry"]["nodes"]
+                   if node["id"] == "message")
+    message["subcards"][0].pop("inputs")
+    packet = root / "message-D.bin"
+    packet.unlink()
+    constants.write_text(json.dumps(project))
+    missing = subprocess.run([runner, "run", constants], cwd=ROOT, text=True,
+                             capture_output=True, timeout=TIMEOUT)
+    assert (missing.returncode and "length_required at code" in missing.stdout
+            and not packet.exists()), missing
+
     nested = exercise(
         [{"key": "details", "optional": [
-            {"key": "samples", "recurrence": {"maximum": 4, "body":
+            {"key": "samples", "recurrence": {"maximum": 3, "body":
                 {"key": "reading", "number_of_bits": 6}}},
         ]}],
         [
@@ -394,7 +405,7 @@ def vmf_shared_buffer(runner, root):
             card("trigger", "file.read", {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}),
             card("items", "array.each", array={"type": "u64[2]", "value": readings}),
             card("item", "tuple.unpack2", tuple=output("items", "value")), message,
-            card("encode", "vmf.encode-c", {"max_json_bytes": 4096, "max_working_bytes": 2097152},
+            card("encode", "vmf.encode-c", {"max_working_bytes": 2097152},
                  payload=output("message", "payload")),
             card("send", "udp.send", {"address": HOST, "port": sink.getsockname()[1]},
                  data=output("encode", "data")),
@@ -421,35 +432,28 @@ def vmf_controls(runner, root):
     def literal(type_, value):
         return {"type": type_, "value": value}
 
-    def write_report(nodes, source, target):
-        nodes.extend([
-            card("serialize", "json.serialize", {"max_bytes": 4096}, value=source),
-            card("octets", "core.cast", {"type": "octets"},
-                 value=output("serialize", "text")),
-            card("write-report", "file.write", {"path": str(target)},
-                 data=output("octets", "value")),
-        ])
-
     layout = card("layout", "vmf.layout", {
         "message_number": "K01.1", "message_standard": "MIL-STD-6017D",
         "elements": [
             {"key": "samples", "recurrence": {"maximum": 4,
                 "body": {"key": "reading", "number_of_bits": 6}}},
             {"key": "details", "optional": [
-                {"key": "note", "number_of_bits": 8}]},
+                {"key": "note", "number_of_bits": 8},
+                {"key": "extras", "recurrence": {"maximum": 4,
+                    "body": {"key": "extra", "number_of_bits": 8}}},
+            ]},
         ],
     })
     ref = output("layout", "layout")
     packet = root / "packet.bin"
-    report_path = root / "report.json"
-    encoder = card("encode", "vmf.encode-d", {"max_encoded_bytes": 1024, "max_json_bytes": 4096, "max_working_bytes": 2097152}, layout=ref,
+    encoder = card("encode", "vmf.encode-d", {"max_encoded_bytes": 1024, "max_working_bytes": 2097152}, layout=ref,
                    payload=output("payload", "payload"),
                    header=output("header", "header"))
     nodes = [
         card("read", "file.read", {"path": str(FIXTURE), "max_bytes": FIXTURE.stat().st_size}), layout,
         card("batch", "vmf.fields.u64", {"key": "reading", "max_items": 3},
-             values=literal("u64[]", [7, 25, 33]),
-             occurrences=literal("u64[][]", [[0], [1], [2]])),
+             values=literal("u64[]", [7, 25]),
+             occurrences=literal("u64[][]", [[0], [1]])),
         card("count", "vmf.repeat-count", {"key": "samples"},
              value=literal("u64", 2)),
         card("presence", "vmf.group-presence", {"key": "details"},
@@ -467,12 +471,9 @@ def vmf_controls(runner, root):
         card("save", "file.write", {"path": str(packet)},
              data=output("encode", "data")),
     ]
-    write_report(nodes, output("encode", "report"), report_path)
     path = flow_file(root, nodes)
     run(runner, "validate", path)
     run(runner, "run", path)
-    assert json.loads(report_path.read_text()) == [
-        {"key": "reading", "entry": 2, "occurrence": [2]}]
     actual = decoded(runner, root, layout, "D", packet.read_bytes())
     assert actual["fields"] == [
         {"key": "reading", "occurrence": [i], "type": "u64", "value": value}
@@ -480,7 +481,7 @@ def vmf_controls(runner, root):
     ], actual
 
     batch = next(node for node in nodes if node["id"] == "batch")
-    batch["settings"]["max_items"] = 2
+    batch["settings"]["max_items"] = 1
     limited = subprocess.run([runner, "run", flow_file(root, nodes)],
                              cwd=ROOT, text=True, capture_output=True,
                              timeout=TIMEOUT)
@@ -495,23 +496,35 @@ def vmf_controls(runner, root):
     assert any(row["node"] == "empty" and row["status"] == "ok"
                for row in logged(run(runner, "run", empty)))
 
-    for setting, diagnostic in (("max_encoded_bytes", "limit"),
-                                ("max_json_bytes", "report exceeds limit"),
-                                ("max_working_bytes", "limit")):
+    for setting in ("max_encoded_bytes", "max_working_bytes"):
         saved = encoder["settings"][setting]
         encoder["settings"][setting] = 1
         limited = subprocess.run([runner, "run", flow_file(root, nodes)],
                                  cwd=ROOT, text=True, capture_output=True,
                                  timeout=TIMEOUT)
-        assert limited.returncode and diagnostic in (limited.stdout + limited.stderr), limited
+        assert limited.returncode and "limit" in (limited.stdout + limited.stderr), limited
         encoder["settings"][setting] = saved
 
     packet.unlink()
-    encoder["settings"]["unused_fields"] = "error"
-    path = flow_file(root, nodes)
-    failure = subprocess.run([runner, "run", path], cwd=ROOT, text=True,
-                             capture_output=True, timeout=TIMEOUT)
-    assert "unused VMF field" in failure.stdout and not packet.exists(), failure
+    batch["inputs"]["values"]["value"].append(33)
+    batch["inputs"]["occurrences"]["value"].append([2])
+    failure = subprocess.run([runner, "run", flow_file(root, nodes)], cwd=ROOT,
+                             text=True, capture_output=True, timeout=TIMEOUT)
+    assert (failure.returncode and "unused VMF field" in failure.stdout
+            and not packet.exists()), failure
+    batch["inputs"]["values"]["value"].pop()
+    batch["inputs"]["occurrences"]["value"].pop()
+
+    controls = next(node for node in nodes if node["id"] == "controls")
+    controls["inputs"]["item.2"] = output("extra-count", "control")
+    nodes.append(card("extra-count", "vmf.repeat-count", {"key": "extras"},
+                      value=literal("u64", 1)))
+    failure = subprocess.run([runner, "run", flow_file(root, nodes)], cwd=ROOT,
+                             text=True, capture_output=True, timeout=TIMEOUT)
+    assert (failure.returncode and "unused VMF control" in failure.stdout
+            and not packet.exists()), failure
+    nodes.pop()
+    del controls["inputs"]["item.2"]
 
     # A literal is checked at compile time when its field has a startup layout.
     nodes.append(card("bad", "vmf.field.u64", {"key": "note"},
@@ -605,7 +618,7 @@ def vmf_precedence(runner, root):
             card("header", "vmf.header", {"originator": 472,
                  "recipients": [473], "response": {"code": 1,
                      "acknowledged": [26, 7, 16, 3, 4, 5]}}),
-            card("encode", f"vmf.encode-{profile.lower()}", {"max_encoded_bytes": 1024, "max_json_bytes": 4096, "max_working_bytes": 2097152},
+            card("encode", f"vmf.encode-{profile.lower()}", {"max_encoded_bytes": 1024, "max_working_bytes": 2097152},
                  layout=output("layout", "layout"), header=output("header", "header")),
             card("write", "file.write", {"path": str(response)}, data=output("encode", "data")),
         ])
@@ -638,7 +651,7 @@ def vmf_precedence(runner, root):
             "response": {"code": 1, "acknowledged": [26, 7, 16, 3, 4, 5],
                          "amplification": "ACK"}}),
         card("encode", "vmf.encode-c", {"max_encoded_bytes": 1024,
-             "max_json_bytes": 4096, "max_working_bytes": 2097152},
+             "max_working_bytes": 2097152},
              layout=output("layout", "layout"), header=output("header", "header")),
         card("write", "file.write", {"path": str(response)}, data=output("encode", "data")),
     ])

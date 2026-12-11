@@ -689,7 +689,7 @@ TEST(ProjectCompiler, RejectsVmfMessageCyclesAndPrivateActions)
 	EXPECT_NE(string::npos, string(run.diag.text).find("unknown action"))
 		<< run.diag.text;
 	const char *encoder = R"(,{"id":"encode","action":"vmf.encode-c",
-		"settings":{"max_encoded_bytes":1024,"max_json_bytes":4096,
+		"settings":{"max_encoded_bytes":1024,
 		"max_working_bytes":2097152}})";
 	EXPECT_EQ(SP_ERROR, run.compile(project("{}", encoder, "{}", true)));
 	EXPECT_NE(string::npos,
@@ -711,11 +711,11 @@ TEST(ProjectRunner, EncodesPayloadFromNamedVmfMessagePipeline)
 		"return":{"node":"message","output":"payload"}}]}})";
 	const string compose = R"(,{"id":"compose","call":"compose",
 		"inputs":{"note":{"node":"source","output":"text"}}})";
-	auto encoder = [](const char *id, const char *limits,
+	auto encoder = [](const char *id, const char *limits = "",
 			  size_t working = 2097152) {
 		return R"(,{"action":"vmf.encode-c","id":")" + string(id) +
-				R"(","settings":{"max_working_bytes":)" +
-				std::to_string(working) + "," +
+			R"(","settings":{"max_working_bytes":)" +
+			std::to_string(working) +
 			limits + R"(},"inputs":{"payload":{
 			 "node":"compose","output":"value"}}})";
 	};
@@ -727,13 +727,10 @@ TEST(ProjectRunner, EncodesPayloadFromNamedVmfMessagePipeline)
 			std::to_string(pool) + ",");
 		return json;
 	};
-	string implicit = encoder("encode", R"("max_json_bytes":4096)");
-	string capped = encoder("encode",
-		R"("max_encoded_bytes":1024,"max_json_bytes":4096)");
-	string large = encoder("encode", R"("max_json_bytes":65536)",
-		8u * 1024u * 1024u);
-	string small = encoder("encode", R"("max_json_bytes":4096)",
-		64u * 1024u);
+	string implicit = encoder("encode");
+	string capped = encoder("encode", R"(,"max_encoded_bytes":1024)");
+	string large = encoder("encode", "", 8u * 1024u * 1024u);
+	string small = encoder("encode", "", 64u * 1024u);
 	vector<uint8_t> bytes;
 	size_t reserved = 0;
 	for (const string &card : {capped, implicit, large, small}) {
@@ -764,21 +761,26 @@ TEST(ProjectRunner, EncodesPayloadFromNamedVmfMessagePipeline)
 			<< short_pool.diag.text;
 		EXPECT_EQ(SP_ERROR, short_pool.run(1));
 	}
+	for (const char *setting : {R"(,"max_json_bytes":4096)",
+				    R"(,"unused_fields":"error")"}) {
+		ProjectRun obsolete;
+		EXPECT_EQ(SP_ERROR, obsolete.compile(flow(bytes.size(),
+			encoder("encode", setting) + probe)));
+	}
+	const char *report = R"(,{"id":"probe","action":"project.probe",
+		"inputs":{"in":{"node":"encode","output":"report"}}})";
 	{
-		ProjectRun invalid_report;
-		string rejected = encoder("reject", R"("max_json_bytes":1)");
-		ASSERT_EQ(SP_OK, invalid_report.compile(flow(bytes.size(),
-			rejected + implicit + probe)))
-			<< invalid_report.diag.text;
-		EXPECT_EQ(SP_ERROR, invalid_report.run(1));
-		ASSERT_EQ(1u, samples.size());
-		EXPECT_EQ(bytes.size(), sp_get_span(samples[0].value).size);
+		ProjectRun obsolete;
+		EXPECT_EQ(SP_ERROR, obsolete.compile(flow(bytes.size(),
+			implicit + report)));
+		EXPECT_NE(string::npos,
+			string(obsolete.diag.text).find("encode.report"));
 	}
 	ProjectRun live;
 	const char *join = R"(,{"id":"pair","action":"tuple.pack2","inputs":{
 		"first":{"node":"encode","output":"data"},
 		"second":{"node":"other","output":"data"}}})";
-	string second = encoder("other", R"("max_json_bytes":4096)");
+	string second = encoder("other");
 	ASSERT_EQ(SP_OK, live.compile(flow(2 * bytes.size() - 1,
 		implicit + second + join))) << live.diag.text;
 	EXPECT_EQ(SP_ERROR, live.run(1));
@@ -808,8 +810,7 @@ TEST(ProjectRunner, SizesOneEncoderForBothDeclaredLayouts)
 		{"id":"compose","call":"compose","inputs":{
 		"first":{"node":"item","output":"second"}}},
 		{"id":"encode","action":"vmf.encode-c","settings":{
-		"max_encoded_bytes":1024,"max_working_bytes":2097152,
-		"max_json_bytes":65536},"inputs":{
+		"max_encoded_bytes":1024,"max_working_bytes":2097152},"inputs":{
 		"payload":{"node":"compose","output":"value"}}},
 		{"id":"probe","action":"project.probe","inputs":{
 		"in":{"node":"encode","output":"data"}}})";

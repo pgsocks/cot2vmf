@@ -60,7 +60,7 @@
       {
         "id": "encode-c",
         "action": "vmf.encode-c",
-        "settings": {"max_encoded_bytes": 1024, "max_json_bytes": 4096, "max_working_bytes": 2097152},
+        "settings": {"max_encoded_bytes": 1024, "max_working_bytes": 2097152},
         "inputs": {
           "layout": {"node": "layout", "output": "layout"},
           "payload": {"node": "payload", "output": "value"}
@@ -77,7 +77,7 @@
       {
         "id": "encode-d",
         "action": "vmf.encode-d",
-        "settings": {"max_encoded_bytes": 1024, "max_json_bytes": 4096, "max_working_bytes": 2097152},
+        "settings": {"max_encoded_bytes": 1024, "max_working_bytes": 2097152},
         "inputs": {
           "layout": {"node": "layout", "output": "layout"},
           "payload": {"node": "payload", "output": "value"}

@@ -6,7 +6,6 @@
 struct sp_vmf_encoder_plan {
 	size_t arena_bytes;
 	size_t assignment_bytes;
-	size_t report_bytes;
 	size_t entries;
 	bool header_input;
 };

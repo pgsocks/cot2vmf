@@ -430,15 +430,21 @@ struct codec_state {
 	vmf_prepared_schema *prepared;
 	vmf_decoder *reader;
 	vmf_author_workspace *writer;
-	bool strict;
 	size_t max_json_bytes;
 	size_t max_encoded_bytes;
 	size_t max_working_bytes;
 	sp_vmf_encoder_plan plan;
 };
 
+enum {
+	ENCODER_PACKET_CLASS,
+	ENCODER_STATE_CLASS,
+	ENCODER_ASSIGNMENTS_CLASS,
+	ENCODER_ARENA_CLASS
+};
+
 static bool encode_limits(sp_settings settings, size_t pool_bytes,
-	size_t *encoded, size_t *json, size_t *working)
+	size_t *encoded, size_t *working)
 {
 	yyjson_doc *doc = sp_parse(settings);
 	yyjson_val *root = yyjson_doc_get_root(doc);
@@ -448,8 +454,7 @@ static bool encode_limits(sp_settings settings, size_t pool_bytes,
 		yyjson_get_uint(output) < SIZE_MAX;
 	bool ok = (has_limit || (!output && pool_bytes)) &&
 		yyjson_is_uint(scratch) &&
-		yyjson_get_uint(scratch) < SIZE_MAX &&
-		sp_vmf_json_limit(settings, json);
+		yyjson_get_uint(scratch) < SIZE_MAX;
 	if (ok) {
 		*encoded = has_limit ? yyjson_get_uint(output) : pool_bytes;
 		if (pool_bytes && *encoded > pool_bytes)
@@ -618,57 +623,44 @@ static sp_status prepare_codec(void **state, sp_settings settings,
 	sp_diagnostic *diag, const sp_vmf_encoder_plan *plan = nullptr)
 {
 	bool writing = profile != VMF_ENVELOPE_UNSPECIFIED;
-	auto *codec = static_cast<codec_state *>(
-		sp_allocate_class(writing ? 3 : 2, sizeof(codec_state)));
+	auto *codec = static_cast<codec_state *>(sp_allocate_class(
+		writing ? ENCODER_STATE_CLASS : 2, sizeof(codec_state)));
 	if (!codec)
 		return SP_ERROR;
 	memset(codec, 0, sizeof(*codec));
 	*state = codec;
-	yyjson_doc *doc = sp_parse(settings);
-	auto *root = yyjson_doc_get_root(doc);
 	codec->profile = profile;
 	if (writing) {
 		size_t pool_bytes = sp_internal_output_buffer_capacity(0);
 		if (!encode_limits(settings, pool_bytes,
-			&codec->max_encoded_bytes, &codec->max_json_bytes,
-			&codec->max_working_bytes)) {
-			yyjson_doc_free(doc);
+			&codec->max_encoded_bytes, &codec->max_working_bytes))
 			return sp_fail(diag, "VMF encode requires finite "
-				"max_encoded_bytes, max_json_bytes and "
-				"max_working_bytes");
-		}
-		const char *policy =
-			sp_string(yyjson_obj_get(root, "unused_fields"));
-		codec->strict = policy && !strcmp(policy, "error");
-		if (policy && !codec->strict && strcmp(policy, "report")) {
-			yyjson_doc_free(doc);
-			return sp_fail(diag, "expected report or error policy");
-		}
-		if (plan) {
+				"max_encoded_bytes and max_working_bytes");
+		if (plan)
 			codec->plan = *plan;
-			codec->max_json_bytes = plan->report_bytes;
-		}
 	} else {
 		if (!sp_vmf_json_limit(settings, &codec->max_json_bytes) ||
-			!sp_vmf_working_limit(settings, &codec->max_working_bytes)) {
-			yyjson_doc_free(doc);
+		    !sp_vmf_working_limit(settings, &codec->max_working_bytes))
 			return sp_fail(diag, "VMF decode requires finite "
 				"max_json_bytes and max_working_bytes");
-		}
-		auto *setting = yyjson_obj_get(root, "profile");
+		yyjson_doc *doc = sp_parse(settings);
+		auto *setting = yyjson_obj_get(yyjson_doc_get_root(doc),
+			"profile");
 		if (yyjson_equals_str(setting, "C"))
 			codec->profile = VMF_ENVELOPE_C;
 		else if (yyjson_equals_str(setting, "D"))
 			codec->profile = VMF_ENVELOPE_D;
+		yyjson_doc_free(doc);
 	}
-	yyjson_doc_free(doc);
 	if (!codec->profile)
 		return sp_fail(diag, "expected C or D profile");
 	bool reserved = plan ?
-		sp_vmf_open_arena(&codec->arena, plan->arena_bytes, 7) :
+		sp_vmf_open_arena(&codec->arena, plan->arena_bytes,
+			ENCODER_ARENA_CLASS) :
 		sp_vmf_open_codec(&codec->arena,
 			writing ? SP_VMF_ENCODE : SP_VMF_DECODE,
-			codec->max_working_bytes, writing ? 7 : 6);
+			codec->max_working_bytes,
+			writing ? ENCODER_ARENA_CLASS : 6);
 	if (!reserved)
 		return sp_fail(diag, "could not reserve VMF codec storage");
 	if (!in[0])
@@ -728,7 +720,6 @@ struct encoder_shape {
 	size_t entries;
 	size_t groups;
 	size_t depth;
-	size_t key_bytes;
 };
 
 static void count_addresses(const vmf_schema_set *set, vmf_repeat_path path,
@@ -756,17 +747,23 @@ static encoder_shape describe_encoder(const vmf_schema_set *set, size_t limit)
 		const auto &index = message.indexes[i];
 		if (!index.indicator)
 			count_addresses(set, index.repeat_code, limit, &shape);
-		if (index.indicator == VMF_INDICATOR_GPI) {
+		else if (index.indicator == VMF_INDICATOR_GPI) {
 			vmf_scope_info group = {};
 			vmf_scope_ref target = {VMF_SCOPE_GROUP,
 				index.target.as.group};
 			vmf_schema_scope_info(set, &message, target, &group);
 			count_addresses(set, group.ancestry, limit, &shape);
+		} else if (index.indicator == VMF_INDICATOR_FRI ||
+			   index.indicator == VMF_INDICATOR_GRI) {
+			/* An indicator recurrence has no repeat definition.
+			 * Its count is supplied once per enclosing occurrence.
+			 */
+			vmf_repeat_path outer = index.repeat_code;
+			--outer.count;
+			count_addresses(set, outer, limit, &shape);
 		}
 		if (index.group_code.count > shape.groups)
 			shape.groups = index.group_code.count;
-		if (index.key.size > shape.key_bytes)
-			shape.key_bytes = index.key.size;
 	}
 	for (size_t i = 0; i < message.repeat_count; ++i) {
 		vmf_scope_info repeat = {};
@@ -791,15 +788,6 @@ static void release_measurement(void *, void *memory)
 static vmf_status measured_packet(void *, size_t, vmf_output *)
 {
 	return VMF_ABORTED;
-}
-
-static bool report_entry_bound(size_t key_bytes, size_t depth, size_t *bytes)
-{
-	if (key_bytes > (SIZE_MAX - 120) / 6 ||
-	    depth > (SIZE_MAX - 120 - key_bytes * 6) / 21)
-		return false;
-	*bytes = 120 + key_bytes * 6 + depth * 21;
-	return true;
 }
 
 static sp_status measure_encoder(const vmf_schema_set *set,
@@ -887,18 +875,10 @@ sp_status sp_vmf_size_encoder(const sp_action *action,
 	     !sp_vmf_arena_charge(flags + prefix, &arena) ||
 	     !sp_vmf_arena_charge(flags + prefix, &arena)))
 		return sp_fail(diag, "VMF writer memory exceeds limits");
-	/* Use the same per-entry bound as encode_report, including escaping. */
-	size_t per_entry = 0;
-	size_t report = SIZE_MAX;
-	if (report_entry_bound(shape.key_bytes, shape.depth, &per_entry) &&
-	    shape.entries <= (SIZE_MAX - 2) / per_entry)
-		report = 2 + shape.entries * per_entry;
 	if (arena > plan->arena_bytes)
 		plan->arena_bytes = arena;
 	if (assignments > plan->assignment_bytes)
 		plan->assignment_bytes = assignments;
-	if (report > plan->report_bytes)
-		plan->report_bytes = report;
 	if (shape.entries > plan->entries)
 		plan->entries = shape.entries;
 	return SP_OK;
@@ -1530,76 +1510,21 @@ static sp_status encode_error(sp_diagnostic *diag, vmf_status status,
 		(unsigned long long)error->codec.offset);
 }
 
-static sp_status encode_report(const assignments *entries,
-	const vmf_author_result *result, bool strict, size_t max_json_bytes,
-	sp_emit emit,
-	void *context, sp_diagnostic *diag)
+static sp_status check_used_assignments(const assignments *entries,
+	const vmf_author_result *result, sp_diagnostic *diag)
 {
-	yyjson_mut_doc *report = sp_json_builder_begin(max_json_bytes, 5);
-	yyjson_mut_val *unused = report ? yyjson_mut_arr(report) : nullptr;
-	if (!unused) {
-		yyjson_mut_doc_free(report);
-		return sp_fail(diag, "could not report VMF entries");
+	for (size_t i = 0; i < entries->count; ++i) {
+		if (vmf_author_result_field_active(result, i))
+			continue;
+		vmf_string key = entries->fields[i].address.index->key;
+		return sp_fail(diag, "unused VMF field entry %zu %.*s",
+			i, static_cast<int>(key.size),
+			key.data ? key.data : "");
 	}
-	yyjson_mut_doc_set_root(report, unused);
-	size_t bytes = 2;
-	for (size_t kind = 0; kind < 2; ++kind) {
-		size_t count = kind ? entries->control_count : entries->count;
-		for (size_t i = 0; i < count; ++i) {
-			if (kind ? vmf_author_result_control_active(result, i) :
-				   vmf_author_result_field_active(result, i))
-				continue;
-			const vmf_author_address &address = kind ?
-				entries->controls[i].address :
-				entries->fields[i].address;
-			vmf_string key = address.index ?
-				address.index->key : vmf_string{};
-			if (strict) {
-				yyjson_mut_doc_free(report);
-				return sp_fail(diag,
-					"unused VMF %s entry %zu %.*s",
-					kind ? "control" : "field", i,
-					static_cast<int>(key.size),
-					key.data ? key.data : "");
-			}
-			size_t needed = 0;
-			if (!report_entry_bound(key.size, address.path_count,
-						&needed)) {
-				yyjson_mut_doc_free(report);
-				return sp_fail(diag, "VMF encode report exceeds limit");
-			}
-			if (bytes > max_json_bytes || needed > max_json_bytes - bytes) {
-				yyjson_mut_doc_free(report);
-				return sp_fail(diag,
-					"VMF encode report exceeds limit");
-			}
-			bytes += needed;
-			auto *entry = yyjson_mut_obj(report);
-			auto *path = yyjson_mut_obj_add_arr(report, entry,
-				"occurrence");
-			bool ok = path && yyjson_mut_obj_add_uint(report, entry,
-				"entry", i);
-			if (kind)
-				ok = ok && yyjson_mut_obj_add_uint(
-					report, entry, "scope",
-					address.scope.id);
-			else
-				ok = ok && yyjson_mut_obj_add_val(
-					report, entry, "key",
-					yyjson_mut_strn(report,
-						key.data, key.size));
-			for (size_t j = 0; ok && j < address.path_count; ++j)
-				ok = yyjson_mut_arr_add_uint(report, path,
-					address.path[j].occurrence);
-			if (!ok || !yyjson_mut_arr_append(unused, entry)) {
-				yyjson_mut_doc_free(report);
-				return sp_fail(diag,
-					"could not report VMF entries");
-			}
-		}
-	}
-	return sp_vmf_emit_json_class(report, max_json_bytes, 1, 6, 2, 1,
-		emit, context, diag);
+	for (size_t i = 0; i < entries->control_count; ++i)
+		if (!vmf_author_result_control_active(result, i))
+			return sp_fail(diag, "unused VMF control entry %zu", i);
+	return SP_OK;
 }
 
 struct packet_destination {
@@ -1614,8 +1539,8 @@ static vmf_status reserve_packet(void *user, size_t size, vmf_output *out)
 	auto *target = static_cast<packet_destination *>(user);
 	uint8_t *bytes = nullptr;
 	if (sp_output_is_buffered(0)) {
-		target->status = sp_buffer_begin("octets", 0, &target->builder,
-			target->diag);
+		target->status = sp_buffer_begin("octets", ENCODER_PACKET_CLASS,
+			&target->builder, target->diag);
 		if (target->status == SP_IDLE)
 			target->status = sp_fail(target->diag,
 				"shared byte buffer is busy");
@@ -1624,7 +1549,8 @@ static vmf_status reserve_packet(void *user, size_t size, vmf_output *out)
 				size, &bytes, target->diag);
 	} else {
 		void *data = nullptr;
-		target->value = sp_internal_octets_buffer_class(size, 0, &data);
+		target->value = sp_internal_octets_buffer_class(size,
+			ENCODER_PACKET_CLASS, &data);
 		bytes = static_cast<uint8_t *>(data);
 		if (!target->value)
 			target->status = sp_fail(target->diag,
@@ -1682,9 +1608,10 @@ static sp_status encode(void *state, uint64_t, const sp_value *const *in,
 		return sp_fail(diag,
 			"VMF payload needs explicit layout rebinding");
 	if (payload && !payload->layout) {
+		size_t working = codec->plan.arena_bytes ?
+			codec->plan.assignment_bytes : codec->max_working_bytes;
 		status = assign_payload(layout, payload->sources, &rebound,
-			codec->plan.arena_bytes ? codec->plan.assignment_bytes :
-			codec->max_working_bytes, diag, 4);
+			working, diag, ENCODER_ASSIGNMENTS_CLASS);
 		entries = &rebound;
 	}
 	vmf_author_result *result = nullptr;
@@ -1708,10 +1635,9 @@ static sp_status encode(void *state, uint64_t, const sp_value *const *in,
 			status = encode_error(diag, code, &failure);
 	}
 	if (status == SP_OK)
-		status = finish_packet(&target, vmf_author_result_size(result));
+		status = check_used_assignments(entries, result, diag);
 	if (status == SP_OK)
-		status = encode_report(entries, result, codec->strict,
-			codec->max_json_bytes, emit, context, diag);
+		status = finish_packet(&target, vmf_author_result_size(result));
 	if (status == SP_OK)
 		status = emit(context, 0, target.value);
 	sp_buffer_abort(target.builder);
@@ -1886,7 +1812,7 @@ static const sp_setting decode_settings[] = {
 static const sp_port layout[] = {{"layout", "layout", 0}};
 static const sp_port field[] = {{"field", "field", SP_OPTIONAL}};
 static const sp_port payload[] = {{"payload", "payload", 0}};
-static const sp_port encoded[] = {{"data", "octets", 0}, {"report", "json", 0}};
+static const sp_port encoded[] = {{"data", "octets", 0}};
 static const sp_port json[] = {{"value", "json", 0}};
 static const sp_port generic_value[] = {{"value", "$type", SP_OPTIONAL}};
 static const sp_port bool_value[] = {{"value", "bool", SP_OPTIONAL},
@@ -1938,8 +1864,8 @@ static const sp_port repeat_count[] = {{"value", "u64", SP_OPTIONAL},
 	{"occurrence", "u64[]", SP_OPTIONAL}};
 static const sp_setting batch_settings[] = {{"key", "text", 1},
 	{"max_items", "u64", 1}};
-static const sp_setting encode_settings[] = {{"unused_fields", "text", 0},
-	{"max_encoded_bytes", "u64", 0}, {"max_json_bytes", "u64", 1},
+static const sp_setting encode_settings[] = {
+	{"max_encoded_bytes", "u64", 0},
 	{"max_working_bytes", "u64", 1}};
 static const sp_setting payload_settings[] = {{"max_working_bytes", "u64", 1}};
 static const sp_setting message_settings[] = {
@@ -2382,46 +2308,43 @@ static sp_status plan_encode(sp_settings settings, const char *const *,
 	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
 	sp_diagnostic *diag)
 {
-	size_t encoded = 0, json_limit = 0, working = 0;
-	if (input_count != SP_COUNT(encode_in) || output_count != 2 || !outputs ||
-		!memory || !encode_limits(settings, sp_plan_buffered_output(0),
-			&encoded, &json_limit, &working))
-		return sp_fail(diag, "VMF encode requires finite max_encoded_bytes, "
-			"max_json_bytes and max_working_bytes");
+	size_t encoded = 0, working = 0;
+	if (input_count != SP_COUNT(encode_in) || output_count != 1 ||
+		!outputs || !memory ||
+		!encode_limits(settings, sp_plan_buffered_output(0),
+			&encoded, &working))
+		return sp_fail(diag, "VMF encode requires finite "
+			"max_encoded_bytes and max_working_bytes");
 	*memory = {};
 	if (!sp_memory_required(sizeof(codec_state), 1, &memory->persistent_bytes) ||
 		!sp_memory_required(working, 3, &memory->scratch_bytes))
 		return sp_fail(diag, "VMF encoding memory plan exceeds limits");
-	if (!sp_plan_class_size(4, memory->scratch_bytes) ||
-		!sp_plan_callback_scratch(4))
+	if (!sp_plan_class_size(ENCODER_ASSIGNMENTS_CLASS,
+				memory->scratch_bytes) ||
+	    !sp_plan_callback_scratch(ENCODER_ASSIGNMENTS_CLASS))
 		return sp_fail(diag, "could not plan VMF assignment scratch");
-	if (!sp_plan_fresh_output(1, 1) || !sp_plan_fresh_output(2, 1) ||
-	    !sp_plan_fresh_output(6, 1))
-		return sp_fail(diag, "could not plan VMF report lifetime");
-	if (!sp_vmf_plan_codec(SP_VMF_ENCODE, working, 7, memory))
+	if (!sp_vmf_plan_codec(SP_VMF_ENCODE, working, ENCODER_ARENA_CLASS,
+			      memory))
 		return sp_fail(diag, "VMF codec storage exceeds limits");
 	outputs[0] = {true, encoded, false, 0};
-	return sp_vmf_plan_report(json_limit, 5, 6, outputs + 1, memory, diag);
+	return SP_OK;
 }
 
 sp_status sp_vmf_apply_encoder_plan(sp_settings settings,
 	size_t buffer_capacity, sp_vmf_encoder_plan *plan, size_t *classes,
 	sp_diagnostic *diag)
 {
-	size_t encoded, report, working;
-	if (!encode_limits(settings, buffer_capacity, &encoded, &report,
-			    &working) || !plan->arena_bytes)
+	size_t encoded, working;
+	if (!encode_limits(settings, buffer_capacity, &encoded, &working) ||
+	    !plan->arena_bytes)
 		return sp_fail(diag, "VMF encoder needs a declared layout");
 	if (plan->assignment_bytes > working)
 		plan->assignment_bytes = working;
-	if (plan->report_bytes > report)
-		plan->report_bytes = report;
-	if (plan->arena_bytes > classes[7])
-		plan->arena_bytes = classes[7];
-	classes[7] = plan->arena_bytes;
-	if (!sp_memory_required(plan->assignment_bytes, 3, &classes[4]) ||
-	    !sp_json_builder_sizes(plan->report_bytes, &classes[5],
-				   &classes[6]))
+	if (plan->arena_bytes > classes[ENCODER_ARENA_CLASS])
+		plan->arena_bytes = classes[ENCODER_ARENA_CLASS];
+	classes[ENCODER_ARENA_CLASS] = plan->arena_bytes;
+	if (!sp_memory_required(plan->assignment_bytes, 3,
+				&classes[ENCODER_ASSIGNMENTS_CLASS]))
 		return sp_fail(diag, "VMF encoding memory plan exceeds limits");
 	return SP_OK;
 }
@@ -2577,11 +2500,7 @@ sp_status sp_vmf_register_v5(const sp_host_v5 *host)
 		return SP_ERROR;
 	static const sp_allocation_class encoder_classes[] = {
 		{SP_ALLOCATION_CLASS_OUTPUT_AT(0), 0, 1},
-		{sp_json_view_allocation_size(), 0, 1},
-		{sp_backing_allocation_size(), 0, 1},
 		{sizeof(codec_state), 1, 0},
-		{SP_ALLOCATION_CLASS_PLANNED, 0, 1},
-		{SP_ALLOCATION_CLASS_PLANNED, 0, 1},
 		{SP_ALLOCATION_CLASS_PLANNED, 0, 1},
 		{SP_ALLOCATION_CLASS_PLANNED, 1, 0}};
 	for (size_t i = SP_COUNT(actions) - 3; i < SP_COUNT(actions) - 1; ++i)
