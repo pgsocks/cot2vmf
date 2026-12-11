@@ -47,6 +47,9 @@ Feature: Run a typed stream pipeline
   Scenario: Discover the same types and run JSON through static and shared modules
     Then the "plugins" pipeline check succeeds
 
+  Scenario: Discover XML and TAK cards through explicitly loaded modules
+    Then the "transport-modules" pipeline check succeeds
+
   Scenario: Expand nested JSON arrays under a bounded event queue
     Then the "json-child-events" pipeline check succeeds
 

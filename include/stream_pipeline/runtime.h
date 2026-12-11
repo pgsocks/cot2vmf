@@ -47,8 +47,9 @@ typedef struct sp_pump_event {
 
 /* All output handles are set to NULL on failure. Diagnostics are optional
  * and describe failures.
- * register_json enables built-in JSON actions. Other built-ins and the JSON
- * value type are always available. The caller owns the returned runtime.
+ * register_json enables built-in JSON actions. The JSON value type is
+ * always available. XML and TAK actions are provided by shared modules.
+ * The caller owns the returned runtime.
  */
 sp_status sp_runtime_create(
 	bool register_json, sp_runtime **out, sp_diagnostic *diagnostic);

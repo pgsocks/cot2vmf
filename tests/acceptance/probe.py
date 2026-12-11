@@ -68,8 +68,8 @@ def running(runner, *args, env=None, stdout=subprocess.PIPE):
                 proc.communicate()
 
 
-def active(runner, *args):
-    return running(runner, "run", *args)
+def active(runner, *args, options=()):
+    return running(runner, *options, "run", *args)
 
 
 def complete(proc):
@@ -151,7 +151,14 @@ def set_output_ports(nodes, sink_c, sink_d):
             node["settings"]["port"] = socket_.getsockname()[1]
 
 
+def transport_modules(runner):
+    directory = Path(runner).parent
+    return ("--module", directory / "stream_xml.so",
+            "--module", directory / "stream_tak.so")
+
+
 def translate(runner, root, udp=False):
+    modules = transport_modules(runner)
     with bound_udp() as sink_c, bound_udp() as sink_d, bound_udp() as sender:
         nodes = json.loads(SYNTHETIC.read_text())["nodes"]
         set_output_ports(nodes, sink_c, sink_d)
@@ -161,7 +168,7 @@ def translate(runner, root, udp=False):
                 port = reservation.getsockname()[1]
             nodes[0] = card("source", "udp.receive", {"address": HOST, "port": port})
             path = flow_file(root, nodes)
-            with active(runner, path, "--events", "2") as proc:
+            with active(runner, path, "--events", "2", options=modules) as proc:
                 wait_udp(proc, HOST, port)
                 first = FIXTURE.read_bytes()
                 udp_send(sender, first, port)
@@ -171,7 +178,7 @@ def translate(runner, root, udp=False):
             expected = [(17, None), (33, "XYZ")]
         else:
             path = flow_file(root, nodes)
-            events = logged(run(runner, "run", path))
+            events = logged(run(runner, *modules, "run", path))
             expected = [(17, None)]
         for id_, (code, note) in enumerate(expected, 1):
             assert any(row["event"] == id_ and row["node"] == "join" and
@@ -181,6 +188,7 @@ def translate(runner, root, udp=False):
 
 
 def named_pipelines(runner, root):
+    modules = transport_modules(runner)
     project = json.loads(SYNTHETIC_V3.read_text())
     nodes = project["entry"]["nodes"]
     layout = next(node for node in nodes if node["id"] == "layout")
@@ -192,8 +200,8 @@ def named_pipelines(runner, root):
         set_output_ports(nodes, sink_c, sink_d)
         path = root / "named-pipelines.json"
         path.write_text(json.dumps(project))
-        run(runner, "validate", path)
-        with active(runner, path, "--events", "3") as proc:
+        run(runner, *modules, "validate", path)
+        with active(runner, path, "--events", "3", options=modules) as proc:
             wait_udp(proc, HOST, port)
             first = FIXTURE.read_bytes()
             udp_send(sender, first, port)
@@ -218,7 +226,7 @@ def named_pipelines(runner, root):
     recursive["tailcall"]["inputs"]["items"] = {"var": "items"}
     bad.write_text(json.dumps(project))
     try:
-        run(runner, "validate", bad)
+        run(runner, *modules, "validate", bad)
     except subprocess.CalledProcessError as failure:
         assert "must pass the matched tail" in failure.stderr, failure.stderr
     else:
@@ -562,13 +570,14 @@ def vmf_header_flow(root, settings):
 
 
 def vmf_precedence(runner, root):
+    modules = transport_modules(runner)
     for chosen, expected in [
         (None, {"C": 7, "D": 0}),
         ({"precedence": "priority"}, {"C": 6, "D": 1}),
         ({"raw_precedence": 4}, {"C": 4, "D": 4}),
     ]:
         flow, targets = vmf_header_flow(root, chosen)
-        run(runner, "run", flow)
+        run(runner, *modules, "run", flow)
 
         # Independent Table I offsets for these compact, single-body headers.
         # No addresses, no file name, and no subtype. HeaderSize, MessageSize,
@@ -584,7 +593,7 @@ def vmf_precedence(runner, root):
     settings = {"originator": 473, "machine_ack": True}
     with_dtg = {**settings, "originator_dtg": [26, 7, 16, 15, 24, 51]}
     flow, targets = vmf_header_flow(root, with_dtg)
-    run(runner, "run", flow)
+    run(runner, *modules, "run", flow)
     for profile, position in {"C": 105, "D": 110}.items():
         packet = targets[profile].read_bytes()
         bits = int.from_bytes(packet, "little")
@@ -601,7 +610,7 @@ def vmf_precedence(runner, root):
         targets[profile].unlink()
 
     flow, targets = vmf_header_flow(root, settings)
-    result = subprocess.run([runner, "validate", flow], cwd=ROOT,
+    result = subprocess.run([runner, *modules, "validate", flow], cwd=ROOT,
                             text=True, capture_output=True, timeout=TIMEOUT)
     assert result.returncode and "VMF" in result.stderr, result
 
@@ -877,7 +886,8 @@ def tak(runner, root, encoder, protobuf, named=False, multiple=False):
             count = 3
         else:
             messages = (message,)
-        with active(runner, path, "--events", str(count)) as proc:
+        with active(runner, path, "--events", str(count),
+                    options=transport_modules(runner)) as proc:
             try:
                 client, _ = sock.accept()
             except TimeoutError:
@@ -898,7 +908,7 @@ def plugins(runner, root, module):
     options = ["--no-static-json", "--module", module]
     assert linked == json.loads(run(runner, *options, "catalog"))
     assert types == json.loads(run(runner, *options, "types"))
-    assert {"json", "xml", "layout", "field", "payload"} <= {
+    assert {"json", "layout", "field", "payload"} <= {
         type_["name"] for type_ in types
     }
     for suffix, args in [("linked", []), ("shared", options)]:
@@ -920,6 +930,21 @@ def plugins(runner, root, module):
         ])
         run(runner, *args, "run", path)
         assert target.read_text() == "18446744073709551615"
+
+
+def transport_catalog(runner):
+    xml_cards = {"xml.parse", "xml.xpath", "cot.validate", "cot.normalize"}
+    tak_cards = {"tak.server", "tak.datagram"}
+    modules = transport_modules(runner)
+
+    def catalog(*options):
+        return {item["name"] for item in json.loads(run(runner, *options, "catalog"))}
+
+    lean = catalog()
+    assert lean.isdisjoint(xml_cards | tak_cards), lean
+    assert "xml" not in {item["name"] for item in json.loads(run(runner, "types"))}
+    assert catalog(*modules[:2]) == lean | xml_cards
+    assert catalog(*modules) == lean | xml_cards | tak_cards
 
 
 def nested_tuples(runner, root):
@@ -1530,6 +1555,7 @@ def run_scenario(scenario, runner, module, encoder, consumer, lattice_events_mod
             "tak-named": lambda: tak(runner, root, encoder, protobuf=False, named=True),
             "tak-multiple": lambda: tak(runner, root, encoder, protobuf=False, multiple=True),
             "plugins": lambda: plugins(runner, root, module),
+            "transport-modules": lambda: transport_catalog(runner),
             "json-child-events": lambda: json_child_events(runner, root),
             "nested-tuples": lambda: nested_tuples(runner, root),
             "optional-readings": lambda: optional_readings(runner, root),

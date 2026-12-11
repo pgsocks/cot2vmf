@@ -1,5 +1,4 @@
 #include "plugin_support.h"
-#include "tak_plugin.h"
 #include "xml_plugin.h"
 
 #include <tak_gateway/gateway.h>
@@ -178,9 +177,17 @@ static const sp_action datagram = {
 	"tak.datagram", "Normalize TAK datagram", data, 1, xml, 1, nullptr, 0,
 	0, nullptr, nullptr, tak_datagram, nullptr};
 
-sp_status sp_tak_register(const sp_host_v4 *host)
+extern "C" __attribute__((visibility("default"))) sp_status sp_register_v4(
+	const sp_host_v4 *host)
 {
-	if (host->add_producer(host->context, &producer) != SP_OK)
+	const sp_action_memory source_memory = {SP_VALUE_MAX_BYTES + 4096u};
+	const sp_action_memory datagram_memory = {};
+	if (!host || host->abi_version != SP_ABI_V4 ||
+	    host->add_producer(host->context, &producer) != SP_OK ||
+	    host->add_action(host->context, &datagram) != SP_OK ||
+	    host->add_action_memory(host->context, &producer.action,
+				    &source_memory) != SP_OK)
 		return SP_ERROR;
-	return host->add_action(host->context, &datagram);
+	return host->add_action_memory(host->context, &datagram,
+				       &datagram_memory);
 }

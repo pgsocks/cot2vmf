@@ -14,6 +14,12 @@ const host = "127.0.0.1";
 const root = path.resolve(__dirname, "../..");
 const ref = (node, output) => ({node, output});
 
+function transportModules() {
+	const directory = path.dirname(path.resolve(runner));
+	return ["--module", path.join(directory, "stream_xml.so"),
+		"--module", path.join(directory, "stream_tak.so")];
+}
+
 function delay(ms) {
 	return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -120,7 +126,7 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 	const legacyField = {id: "legacy-field", action: "vmf.field", settings: {key: "legacy", type: "text"}};
 	await fs.writeFile(target, JSON.stringify({format: "stream-pipeline/1", nodes: [legacyField]}));
 	const httpPort = await freeHttp();
-	const service = spawn(runner, ["serve", target, "--port", String(httpPort)],
+	const service = spawn(runner, [...transportModules(), "serve", target, "--port", String(httpPort)],
 		{stdio: ["ignore", "ignore", "inherit"]});
 	const sinkC = await udp();
 	const sinkD = await udp();
@@ -401,7 +407,8 @@ test("author a CoT flow and decode both outputs after headless reload", async ({
 		await page.getByRole("button", {name: "Stop flow", exact: true}).click();
 		await expect(page.locator("#state")).toHaveText("Stopped");
 
-		headless = spawn(runner, ["run", target, "--events", "1"], {stdio: "ignore"});
+		headless = spawn(runner, [...transportModules(), "run", target, "--events", "1"],
+			{stdio: "ignore"});
 		const exited = once(headless, "exit");
 		await waitUdp(sourcePort);
 		const datagrams = Promise.all([packet(sinkC), packet(sinkD)]);
@@ -980,7 +987,7 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-project-"));
 	const target = path.join(dir, "flow.json");
 	const httpPort = await freeHttp();
-	const service = spawn(path.resolve(runner), ["serve", "--port", String(httpPort)],
+	const service = spawn(path.resolve(runner), [...transportModules(), "serve", "--port", String(httpPort)],
 		{cwd: dir, stdio: ["ignore", "ignore", "inherit"]});
 	const sinkC = await udp();
 	const sinkD = await udp();
@@ -1228,7 +1235,8 @@ test("author and run a typed project with a recursive pipeline", async ({page}, 
 		await click("Stop flow");
 		await expect(page.locator("#state")).toHaveText("Stopped");
 
-		headless = spawn(runner, ["run", target, "--events", "1"], {stdio: "ignore"});
+		headless = spawn(runner, [...transportModules(), "run", target, "--events", "1"],
+			{stdio: "ignore"});
 		const exited = once(headless, "exit");
 		await waitUdp(sourcePort);
 		const datagrams = Promise.all([packet(sinkC), packet(sinkD)]);

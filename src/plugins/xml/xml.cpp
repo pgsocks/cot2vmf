@@ -34,18 +34,14 @@ static xmlDocPtr parse_xml(const char *text, size_t size)
 	return doc;
 }
 
-struct sp_xml {
-	const char *text;
-	size_t size;
-	xmlDocPtr document;
-};
-
 static void destroy_xml(void *object)
 {
 	auto *xml = static_cast<sp_xml *>(object);
 	xmlFreeDoc(xml->document);
 	sp_deallocate(xml);
 }
+
+static sp_value *sp_make_xml(const char *text, size_t size);
 
 static sp_value *parse_xml_literal(
 	sp_settings json, const sp_literal_reader *, sp_diagnostic *diag)
@@ -63,7 +59,7 @@ static sp_value *parse_xml_literal(
 static const sp_type_descriptor xml_type = {
 	"xml", SP_LITERAL_TEXT, parse_xml_literal};
 
-sp_value *sp_make_xml(const char *text, size_t size)
+static sp_value *sp_make_xml(const char *text, size_t size)
 {
 	if (!text || !size || size > SP_VALUE_LIMIT || memchr(text, 0, size))
 		return nullptr;
@@ -89,14 +85,6 @@ sp_value *sp_make_xml(const char *text, size_t size)
 static const sp_xml *get_xml(const sp_value *value)
 {
 	return static_cast<const sp_xml *>(sp_get_object(value, "xml"));
-}
-
-sp_span sp_xml_text(const sp_value *value)
-{
-	const sp_xml *xml = get_xml(value);
-	return xml ? sp_span{reinterpret_cast<const uint8_t *>(xml->text),
-			     xml->size}
-		   : sp_span{};
 }
 
 sp_status sp_emit_xml(sp_emit emit, void *context, const char *text,
@@ -272,11 +260,22 @@ static const sp_action actions[] = {
 	{"cot.normalize", "Normalize CoT", xml, 1, xml, 1, nullptr, 0, 0,
 		nullptr, nullptr, cot_normalize, nullptr}};
 
-sp_status sp_xml_register(const sp_host_v3 *host)
+extern "C" __attribute__((visibility("default"))) sp_status sp_register_v4(
+	const sp_host_v4 *host)
 {
-	if (!host || host->abi_version != SP_ABI_V3 || !host->add_type)
+	static const sp_type_memory memory = {
+		SP_VALUE_MAX_BYTES + 4096u, alignof(void *)};
+	if (!host || host->abi_version != SP_ABI_V4 ||
+	    host->add_type(host->context, &xml_type) != SP_OK ||
+	    host->add_type_memory(host->context, &xml_type, &memory) != SP_OK)
 		return SP_ERROR;
-	if (host->add_type(host->context, &xml_type) != SP_OK)
-		return SP_ERROR;
-	return sp_register(host, actions, SP_COUNT(actions));
+	for (const auto &action : actions) {
+		sp_action_memory allowance = {action.prepare ? memory.size : 0,
+			0, 0};
+		if (host->add_action(host->context, &action) != SP_OK ||
+		    host->add_action_memory(host->context, &action,
+			&allowance) != SP_OK)
+			return SP_ERROR;
+	}
+	return SP_OK;
 }

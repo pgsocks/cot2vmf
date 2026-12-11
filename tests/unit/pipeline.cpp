@@ -297,7 +297,7 @@ TEST(Registry, SameV3DescriptorsFromCStaticAndSharedClients)
 	EXPECT_STREQ(static_types, shared_types);
 	free(static_types);
 	free(shared_types);
-	const char *types[] = {"xml", "json", "layout", "field", "payload"};
+	const char *types[] = {"json", "layout", "field", "payload"};
 	for (const char *type : types)
 		EXPECT_NE(nullptr, sp_registry_find_type(&linked, type))
 			<< type;
@@ -626,6 +626,8 @@ TEST(Compiler, RejectsTupleMembersFromIndependentSources)
 TEST(Compiler, RejectsInvalidActionBindingXPathAndBitCount)
 {
 	Graph run;
+	ASSERT_EQ(SP_OK, sp_registry_load(&run.registry, XML_MODULE, &run.diag))
+		<< run.diag.text;
 	static const char *const invalid[][2] = {
 		{R"({"id":"a","action":"json.parse"})", "required binding"},
 		{R"({"id":"a","action":"missing"})", "unknown action"},
@@ -1574,9 +1576,36 @@ TEST(Values, NestedOptionalRetainsMembersAndChecksTypeExpressionLimit)
 	sp_value_release(value);
 }
 
+TEST(Xml, ParsesAndCastsOnlyAfterLoadingTheModule)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"source","action":"test.source"},
+		{"id":"parse","action":"xml.parse",
+		 "inputs":{"text":{"type":"text","value":"<item>7</item>"}}},
+		{"id":"cast","action":"core.cast","settings":{"type":"text"},
+		 "inputs":{"value":{"node":"parse","output":"xml"}}},
+		{"id":"probe","action":"test.probe",
+		 "inputs":{"in":{"node":"cast","output":"value"}}}
+	]})";
+	EXPECT_EQ(nullptr, sp_registry_find_type(&run.registry, "xml"));
+	EXPECT_EQ(SP_ERROR, run.compile(flow));
+	EXPECT_NE(string::npos, string(run.diag.text).find("unknown action"));
+	ASSERT_EQ(SP_OK, sp_registry_load(&run.registry, XML_MODULE, &run.diag))
+		<< run.diag.text;
+	EXPECT_NE(nullptr, sp_registry_find_type(&run.registry, "xml"));
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(3u, samples.size());
+	for (const auto &sample : samples)
+		EXPECT_EQ("<item>7</item>", text(sample.value));
+}
+
 TEST(Xml, RejectsDtdBeforeXPathCanObserveIt)
 {
 	Graph run;
+	ASSERT_EQ(SP_OK, sp_registry_load(&run.registry, XML_MODULE, &run.diag))
+		<< run.diag.text;
 	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
 		{"id":"source","action":"test.source"},
 		{"id":"parse","action":"xml.parse",

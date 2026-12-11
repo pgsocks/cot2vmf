@@ -1,7 +1,7 @@
 #include "internal.h"
 #include "json_value.h"
 #include "memory.h"
-#include "xml_plugin.h"
+#include "plugins/xml/xml_plugin.h"
 
 #include <ctype.h>
 #include <errno.h>

@@ -157,11 +157,52 @@ static const char legacy_json[] =
 		}							\
 	} while (0)
 
+static int transport_modules(const char *xml, const char *tak)
+{
+	sp_runtime *runtime = NULL;
+	sp_flow *flow = NULL;
+	sp_diagnostic diag = {0};
+	char *catalog = NULL;
+	int result = 1;
+	static const char parse[] =
+		"{\"format\":\"stream-pipeline/1\",\"nodes\":["
+		"{\"id\":\"source\",\"action\":\"file.read\","
+		"\"settings\":{\"path\":\"/dev/null\",\"max_bytes\":32}},"
+		"{\"id\":\"xml\",\"action\":\"xml.parse\","
+		"\"inputs\":{\"text\":{\"type\":\"text\","
+		"\"value\":\"<item>7</item>\"}}}]}";
+
+	CHECK(sp_runtime_create(false, &runtime, &diag) == SP_OK);
+	catalog = sp_runtime_catalog(runtime);
+	CHECK(catalog && !strstr(catalog, "\"xml.parse\"") &&
+		!strstr(catalog, "\"tak.datagram\""));
+	sp_runtime_free(catalog);
+	catalog = NULL;
+	CHECK(sp_runtime_load_module(runtime, xml, &diag) == SP_OK);
+	CHECK(sp_runtime_load_module(runtime, tak, &diag) == SP_OK);
+	catalog = sp_runtime_catalog(runtime);
+	CHECK(catalog && strstr(catalog, "\"xml.parse\"") &&
+		strstr(catalog, "\"tak.datagram\""));
+	CHECK(sp_flow_compile(runtime, parse, sizeof(parse) - 1, &flow,
+		&diag) == SP_OK);
+	result = 0;
+
+done:
+	sp_runtime_free(catalog);
+	sp_flow_destroy(flow);
+	sp_runtime_destroy(runtime);
+	return result;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 4 && !strcmp(argv[1], "--transport-modules"))
+		return transport_modules(argv[2], argv[3]);
 	if (argc != 2 && argc != 3) {
-		fprintf(stderr, "Usage: %s JSON_MODULE [V2_FIXTURE]\n",
-			argv[0]);
+		fprintf(stderr,
+			"Usage: %s JSON_MODULE [V2_FIXTURE]\n"
+			"       %s --transport-modules XML_MODULE TAK_MODULE\n",
+			argv[0], argv[0]);
 		return 2;
 	}
 

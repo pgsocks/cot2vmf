@@ -3,9 +3,7 @@
 #include "io_plugin.h"
 #include "json_value.h"
 #include "memory.h"
-#include "tak_plugin.h"
 #include "vmf_plugin.h"
-#include "xml_plugin.h"
 
 #include <stream_pipeline/json_plugin.h>
 
@@ -611,11 +609,7 @@ static void builtin_memory(sp_registry *registry)
 	for (size_t i = 0; i < registry->type_count; ++i) {
 		if (registry->has_type_memory[i])
 			continue;
-		const char *name = registry->types[i]->name;
-		size_t size = 0;
-		if (!strcmp(name, "xml"))
-			size = SP_VALUE_MAX_BYTES + 4096u;
-		registry->type_memory[i] = {size, size ? alignof(void *) : 1u};
+		registry->type_memory[i] = {0, 1};
 		registry->has_type_memory[i] = true;
 	}
 }
@@ -635,8 +629,6 @@ sp_status sp_registry_init(
 		sp_register_new_core(&planned) != SP_OK ||
 		sp_register_array_each(&planned) != SP_OK ||
 		sp_io_register(&planned) != SP_OK ||
-		sp_tak_register(&bounded) != SP_OK ||
-		sp_xml_register(&host) != SP_OK ||
 		sp_vmf_register_v5(&planned) != SP_OK ||
 		register_vmf_subcards(&transaction) != SP_OK ||
 		(json && sp_json_register_v5(&planned) != SP_OK) ||

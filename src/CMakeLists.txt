@@ -24,7 +24,7 @@ add_subdirectory(plugins/lattice_events)
 add_library(sp_runner STATIC config_value.cpp graph.cpp project.cpp record.cpp
 	registry.cpp builtin.cpp tuple_cards.cpp)
 target_link_libraries(sp_runner PUBLIC sp_plugin_support PRIVATE
-	stream_io_static stream_xml_static stream_tak_static
+	stream_io_static
 	stream_json_static stream_json_values stream_vmf_static
 	"${CMAKE_DL_LIBS}"
 )

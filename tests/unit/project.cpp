@@ -1035,6 +1035,10 @@ TEST(ProjectCompiler, RejectsTailCallOutsideRecursiveGroup)
 TEST(ProjectCompiler, RejectsEntryOnlyActionsInReusablePipelines)
 {
 	ProjectRun run;
+	ASSERT_EQ(SP_OK, sp_registry_load(&run.registry, XML_MODULE, &run.diag))
+		<< run.diag.text;
+	ASSERT_EQ(SP_OK, sp_registry_load(&run.registry, TAK_MODULE, &run.diag))
+		<< run.diag.text;
 	const char *actions[] = {"project.source", "file.read", "file.write",
 		"udp.receive", "udp.send", "multicast.receive", "tak.server"};
 	for (const char *action : actions) {
