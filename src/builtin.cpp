@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static sp_status forward(
 	sp_emit emit, void *context, size_t port, const sp_value *value)
@@ -672,6 +673,54 @@ static sp_status divide(void *, uint64_t, const sp_value *const *in, size_t,
 	return arithmetic(DIVIDE, in, emit, context, diag);
 }
 
+static sp_status equal(void *, uint64_t, const sp_value *const *in,
+	size_t, sp_emit emit, void *context, sp_diagnostic *diag)
+{
+	const char *type = sp_value_type(in[0]);
+	bool result;
+	switch (numeric_type(type)) {
+	case SIGNED:
+		result = sp_get_i64(in[0]) == sp_get_i64(in[1]);
+		break;
+	case UNSIGNED:
+		result = sp_get_u64(in[0]) == sp_get_u64(in[1]);
+		break;
+	case REAL:
+		result = sp_get_f64(in[0]) == sp_get_f64(in[1]);
+		break;
+	default:
+		return sp_fail(diag, "invalid equality type %s", type);
+	}
+	return sp_emit_owned(emit, context, 0, sp_make_bool_class(result, 0));
+}
+
+static sp_status utc(void *, uint64_t, const sp_value *const *in, size_t,
+	sp_emit emit, void *context, sp_diagnostic *diag)
+{
+	if (!in[0])
+		return SP_OK;
+	int64_t epoch = sp_get_i64(in[0]);
+	time_t seconds = static_cast<time_t>(epoch);
+	if (static_cast<int64_t>(seconds) != epoch)
+		return sp_fail(diag, "UTC time is outside the platform range");
+	tm calendar = {};
+	if (!gmtime_r(&seconds, &calendar) || calendar.tm_year < -1900)
+		return sp_fail(diag, "UTC time cannot be converted");
+	const uint64_t fields[] = {
+		static_cast<uint64_t>(calendar.tm_year + 1900),
+		static_cast<uint64_t>(calendar.tm_mon + 1),
+		static_cast<uint64_t>(calendar.tm_mday),
+		static_cast<uint64_t>(calendar.tm_hour),
+		static_cast<uint64_t>(calendar.tm_min),
+		static_cast<uint64_t>(calendar.tm_sec),
+	};
+	for (size_t i = 0; i < SP_COUNT(fields); ++i)
+		if (sp_emit_owned(emit, context, i,
+			sp_make_u64_class(fields[i], i)) != SP_OK)
+			return SP_ERROR;
+	return SP_OK;
+}
+
 static sp_status plan_arithmetic(sp_settings, const char *const *,
 	const sp_value_bound *, size_t, const char *const *output_types,
 	sp_value_bound *outputs, size_t, sp_action_memory *,
@@ -699,10 +748,45 @@ static sp_status plan_round(sp_settings settings,
 		output_types, outputs, output_count, memory, diag);
 }
 
+static sp_status plan_equal(sp_settings, const char *const *input_types,
+	const sp_value_bound *, size_t input_count, const char *const *output_types,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *,
+	sp_diagnostic *diag)
+{
+	if (input_count != 2 || output_count != 1 ||
+		strcmp(input_types[0], input_types[1]) ||
+		numeric_type(input_types[0]) == NOT_NUMBER ||
+		strcmp(output_types[0], "bool"))
+		return sp_fail(diag, "equal requires matching numeric inputs");
+	outputs[0] = {true, 0};
+	return sp_plan_borrowed_input(0) && sp_plan_borrowed_input(1) &&
+		sp_plan_fresh_output(0, 0) ? SP_OK : SP_ERROR;
+}
+
+static sp_status plan_utc(sp_settings, const char *const *input_types,
+	const sp_value_bound *, size_t input_count, const char *const *output_types,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *,
+	sp_diagnostic *diag)
+{
+	if (input_count != 1 || output_count != 6 ||
+		strcmp(input_types[0], "i64"))
+		return sp_fail(diag, "UTC calendar requires an i64 epoch");
+	for (size_t i = 0; i < output_count; ++i) {
+		if (strcmp(output_types[i], "u64"))
+			return sp_fail(diag, "UTC calendar produces u64 fields");
+		outputs[i] = {true, 0};
+	}
+	return sp_plan_borrowed_input(0) && sp_plan_fresh_output(0, 0) &&
+		sp_plan_fresh_output(1, 1) && sp_plan_fresh_output(2, 2) &&
+		sp_plan_fresh_output(3, 3) && sp_plan_fresh_output(4, 4) &&
+		sp_plan_fresh_output(5, 5) ? SP_OK : SP_ERROR;
+}
+
 sp_status sp_register_arithmetic(const sp_host_v5 *host)
 {
 	static const sp_port operands[] = {
 		{"left", "$type", 0}, {"right", "$type", 0}};
+	static const sp_port bool_result[] = {{"value", "bool", 0}};
 	static const sp_action cards[] = {
 		{"core.add", "Add", operands, 2, one, 1, types, 1, 0,
 		 nullptr, nullptr, add, nullptr},
@@ -713,6 +797,9 @@ sp_status sp_register_arithmetic(const sp_host_v5 *host)
 		{"core.divide", "Divide", operands, 2, one, 1, types, 1, 0,
 		 nullptr, nullptr, divide, nullptr}
 	};
+	static const sp_action equal_card = {
+		"core.equal", "Equal", operands, 2, bool_result, 1, types, 1, 0,
+		nullptr, nullptr, equal, nullptr};
 	static const sp_action round_card = {
 		"core.round", "Round", real, 1, one, 1, types, 1, 0,
 		round_type_setting, nullptr, round_to_integer, sp_deallocate};
@@ -728,6 +815,12 @@ sp_status sp_register_arithmetic(const sp_host_v5 *host)
 		    host->require_class_allocations(host->context, &card))
 			return SP_ERROR;
 	}
+	if (host->add_action(host->context, &equal_card) ||
+	    host->add_memory_plan(host->context, &equal_card, plan_equal) ||
+	    host->add_allocation_classes(host->context, &equal_card, &scalar, 1) ||
+	    host->require_class_outputs(host->context, &equal_card) ||
+	    host->require_class_allocations(host->context, &equal_card))
+		return SP_ERROR;
 	const sp_allocation_class *classes = sp_builtin_cast_class();
 	if (host->add_action(host->context, &round_card) ||
 	    host->add_memory_plan(host->context, &round_card, plan_round) ||
@@ -736,6 +829,34 @@ sp_status sp_register_arithmetic(const sp_host_v5 *host)
 	    host->require_class_allocations(host->context, &round_card))
 		return SP_ERROR;
 	return SP_OK;
+}
+
+sp_status sp_register_utc(const sp_host_v5 *host)
+{
+	static const sp_port epoch[] = {{"seconds", "i64", SP_OPTIONAL}};
+	static const sp_port fields[] = {
+		{"year", "u64", SP_OPTIONAL}, {"month", "u64", SP_OPTIONAL},
+		{"day", "u64", SP_OPTIONAL}, {"hour", "u64", SP_OPTIONAL},
+		{"minute", "u64", SP_OPTIONAL}, {"second", "u64", SP_OPTIONAL},
+	};
+	static const sp_action card = {"core.utc", "UTC Calendar", epoch, 1,
+		fields, SP_COUNT(fields), nullptr, 0, 0, nullptr, nullptr, utc,
+		nullptr};
+	static const sp_allocation_class classes[] = {
+		{sp_value_allocation_size(0), 0, 1},
+		{sp_value_allocation_size(0), 0, 1},
+		{sp_value_allocation_size(0), 0, 1},
+		{sp_value_allocation_size(0), 0, 1},
+		{sp_value_allocation_size(0), 0, 1},
+		{sp_value_allocation_size(0), 0, 1},
+	};
+	return host->add_action(host->context, &card) == SP_OK &&
+		host->add_memory_plan(host->context, &card, plan_utc) == SP_OK &&
+		host->add_allocation_classes(host->context, &card, classes,
+			SP_COUNT(classes)) == SP_OK &&
+		host->require_class_outputs(host->context, &card) == SP_OK &&
+		host->require_class_allocations(host->context, &card) == SP_OK ?
+		SP_OK : SP_ERROR;
 }
 
 static const sp_action actions[] = {

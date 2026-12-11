@@ -25,7 +25,7 @@ const integerBounds = {
 };
 const decimalInteger = /^-?\d+$/;
 const numericType = type => type === "f64" || Object.hasOwn(integerBounds, type);
-const arithmeticActions = new Set(["core.add", "core.subtract", "core.multiply", "core.divide"]);
+const arithmeticActions = new Set(["core.add", "core.subtract", "core.multiply", "core.divide", "core.equal"]);
 const integerRoundAction = "core.round";
 const groups = {core: "Logic", array: "Arrays", file: "Files", udp: "UDP",
 	multicast: "Multicast", tak: "TAK", cot: "CoT", xml: "XML", json: "JSON",

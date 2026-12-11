@@ -728,7 +728,7 @@ test("configure and connect numeric arithmetic cards", async ({page}) => {
 		const config = page.getByRole("complementary", {name: "Card configuration"});
 		const control = name => config.getByLabel(name, {exact: true});
 		for (const [label, type] of [["Add", "i64"], ["Subtract", "u64"],
-			["Multiply", "f64"], ["Divide", "f64"]]) {
+			["Multiply", "f64"], ["Divide", "f64"], ["Equal", "i64"]]) {
 			await click(label);
 			await expect(control("type")).toHaveValue("i64");
 			await expect(control("type").locator("option")).toHaveText(["i64", "u64", "f64"]);

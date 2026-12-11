@@ -298,6 +298,73 @@ static string round_flow(const char *type, const char *value)
 		R"({"in":{"node":"rounded","output":"value"}}})", "{}", true);
 }
 
+static string equality_flow(const char *type, const char *left,
+	const char *right)
+{
+	return project("{}", R"(,{"id":"equal","action":"core.equal",)"
+		R"("settings":{"type":")" + string(type) + R"("},"inputs":)"
+		R"({"left":{"type":")" + string(type) + R"(","value":)" +
+		left + R"(},"right":{"type":")" + string(type) +
+		R"(","value":)" + right + R"(}}},{"id":"probe",)"
+		R"("action":"project.probe","inputs":{"in":)"
+		R"({"node":"equal","output":"value"}}})", "{}", true);
+}
+
+TEST(Arithmetic, ComparesMatchingNumericValues)
+{
+	const struct {
+		const char *type, *left, *right;
+		bool expected;
+	} cases[] = {
+		{"i64", "-7", "-7", true},
+		{"u64", "18446744073709551615", "0", false},
+		{"f64", "2.5", "2.5", true},
+		{"f64", "-0.0", "0.0", true},
+	};
+	for (const auto &c : cases) {
+		ProjectRun run;
+		ASSERT_EQ(SP_OK, run.compile(equality_flow(c.type, c.left,
+			c.right))) << run.diag.text;
+		ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+		ASSERT_EQ(1u, samples.size());
+		EXPECT_STREQ("bool", sp_value_type(samples.front().value));
+		EXPECT_EQ(c.expected, sp_get_bool(samples.front().value));
+	}
+}
+
+static string utc_flow(const char *seconds)
+{
+	string cards = R"(,{"id":"utc","action":"core.utc","inputs":)"
+		R"({"seconds":{"type":"i64","value":)" + string(seconds) +
+		R"(}}})";
+	const char *fields[] = {"year", "month", "day", "hour", "minute",
+		"second"};
+	for (const char *field : fields) {
+		cards += R"(,{"id":"default-)" + string(field) +
+			R"(","action":"optional.default","inputs":{"value":)"
+			R"({"node":"utc","output":")" + string(field) +
+			R"("},"fallback":{"type":"u64","value":0}}})";
+		cards += R"(,{"id":"probe-)" + string(field) +
+			R"(","action":"project.probe","inputs":{"in":)"
+			R"({"node":"default-)" + string(field) +
+			R"(","output":"value"}}})";
+	}
+	return project("{}", cards, "{}", true);
+}
+
+TEST(Arithmetic, ConvertsEpochSecondsToUtcCalendar)
+{
+	ProjectRun run;
+	ASSERT_EQ(SP_OK, run.compile(utc_flow("0"))) << run.diag.text;
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	const uint64_t fields[] = {1970, 1, 1, 0, 0, 0};
+	ASSERT_EQ(SP_COUNT(fields), samples.size());
+	for (size_t i = 0; i < SP_COUNT(fields); ++i) {
+		EXPECT_STREQ("u64", sp_value_type(samples[i].value));
+		EXPECT_EQ(fields[i], sp_get_u64(samples[i].value));
+	}
+}
+
 TEST(Arithmetic, RoundsFiniteValuesToIntegerTypes)
 {
 	const struct {
