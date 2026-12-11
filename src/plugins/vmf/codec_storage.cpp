@@ -8,20 +8,28 @@ struct alignas(max_align_t) sp_vmf_allocation {
 	bool released;
 };
 
+bool sp_vmf_arena_charge(size_t size, size_t *bytes)
+{
+	const size_t alignment = alignof(max_align_t);
+	if (size > SIZE_MAX - (alignment - 1))
+		return false;
+	size_t padded = (size + alignment - 1) & ~(alignment - 1);
+	if (padded > SIZE_MAX - sizeof(sp_vmf_allocation) ||
+	    padded + sizeof(sp_vmf_allocation) > SIZE_MAX - *bytes)
+		return false;
+	*bytes += padded + sizeof(sp_vmf_allocation);
+	return true;
+}
+
 static void *allocate(void *user, size_t size)
 {
 	auto *arena = static_cast<sp_vmf_arena *>(user);
-	const size_t alignment = alignof(max_align_t);
-	if (size > SIZE_MAX - (alignment - 1))
-		return nullptr;
-	size_t padded = (size + alignment - 1) & ~(alignment - 1);
-	size_t free = arena->capacity - arena->used;
-	if (free < sizeof(sp_vmf_allocation) ||
-		padded > free - sizeof(sp_vmf_allocation))
+	size_t used = arena->used;
+	if (!sp_vmf_arena_charge(size, &used) || used > arena->capacity)
 		return nullptr;
 	auto *block = new (arena->data + arena->used)
 		sp_vmf_allocation{arena->last, false};
-	arena->used += sizeof(*block) + padded;
+	arena->used = used;
 	arena->last = block;
 	return block + 1;
 }
@@ -87,8 +95,13 @@ bool sp_vmf_plan_codec(sp_vmf_codec_kind kind, size_t working, size_t index,
 bool sp_vmf_open_codec(sp_vmf_arena *arena, sp_vmf_codec_kind kind,
 	size_t working, size_t index)
 {
-	arena->capacity = capacity(kind, working);
+	return sp_vmf_open_arena(arena, capacity(kind, working), index);
+}
+
+bool sp_vmf_open_arena(sp_vmf_arena *arena, size_t bytes, size_t index)
+{
+	arena->capacity = bytes;
 	arena->data = static_cast<unsigned char *>(
-		sp_allocate_class(index, arena->capacity));
+		sp_allocate_class(index, bytes));
 	return arena->data != nullptr;
 }

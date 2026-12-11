@@ -711,9 +711,11 @@ TEST(ProjectRunner, EncodesPayloadFromNamedVmfMessagePipeline)
 		"return":{"node":"message","output":"payload"}}]}})";
 	const string compose = R"(,{"id":"compose","call":"compose",
 		"inputs":{"note":{"node":"source","output":"text"}}})";
-	auto encoder = [](const char *id, const char *limits) {
+	auto encoder = [](const char *id, const char *limits,
+			  size_t working = 2097152) {
 		return R"(,{"action":"vmf.encode-c","id":")" + string(id) +
-			R"(","settings":{"max_working_bytes":2097152,)" +
+				R"(","settings":{"max_working_bytes":)" +
+				std::to_string(working) + "," +
 			limits + R"(},"inputs":{"payload":{
 			 "node":"compose","output":"value"}}})";
 	};
@@ -728,12 +730,22 @@ TEST(ProjectRunner, EncodesPayloadFromNamedVmfMessagePipeline)
 	string implicit = encoder("encode", R"("max_json_bytes":4096)");
 	string capped = encoder("encode",
 		R"("max_encoded_bytes":1024,"max_json_bytes":4096)");
+	string large = encoder("encode", R"("max_json_bytes":65536)",
+		8u * 1024u * 1024u);
+	string small = encoder("encode", R"("max_json_bytes":4096)",
+		64u * 1024u);
 	vector<uint8_t> bytes;
-	for (const string &card : {capped, implicit}) {
+	size_t reserved = 0;
+	for (const string &card : {capped, implicit, large, small}) {
 		ProjectRun run;
 		size_t pool = bytes.empty() ? 1024 : bytes.size();
 		ASSERT_EQ(SP_OK, run.compile(flow(pool, card + probe)))
 			<< run.diag.text;
+		size_t memory = sp_graph_memory_bytes(run.graph) - pool;
+		EXPECT_LT(memory, 256u * 1024u);
+		if (reserved)
+			EXPECT_EQ(reserved, memory);
+		reserved = memory;
 		ASSERT_EQ(SP_OK, run.run(1)) << run.diag.text;
 		ASSERT_EQ(1u, samples.size());
 		ASSERT_TRUE(sp_value_is_buffered(samples[0].value));
@@ -770,6 +782,47 @@ TEST(ProjectRunner, EncodesPayloadFromNamedVmfMessagePipeline)
 	ASSERT_EQ(SP_OK, live.compile(flow(2 * bytes.size() - 1,
 		implicit + second + join))) << live.diag.text;
 	EXPECT_EQ(SP_ERROR, live.run(1));
+}
+
+TEST(ProjectRunner, SizesOneEncoderForBothDeclaredLayouts)
+{
+	string first = vmf_message(R"([{"id":"code",
+		"action":"vmf.field.u64","settings":{"key":"code"},
+		"inputs":{"value":{"type":"u64","value":3}}},
+		{"id":"note","action":"vmf.field.text",
+		"settings":{"key":"note"},
+		"inputs":{"value":{"type":"text","value":"yes"}}}])");
+	string second = first;
+	second.replace(second.find("K01.1"), 5, "K01.2");
+	const string definitions = R"({"compose":{
+		"inputs":{"first":{"type":"bool"}},"result":{"type":"payload"},
+		"clauses":[{"patterns":{"first":{"tag":"true"}},"nodes":[)" +
+		first + R"(],"return":{"node":"message","output":"payload"}},
+		{"patterns":{"first":{"tag":"false"}},"nodes":[)" +
+		second +
+		R"(],"return":{"node":"message","output":"payload"}}]}})";
+	const char *cards = R"(,{"id":"items","action":"array.each","inputs":{
+		"array":{"type":"bool[3]","value":[true,false,true]}}},
+		{"id":"item","action":"tuple.unpack2","inputs":{
+		"tuple":{"node":"items","output":"value"}}},
+		{"id":"compose","call":"compose","inputs":{
+		"first":{"node":"item","output":"second"}}},
+		{"id":"encode","action":"vmf.encode-c","settings":{
+		"max_encoded_bytes":1024,"max_working_bytes":2097152,
+		"max_json_bytes":65536},"inputs":{
+		"payload":{"node":"compose","output":"value"}}},
+		{"id":"probe","action":"project.probe","inputs":{
+		"in":{"node":"encode","output":"data"}}})";
+	ProjectRun run;
+	ASSERT_EQ(SP_OK, run.compile(project(definitions, cards, "{}", true)))
+		<< run.diag.text;
+	size_t memory = sp_graph_memory_bytes(run.graph) -
+		sp_graph_buffer_pool_bytes(run.graph);
+	EXPECT_LT(memory, 256u * 1024u);
+	ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+	ASSERT_EQ(3u, samples.size());
+	EXPECT_NE(text(samples[0].value), text(samples[1].value));
+	EXPECT_EQ(text(samples[0].value), text(samples[2].value));
 }
 
 TEST(ProjectCompiler, ChecksCoverageOfMultiArgumentPatterns)

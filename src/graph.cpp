@@ -113,6 +113,7 @@ struct node {
 	bool inline_output[SP_PORT_LIMIT];
 	size_t inline_size[SP_PORT_LIMIT];
 	sp_action_memory planned_memory;
+	sp_vmf_encoder_plan vmf_encoder;
 	size_t class_sizes[SP_ALLOCATION_CLASS_LIMIT];
 	sp_allocation_class builtin_classes[2];
 	sp_memory_account *account;
@@ -1510,7 +1511,11 @@ static sp_status prepare_nodes(sp_graph *graph, sp_diagnostic *diag)
 					schema->out[0].value, settings, inputs,
 					card->input_count, &detail);
 			}
-			if (status == SP_OK && card->action->prepare)
+			if (status == SP_OK && sp_vmf_is_encoder(card->action))
+				status = sp_vmf_prepare_encoder(card->action,
+					&card->state, settings, inputs,
+					&card->vmf_encoder, &detail);
+			else if (status == SP_OK && card->action->prepare)
 				status = card->action->prepare(&card->state,
 					settings, inputs, card->input_count, &detail);
 			sp_memory_use_account(previous_account);
@@ -2310,6 +2315,304 @@ static sp_status plan_graph_memory(sp_graph *graph, size_t buffer_capacity,
 	}
 	if (!plan_member_lifetimes(graph))
 		return sp_fail(diag, "could not plan composite lifetimes");
+	return SP_OK;
+}
+
+struct layout_visit {
+	const void *owner;
+	char path[SP_VALUE_MAX_DEPTH + 1];
+};
+
+struct layout_search {
+	const sp_graph *entry;
+	node *encoder;
+	sp_diagnostic *diag;
+	layout_visit *visited;
+	size_t count;
+	size_t capacity;
+};
+
+/* Layouts can cross calls and tail calls. Visit each binding and member
+ * once, accumulating the declared alternatives even across recursion.
+ */
+static bool visit_layout(layout_search *search, const void *owner,
+	const char *path, bool *visited)
+{
+	for (size_t i = 0; i < search->count; ++i) {
+		const auto &visit = search->visited[i];
+		if (visit.owner == owner && !strcmp(visit.path, path)) {
+			*visited = true;
+			return true;
+		}
+	}
+	*visited = false;
+	if (search->count == search->capacity) {
+		if (search->capacity > SIZE_MAX / (2 * sizeof(layout_visit)))
+			return false;
+		size_t capacity = search->capacity ? 2 * search->capacity : 16;
+		auto *visits = static_cast<layout_visit *>(
+			realloc(search->visited,
+				capacity * sizeof(layout_visit)));
+		if (!visits)
+			return false;
+		search->visited = visits;
+		search->capacity = capacity;
+	}
+	auto &visit = search->visited[search->count++];
+	visit.owner = owner;
+	strcpy(visit.path, path);
+	return true;
+}
+
+static bool find_layout(layout_search *search, const sp_graph *graph,
+	const binding *input, const char *path);
+
+static bool literal_layout(layout_search *search, const sp_value *value,
+	const char *path)
+{
+	if (!value)
+		return true;
+	if (*path == '*') {
+		for (size_t i = 0; i < sp_get_count(value); ++i) {
+			if (!literal_layout(search, sp_get_item(value, i),
+					    path + 1))
+				return false;
+		}
+		return true;
+	}
+	if (*path) {
+		const char *type = sp_value_type(value);
+		size_t index = *path - '0';
+		const auto *record = sp_project_record(search->entry->project,
+						       type);
+		const sp_value *member = record ? sp_record_item(value, type,
+			index) : sp_get_item(value, index);
+		return literal_layout(search, member, path + 1);
+	}
+	if (!strcmp(sp_value_type(value), "payload"))
+		value = sp_vmf_payload_layout(value);
+	return value && sp_vmf_size_encoder(search->encoder->action, value, {},
+		&search->encoder->vmf_encoder, search->diag) == SP_OK;
+}
+
+static bool layout_returns(layout_search *search, const sp_pipeline *def,
+	const char *path)
+{
+	bool visited;
+	if (!visit_layout(search, def, path, &visited))
+		return false;
+	if (visited)
+		return true;
+	for (size_t i = 0; i < def->clause_count; ++i) {
+		const sp_clause *clause = def->clauses + i;
+		bool ok = clause->tail ?
+			layout_returns(search, clause->tail, path) :
+			find_layout(search, clause->graph,
+				clause->graph->terminal, path);
+		if (!ok)
+			return false;
+	}
+	return true;
+}
+
+static bool layout_call_arguments(layout_search *search, const sp_graph *graph,
+	const sp_pipeline *def, size_t index, const char *path)
+{
+	for (size_t i = 0; i < graph->count; ++i) {
+		const node *call = graph->nodes + i;
+		if (call->target != def)
+			continue;
+		char member[SP_VALUE_MAX_DEPTH + 1];
+		const char *argument = path;
+		if (call->unwrap_call_argument) {
+			if (strlen(path) >= SP_VALUE_MAX_DEPTH)
+				return false;
+			member[0] = '0';
+			strcpy(member + 1, path);
+			argument = member;
+		}
+		if (!find_layout(search, graph, call->in + index, argument))
+			return false;
+	}
+	return !graph->clause || graph->clause->tail != def ||
+		find_layout(search, graph, graph->terminal + index, path);
+}
+
+static bool layout_variable(layout_search *search, const sp_graph *graph,
+	const sp_variable &variable, const char *path)
+{
+	char member[SP_VALUE_MAX_DEPTH + 1];
+	if (variable.origin == SP_VARIABLE_FIELD ||
+	    variable.origin == SP_VARIABLE_HEAD) {
+		if (strlen(path) >= SP_VALUE_MAX_DEPTH)
+			return false;
+		member[0] = variable.origin == SP_VARIABLE_FIELD ?
+			char('0' + variable.field) : '*';
+		strcpy(member + 1, path);
+		path = member;
+	} else if (variable.origin == SP_VARIABLE_TAIL) {
+		if (!*path)
+			return false;
+		member[0] = '*';
+		strcpy(member + 1, path + 1);
+		path = member;
+	} else if (variable.origin == SP_VARIABLE_DIAGNOSTIC) {
+		return false;
+	}
+	const auto *project = search->entry->project;
+	size_t index = variable.argument;
+	if (!layout_call_arguments(search, search->entry, graph->definition,
+				   index, path))
+		return false;
+	for (size_t i = 0; i < project->pipeline_count; ++i) {
+		const auto &def = project->pipelines[i];
+		for (size_t j = 0; j < def.clause_count; ++j)
+			if (!layout_call_arguments(search, def.clauses[j].graph,
+					graph->definition, index, path))
+				return false;
+	}
+	return true;
+}
+
+static bool layout_path_matches(const char *path, const char *prefix)
+{
+	for (; *prefix; ++prefix, ++path)
+		if (!*path ||
+		    (*path != *prefix && *path != '*' && *prefix != '*'))
+			return false;
+	return true;
+}
+
+static bool layout_output(layout_search *search, const sp_graph *graph,
+	const node *source, size_t port, const char *path)
+{
+	if (source->raw_types[port]) {
+		if (*path != '0')
+			return false;
+		++path;
+	}
+	const char *action = source->action->name;
+	if (action && !strcmp(action, "vmf.layout") && !*path) {
+		size_t size = 0;
+		char *settings = yyjson_val_write(source->settings, 0, &size);
+		node *encoder = search->encoder;
+		bool ok = settings && sp_vmf_size_encoder(encoder->action,
+			nullptr, {settings, size}, &encoder->vmf_encoder,
+			search->diag) == SP_OK;
+		free(settings);
+		return ok;
+	}
+	if (sp_vmf_payload_takes_layout(source->action) && !*path)
+		return find_layout(search, graph, source->in, "");
+	if (source->kind == CALL_CARD) {
+		if (source->call_mode == SP_CALL_FLAT_MAP &&
+		    !source->target->result_optional) {
+			char member[SP_VALUE_MAX_DEPTH + 1];
+			if (strlen(path) >= SP_VALUE_MAX_DEPTH)
+				return false;
+			member[0] = '0';
+			strcpy(member + 1, path);
+			return layout_returns(search, source->target, member);
+		}
+		if (source->call_mode == SP_CALL_MAP &&
+		    source->target->result_optional) {
+			if (*path != '0')
+				return false;
+			++path;
+		}
+		return layout_returns(search, source->target, path);
+	}
+	if (source->kind == MAKE_RECORD_CARD && *path >= '0') {
+		size_t index = *path - '0';
+		return index < source->input_count &&
+			find_layout(search, graph, source->in + index,
+				    path + 1);
+	}
+	if (source->kind == GET_RECORD_CARD) {
+		char field[SP_VALUE_MAX_DEPTH + 1];
+		if (strlen(path) >= SP_VALUE_MAX_DEPTH)
+			return false;
+		field[0] = char('0' + source->field);
+		strcpy(field + 1, path);
+		return find_layout(search, graph, source->in, field);
+	}
+	bool found = source->absent_outputs & (UINT64_C(1) << port);
+	for (const auto *forward = source->forwards; forward;
+	     forward = forward->next) {
+		size_t length = strlen(forward->output_path);
+		if (forward->output != port ||
+		    !layout_path_matches(path, forward->output_path))
+			continue;
+		char input[SP_VALUE_MAX_DEPTH + 1];
+		size_t prefix = strlen(forward->input_path);
+		if (prefix + strlen(path + length) >= sizeof(input))
+			return false;
+		memcpy(input, forward->input_path, prefix);
+		strcpy(input + prefix, path + length);
+		if (!find_layout(search, graph, source->in + forward->input,
+				 input))
+			return false;
+		found = true;
+	}
+	return found;
+}
+
+static bool find_layout(layout_search *search, const sp_graph *graph,
+	const binding *input, const char *path)
+{
+	bool visited;
+	if (!visit_layout(search, input, path, &visited))
+		return false;
+	if (visited)
+		return true;
+	char member[SP_VALUE_MAX_DEPTH + 1];
+	if (input->lift) {
+		if (*path != '0')
+			return false;
+		++path;
+	} else if (input->unwrap) {
+		if (strlen(path) >= SP_VALUE_MAX_DEPTH)
+			return false;
+		member[0] = '0';
+		strcpy(member + 1, path);
+		path = member;
+	}
+	if (input->producer)
+		return layout_output(search, graph, input->producer,
+			input->upstream - input->producer->out, path);
+	if (input->variable)
+		return layout_variable(search, graph,
+			graph->clause->variables[input->variable - 1], path);
+	return literal_layout(search, input->literal.value, path);
+}
+
+static sp_status size_vmf_encoders(const sp_graph *entry, sp_graph *graph,
+	sp_diagnostic *diag)
+{
+	for (size_t i = 0; i < graph->count; ++i) {
+		node *card = graph->order[i];
+		if (!sp_vmf_is_encoder(card->action))
+			continue;
+		card->vmf_encoder.header_input = binding_assigned(card->in + 2);
+		sp_diagnostic detail = {};
+		layout_search search = {entry, card, &detail, nullptr, 0, 0};
+		const binding *source = card->in + !binding_assigned(card->in);
+		bool known = find_layout(&search, graph, source, "");
+		free(search.visited);
+		if (!known || !card->vmf_encoder.arena_bytes)
+			return sp_fail(diag, "%s: %s", card->id,
+				*detail.text ? detail.text :
+				"VMF encoder needs a declared layout");
+		size_t size = 0;
+		char *settings = yyjson_val_write(card->settings, 0, &size);
+		sp_status status = settings ? sp_vmf_apply_encoder_plan(
+			{settings, size}, entry->buffer_capacity,
+			&card->vmf_encoder, card->class_sizes, &detail) :
+			sp_fail(&detail, "could not copy VMF settings");
+		free(settings);
+		if (status != SP_OK)
+			return sp_fail(diag, "%s: %s", card->id, detail.text);
+	}
 	return SP_OK;
 }
 
@@ -3404,6 +3707,16 @@ sp_status sp_compile(const sp_registry *registry, const char *data, size_t size,
 					pipeline->clauses[j].graph,
 					graph->buffer_capacity, diag);
 		}
+	}
+	if (status == SP_OK)
+		status = size_vmf_encoders(graph, graph, diag);
+	for (size_t i = 0; status == SP_OK && graph->project &&
+	     i < graph->project->pipeline_count; ++i) {
+		auto &pipeline = graph->project->pipelines[i];
+		for (size_t j = 0; status == SP_OK && j < pipeline.clause_count;
+		     ++j)
+			status = size_vmf_encoders(graph,
+				pipeline.clauses[j].graph, diag);
 	}
 	if (status == SP_OK)
 		status = reserve_flow_memory(graph, diag);
