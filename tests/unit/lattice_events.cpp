@@ -1,5 +1,6 @@
 #include "event_frame.h"
 #include "internal.h"
+#include "plugins/lattice_events/lattice_plugin.h"
 
 #include <gtest/gtest.h>
 
@@ -100,21 +101,95 @@ TEST(LatticeEvents, CatalogRegistersNativeSourceAndAccessorsOnExplicitLoad)
 		&fixture.registry, "lattice.message");
 	ASSERT_NE(nullptr, type);
 	EXPECT_EQ(SP_LITERAL_NONE, type->literal_form);
-	ASSERT_EQ(4u, card.setting_count);
+	ASSERT_EQ(2u, card.setting_count);
 	EXPECT_STREQ("snapshot", card.settings[0].name);
 	EXPECT_STREQ("bool", card.settings[0].type);
 	EXPECT_FALSE(card.settings[0].required);
-	EXPECT_STREQ("components", card.settings[1].name);
-	EXPECT_STREQ("json", card.settings[1].type);
-	EXPECT_FALSE(card.settings[1].required);
-	EXPECT_STREQ("include_all_components", card.settings[2].name);
-	EXPECT_STREQ("bool", card.settings[2].type);
-	EXPECT_FALSE(card.settings[2].required);
-	EXPECT_STREQ("max_message_bytes", card.settings[3].name);
-	EXPECT_STREQ("u64", card.settings[3].type);
-	EXPECT_TRUE(card.settings[3].required);
+	EXPECT_STREQ("max_message_bytes", card.settings[1].name);
+	EXPECT_STREQ("u64", card.settings[1].type);
+	EXPECT_TRUE(card.settings[1].required);
 	ASSERT_EQ(SP_OK, sp_compile(&fixture.registry, text.data(), text.size(),
 		&graph, &fixture.diag)) << fixture.diag.text;
+	sp_graph_destroy(graph);
+}
+
+TEST(LatticeEvents, SubcardOutputsDeriveComponentSubscriptions)
+{
+	registry_fixture fixture;
+	ASSERT_EQ(SP_OK, sp_registry_init(&fixture.registry, true,
+		&fixture.diag));
+	ASSERT_EQ(SP_OK, sp_registry_load(&fixture.registry,
+		LATTICE_EVENTS_MODULE, &fixture.diag)) << fixture.diag.text;
+	const sp_action *text_accessor = nullptr;
+	for (size_t i = 0; i < fixture.registry.count; ++i)
+		if (!strcmp(fixture.registry.actions[i]->name, "lattice.get.text"))
+			text_accessor = fixture.registry.actions[i];
+	ASSERT_NE(nullptr, text_accessor);
+	const char settings[] = R"({"path":"entity.aliases.name"})";
+	char component[64] = {};
+	bool all_components = false;
+	ASSERT_EQ(SP_OK, fixture.registry.lattice->subcard_subscription(
+		text_accessor, {settings, sizeof(settings) - 1}, component,
+		sizeof(component), &all_components, &fixture.diag));
+	EXPECT_STREQ("aliases", component);
+	EXPECT_FALSE(all_components);
+	const std::string text = R"LATTICE(
+{
+	"format": "stream-pipeline/3",
+	"entry": {
+		"name": "main",
+		"nodes": [
+			{
+				"id": "lattice",
+				"action": "lattice.entity.stream",
+				"settings": {
+					"snapshot": true,
+					"max_message_bytes": 65536
+				},
+				"subcards": [
+					{
+						"id": "name",
+						"action": "lattice.get.text",
+						"settings": {"path": "entity.aliases.name"}
+					},
+					{
+						"id": "latitude",
+						"action": "lattice.get.f64",
+						"settings": {
+							"path": "entity.location.position.latitude_degrees"
+						}
+					}
+				]
+			},
+			{
+				"id": "fallback",
+				"action": "optional.default",
+				"inputs": {
+					"value": {"node": "lattice", "output": "name"},
+					"fallback": {"type": "text", "value": "unknown"}
+				}
+			}
+		]
+	},
+	"records": {},
+	"pipelines": {}
+}
+)LATTICE";
+	sp_graph *graph = nullptr;
+	ASSERT_EQ(SP_OK, sp_compile(&fixture.registry, text.data(), text.size(),
+		&graph, &fixture.diag)) << fixture.diag.text;
+	sp_graph_destroy(graph);
+
+	std::string conflicting = text;
+	const std::string before = R"("snapshot": true,)";
+	const std::string after =
+		R"("snapshot": true, "components": ["aliases"],)";
+	ASSERT_NE(std::string::npos, conflicting.find(before));
+	conflicting.replace(conflicting.find(before), before.size(), after);
+	graph = nullptr;
+	EXPECT_EQ(SP_ERROR, sp_compile(&fixture.registry, conflicting.data(),
+		conflicting.size(), &graph, &fixture.diag));
+	EXPECT_NE(nullptr, strstr(fixture.diag.text, "unknown"));
 	sp_graph_destroy(graph);
 }
 
@@ -213,16 +288,6 @@ TEST(LatticeEvents, ValidatesSettingsBeforeCheckingCredentialsAtOpen)
 	        << fixture.diag.text;
 	sp_graph_destroy(large_graph);
 
-	for (const char *valid_settings : {
-		R"({"components":[]})",
-		R"({"components":["aliases","location","geo_shape"]})",
-		R"({"include_all_components":true})"}) {
-		std::string valid = flow(valid_settings);
-		sp_graph *valid_graph = nullptr;
-		ASSERT_EQ(SP_OK, sp_compile(&fixture.registry, valid.data(),
-			valid.size(), &valid_graph, &fixture.diag)) << fixture.diag.text;
-		sp_graph_destroy(valid_graph);
-	}
 }
 
 class LatticeFrame : public ::testing::Test {

@@ -3,6 +3,7 @@
 #include "buffer_plan.h"
 #include "json_value.h"
 #include "record.h"
+#include "plugins/lattice_events/lattice_plugin.h"
 #include "plugins/vmf/vmf_plugin.h"
 
 #include <stdio.h>
@@ -90,8 +91,12 @@ struct node {
 	const char *label;
 	yyjson_val *settings;
 	yyjson_val *inputs;
+	node *lattice_mapping;
+	node *lattice_owner;
 	node *vmf_schema;
 	node *vmf_owner;
+	const char *lattice_output;
+	size_t lattice_mapping_count;
 	size_t vmf_mapping_count;
 	yyjson_doc *owned_settings;
 	char *owned_id;
@@ -337,6 +342,16 @@ static node *find_node(sp_graph *graph, const char *id)
 	for (size_t i = 0; i < graph->visible_count && graph->nodes[i].id; ++i)
 		if (!strcmp(graph->nodes[i].id, id))
 			return graph->nodes + i;
+	return nullptr;
+}
+
+static node *find_lattice_output(node *source, const char *output)
+{
+	for (size_t i = 0; i < source->lattice_mapping_count; ++i) {
+		node *mapping = source->lattice_mapping + i;
+		if (!strcmp(mapping->lattice_output, output))
+			return mapping;
+	}
 	return nullptr;
 }
 
@@ -665,6 +680,128 @@ static sp_status declare_vmf_message(sp_graph *graph, node *owner,
 	return SP_OK;
 }
 
+static bool lattice_output_name_valid(const char *name)
+{
+	return name && *name && strlen(name) <= 63 && !strchr(name, '.') &&
+		strcmp(name, "message");
+}
+
+static yyjson_doc *lattice_source_settings(const node *source,
+	const char *const *components, size_t count, bool all_components)
+{
+	yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
+	if (!doc)
+		return nullptr;
+	yyjson_mut_val *root = yyjson_mut_obj(doc);
+	yyjson_mut_doc_set_root(doc, root);
+	bool valid = root;
+	if (source->settings) {
+		size_t index, size;
+		yyjson_val *key, *value;
+		yyjson_obj_foreach(source->settings, index, size, key, value) {
+			yyjson_mut_val *copy = yyjson_val_mut_copy(doc, value);
+			valid = copy && yyjson_mut_obj_add_val(doc, root,
+				yyjson_get_str(key), copy);
+			if (!valid)
+				break;
+		}
+	}
+	if (all_components)
+		valid = valid && yyjson_mut_obj_add_bool(doc, root,
+			"include_all_components", true);
+	else {
+		yyjson_mut_val *list = yyjson_mut_obj_add_arr(doc, root,
+			"components");
+		valid = valid && list;
+		for (size_t i = 0; valid && i < count; ++i)
+			valid = yyjson_mut_arr_add_str(doc, list, components[i]);
+	}
+	size_t size = 0;
+	char *json = valid ? yyjson_mut_write(doc, 0, &size) : nullptr;
+	yyjson_mut_doc_free(doc);
+	yyjson_doc *settings = json ? yyjson_read(json, size, 0) : nullptr;
+	free(json);
+	return settings;
+}
+
+/* Each selected source output becomes a typed accessor over the source's
+ * root message. Its path also supplies the Entity component subscription.
+ */
+static sp_status declare_lattice_source(sp_graph *graph, node *owner,
+	yyjson_val *mappings, size_t *next, sp_diagnostic *diag)
+{
+	const sp_lattice_compiler *lattice = graph->registry->lattice;
+	if (!lattice || (mappings && !yyjson_is_arr(mappings)))
+		return sp_fail(diag, "%s: invalid Lattice output sub-cards",
+			owner->id);
+	owner->lattice_mapping = graph->nodes + *next;
+	owner->lattice_mapping_count = yyjson_arr_size(mappings);
+	char component_names[SP_PORT_LIMIT][64] = {};
+	const char *components[SP_PORT_LIMIT] = {};
+	size_t component_count = 0;
+	bool all_components = false;
+	size_t i, size;
+	yyjson_val *mapping;
+	yyjson_arr_foreach(mappings, i, size, mapping) {
+		node *card = graph->nodes + (*next)++;
+		const char *id = sp_string(yyjson_obj_get(mapping, "id"));
+		const char *name = sp_string(yyjson_obj_get(mapping, "action"));
+		card->settings = yyjson_obj_get(mapping, "settings");
+		if (!lattice_output_name_valid(id) || !name ||
+			!yyjson_is_obj(card->settings) ||
+			yyjson_obj_size(mapping) != 3)
+			return sp_fail(diag, "%s: invalid Lattice output sub-card %zu",
+				owner->id, i + 1);
+		if (!qualify_subcard(card, owner, "/subcard/", id))
+			return sp_fail(diag, "%s: could not allocate sub-card ID",
+				owner->id);
+		for (node *previous = owner->lattice_mapping; previous != card;
+		     ++previous)
+			if (!strcmp(previous->lattice_output, id))
+				return sp_fail(diag, "%s: duplicate Lattice output %s",
+					owner->id, id);
+		card->lattice_owner = owner;
+		card->lattice_output = id;
+		card->action = find_action(graph->registry, name);
+		if (!lattice->subcard_action(card->action))
+			return sp_fail(diag, "%s: unsupported Lattice output action %s",
+				card->id, name);
+		if (check_settings(graph->registry, card, diag) != SP_OK ||
+			declare_outputs(graph, card, diag) != SP_OK)
+			return SP_ERROR;
+		size_t bytes = 0;
+		char *settings = yyjson_val_write(card->settings, 0, &bytes);
+		if (!settings)
+			return sp_fail(diag, "%s: could not copy settings", card->id);
+		char component[64] = {};
+		bool all = false;
+		sp_diagnostic detail = {};
+		sp_status status = lattice->subcard_subscription(card->action,
+			{settings, bytes}, component, sizeof(component), &all, &detail);
+		free(settings);
+		if (status != SP_OK)
+			return sp_fail(diag, "%s: %s", card->id,
+				*detail.text ? detail.text :
+					"could not resolve Lattice subscription");
+		all_components |= all;
+		bool known = false;
+		for (size_t j = 0; j < component_count; ++j)
+			known |= !strcmp(components[j], component);
+		if (*component && !known) {
+			strcpy(component_names[component_count], component);
+			components[component_count] = component_names[component_count];
+			++component_count;
+		}
+	}
+	owner->owned_settings = lattice_source_settings(owner, components,
+		component_count, all_components);
+	if (!owner->owned_settings)
+		return sp_fail(diag, "%s: could not build Lattice settings",
+			owner->id);
+	owner->settings = yyjson_doc_get_root(owner->owned_settings);
+	return SP_OK;
+}
+
 static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 	yyjson_val *nodes, sp_diagnostic *diag)
 {
@@ -695,7 +832,8 @@ static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 				id, SP_LABEL_LIMIT);
 		if (!!action_name == !!call_name ||
 			(settings && !yyjson_is_obj(settings)) ||
-			(inputs && !yyjson_is_obj(inputs)) || (subcards && !message) ||
+			(inputs && !yyjson_is_obj(inputs)) ||
+			(subcards && !yyjson_is_arr(subcards)) ||
 			yyjson_obj_size(value) !=
 				2u + !!label_value + !!settings + !!inputs + !!subcards)
 			return sp_fail(diag, "%s: invalid card properties", id);
@@ -733,6 +871,10 @@ static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 			card->producer =
 				sp_registry_producer(registry, card->action);
 			bool source = card->action->flags & SP_SOURCE;
+			bool lattice_source = registry->lattice &&
+				registry->lattice->source_action(card->action);
+			if (subcards && !message && !lattice_source)
+				return sp_fail(diag, "%s: unsupported sub-cards", id);
 			if (source && !card->producer && graph->project &&
 				graph->project->fixed_lists)
 				return sp_fail(diag,
@@ -744,6 +886,10 @@ static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 				return sp_fail(
 					diag, "%s: %s is entry-only", id, name);
 			if (check_settings(registry, card, diag) != SP_OK)
+				return SP_ERROR;
+			if (lattice_source &&
+				declare_lattice_source(graph, card, subcards, &next,
+						       diag) != SP_OK)
 				return SP_ERROR;
 			if (message &&
 				declare_vmf_message(graph, card, subcards, &next,
@@ -790,6 +936,9 @@ static const char *declared_binding_type(sp_graph *graph, yyjson_val *value)
 	const char *output = sp_string(yyjson_obj_get(value, "output"));
 	if (!source || !output)
 		return nullptr;
+	node *mapping = find_lattice_output(source, output);
+	if (mapping)
+		return mapping->types[0];
 	for (size_t i = 0; i < source->action->output_count; ++i)
 		if (!strcmp(source->action->outputs[i].name, output))
 			return source->types[i];
@@ -1040,6 +1189,19 @@ static sp_status connect_binding(sp_graph *graph, binding *bind,
 	if (!producer || !output || yyjson_obj_size(value) != 2)
 		return sp_fail(
 			diag, "%s.%s: invalid output reference", card_id, name);
+	node *mapping = find_lattice_output(producer, output);
+	if (mapping) {
+		const char *type = mapping->types[0];
+		if (!binding_type(graph, expected, type))
+			return sp_fail(diag, "%s.%s: expected %s, got %s",
+				card_id, name, expected, type);
+		if (startup)
+			return sp_fail(diag, "%s.%s: needs a startup value",
+				card_id, name);
+		bind->producer = mapping;
+		bind->upstream = mapping->out;
+		return SP_OK;
+	}
 	for (size_t i = 0; i < producer->action->output_count; ++i) {
 		if (strcmp(output, producer->action->outputs[i].name))
 			continue;
@@ -1108,6 +1270,15 @@ static void bind_vmf_output(node *card, node *source, sp_argument_mode mode)
 		source->types[0]);
 }
 
+static void bind_lattice_output(node *card, node *source)
+{
+	binding *bind = card->in + card->input_count++;
+	bind->producer = source;
+	bind->upstream = source->out;
+	bind->mode = SP_REQUIRED_ARGUMENT;
+	bind->type = sp_type_intern(source->types[0]);
+}
+
 static bool binding_assigned(const binding *bind)
 {
 	return bind->producer || bind->variable || bind->literal.value;
@@ -1117,6 +1288,10 @@ static sp_status bind_nodes(sp_graph *graph, sp_diagnostic *diag)
 {
 	for (size_t i = 0; i < graph->count; ++i) {
 		node *card = graph->nodes + i;
+		if (card->lattice_owner) {
+			bind_lattice_output(card, card->lattice_owner);
+			continue;
+		}
 		if (card->vmf_schema) {
 			bind_vmf_output(card, card->vmf_schema,
 				SP_REQUIRED_ARGUMENT);
@@ -1632,19 +1807,26 @@ static sp_status compile_cards(const sp_registry *registry, sp_graph *graph,
 	size_t index, count;
 	yyjson_val *value;
 	yyjson_arr_foreach(nodes, index, count, value) {
-		if (!registry->vmf)
-			break;
-		if (!yyjson_equals_str(yyjson_obj_get(value, "action"),
-			"vmf.message"))
-			continue;
+		const char *action = sp_string(yyjson_obj_get(value, "action"));
 		size_t mappings = yyjson_arr_size(
 			yyjson_obj_get(value, "subcards"));
-		if (mappings >= SP_PORT_LIMIT)
-			return sp_fail(diag, "card %zu: too many VMF sub-cards",
-				index + 1);
-		graph->count += 1 + mappings;
+		if (registry->vmf && action && !strcmp(action, "vmf.message")) {
+			if (mappings >= SP_PORT_LIMIT)
+				return sp_fail(diag, "card %zu: too many VMF sub-cards",
+					index + 1);
+			graph->count += 1 + mappings;
+		} else if (registry->lattice && action) {
+			const sp_action *card = find_action(registry, action);
+			if (registry->lattice->source_action(card)) {
+				if (mappings >= SP_PORT_LIMIT)
+					return sp_fail(diag,
+						"card %zu: too many Lattice output sub-cards",
+						index + 1);
+				graph->count += mappings;
+			}
+		}
 		if (graph->count > SP_PROJECT_LIMIT)
-			return sp_fail(diag, "VMF sub-cards exceed graph card limit");
+			return sp_fail(diag, "sub-cards exceed graph card limit");
 	}
 	if (graph->count) {
 		graph->nodes =

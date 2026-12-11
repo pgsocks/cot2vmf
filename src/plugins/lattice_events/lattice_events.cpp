@@ -1,4 +1,5 @@
 #include "json_value.h"
+#include "lattice_plugin.h"
 #include "plugin_support.h"
 #include "protocol.h"
 
@@ -6,7 +7,6 @@
 #include "provider.h"
 #else
 #include "entity_event.h"
-#include "message.h"
 #include "event_frame.h"
 #include <dlfcn.h>
 #include <errno.h>
@@ -23,8 +23,6 @@
 #include <string.h>
 #include <limits.h>
 #include <new>
-
-static const char default_components[] = "aliases";
 
 struct lattice_source {
 #ifdef SP_LATTICE_ASYNC
@@ -98,13 +96,13 @@ static sp_status prepare_source(void **state, sp_settings settings,
 	yyjson_val *all_components =
 		yyjson_obj_get(root, "include_all_components");
 	yyjson_val *maximum = yyjson_obj_get(root, "max_message_bytes");
+	bool all = yyjson_is_bool(all_components) &&
+		yyjson_get_bool(all_components);
 	bool valid = yyjson_is_obj(root) &&
 		(!snapshot || yyjson_is_bool(snapshot)) &&
-		(!components || yyjson_is_arr(components)) &&
-		(!all_components || yyjson_is_bool(all_components)) &&
-		!(components && yyjson_get_bool(all_components)) &&
-		yyjson_is_uint(maximum) && yyjson_get_uint(maximum) > 0 &&
-		yyjson_get_uint(maximum) <= INT_MAX;
+		((yyjson_is_arr(components) && !all_components) ||
+		 (all && !components)) && yyjson_is_uint(maximum) &&
+		yyjson_get_uint(maximum) > 0 && yyjson_get_uint(maximum) <= INT_MAX;
 	int max_message_bytes = valid ? static_cast<int>(yyjson_get_uint(maximum)) : 0;
 	char *component_list = nullptr;
 	if (valid && components)
@@ -117,14 +115,7 @@ static sp_status prepare_source(void **state, sp_settings settings,
 		return sp_fail(diag, "invalid Lattice stream settings");
 	}
 	bool preexisting = yyjson_get_bool(snapshot);
-	bool include_all = yyjson_get_bool(all_components);
-	if (!include_all && !components) {
-		component_list = static_cast<char *>(sp_allocate_class(3,
-			sizeof(default_components)));
-		if (component_list)
-			memcpy(component_list, default_components,
-				sizeof(default_components));
-	}
+	const bool include_all = all;
 	yyjson_doc_free(doc);
 	if (!component_list && !include_all)
 		return sp_fail(diag, "could not allocate Lattice component settings");
@@ -389,10 +380,7 @@ static void destroy_source(void *state)
 }
 
 static const sp_setting settings[] = {
-	{"snapshot", "bool", 0},
-	{"components", "json", 0},
-	{"include_all_components", "bool", 0},
-	{"max_message_bytes", "u64", 1}};
+	{"snapshot", "bool", 0}, {"max_message_bytes", "u64", 1}};
 static const sp_port outputs[] = {{"message", "lattice.message", 0}};
 
 static sp_status produce_source(void *state, uint64_t, bool,
@@ -430,15 +418,22 @@ static sp_status plan_source(sp_settings settings, const char *const *,
 	if (!valid)
 		return sp_fail(diag, "Lattice source requires max_message_bytes "
 			"between 1 and INT_MAX");
-	if (settings.size > SIZE_MAX - sizeof(default_components))
-		return sp_fail(diag, "Lattice source memory exceeds limits");
-	size_t persistent = settings.size + sizeof(default_components);
+	size_t persistent = settings.size;
 	*memory = {};
 	if (!sp_memory_required(persistent, 3, &memory->persistent_bytes))
 		return sp_fail(diag, "Lattice source memory exceeds limits");
 	outputs[0] = {true, lattice_message_size()};
 	return SP_OK;
 }
+
+static bool source_action(const sp_action *action)
+{
+	return action == &producer.action;
+}
+
+extern "C" __attribute__((visibility("default")))
+const sp_lattice_compiler sp_lattice_compiler_v1 = {
+	source_action, lattice_accessor_action, lattice_accessor_subscription};
 
 extern "C" __attribute__((visibility("default"))) sp_status sp_register_v5(
 	const sp_host_v5 *host)

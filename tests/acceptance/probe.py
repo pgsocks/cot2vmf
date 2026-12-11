@@ -1286,6 +1286,16 @@ def lattice_get(id_, type_, path, message=None, scope=None):
                 message=message or output("lattice", "message"))
 
 
+def lattice_source(id_, settings, *components):
+    source = card(id_, "lattice.entity.stream", settings)
+    source["subcards"] = [
+        {"id": "component-" + component, "action": "lattice.get.message",
+         "settings": {"path": "entity." + component}}
+        for component in components
+    ]
+    return source
+
+
 def lattice_default(id_, binding, type_, fallback):
     return card(id_, "optional.default", value=binding, fallback={"type": type_, "value": fallback})
 
@@ -1308,7 +1318,8 @@ def lattice_name_nodes(target):
 def lattice_snapshot(runner, root, module, server):
     for mode in ("snapshot", "empty"):
         name = root / f"{mode}-name"
-        nodes = [card("lattice", "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 65536})]
+        nodes = [lattice_source("lattice", {"snapshot": True,
+                                "max_message_bytes": 65536}, "aliases")]
         nodes += lattice_name_nodes(name)
         path = flow_file(root, nodes, native=True)
         with lattice_server(server, root, mode) as (_state, environment, _fixture):
@@ -1342,8 +1353,8 @@ def lattice_snapshot(runner, root, module, server):
             assert {row["event"] for row in rows if row["status"] == "ok"} == {source_rows[0]["event"]}, rows
             assert name.read_text() == "Training fixture"
 
-    path = flow_file(root, [card("lattice", "lattice.entity.stream",
-        {"snapshot": True, "max_message_bytes": 16})], native=True)
+    path = flow_file(root, [lattice_source("lattice", {
+        "snapshot": True, "max_message_bytes": 16}, "aliases")], native=True)
     bounded_root = root / "bounded-message"
     bounded_root.mkdir()
     with lattice_server(server, bounded_root, "snapshot") as (state, environment, fixture):
@@ -1360,9 +1371,6 @@ def lattice_snapshot(runner, root, module, server):
 
 
 def lattice_components(runner, root, module, server):
-    settings = {"snapshot": True, "max_message_bytes": 65536,
-                "components": ["aliases", "location", "geo_shape"]}
-    nodes = [card("lattice", "lattice.entity.stream", settings)]
     fields = {
         "entity-id": ("entity.entity_id", "text", "sim-demo-1"),
         "kind": ("event_type", "enum", "4"),
@@ -1374,23 +1382,36 @@ def lattice_components(runner, root, module, server):
         "longitude": ("entity.location.position.longitude_degrees", "f64", 0.0),
         "altitude": ("entity.location.position.altitude_hae_meters.value", "f64", 0.0),
     }
-    for name, (path, kind, _) in fields.items():
+    subscriptions = [
+        {"id": name, "action": "lattice.get." + kind,
+         "settings": {"path": path}}
+        for name, (path, kind, _) in fields.items()
+    ]
+    subscriptions += [
+        {"id": name, "action": "lattice.get." + kind,
+         "settings": {"path": path}}
+        for name, kind, path in (
+            ("inactive", "message", "entity.geo_shape.point"),
+            ("absent", "f64", "entity.geo_shape.point.position.latitude_degrees"))
+    ]
+    lattice = card("lattice", "lattice.entity.stream",
+                   {"snapshot": True, "max_message_bytes": 65536})
+    lattice["subcards"] = subscriptions
+    nodes = [lattice]
+    for name, (_, kind, _) in fields.items():
         type_ = "i64" if kind == "enum" else kind
         fallback = "missing" if type_ == "text" else -1
-        nodes += [
-            lattice_get(name, kind, path),
-            lattice_default(name + "-value", output(name, "value"), type_, fallback),
-        ]
+        nodes.append(lattice_default(name + "-value", output("lattice", name),
+                                     type_, fallback))
         binding = output(name + "-value", "value")
         if kind != "text":
             nodes.append(card(name + "-text", "core.cast", {"type": "text"}, value=binding))
             binding = output(name + "-text", "value")
         nodes += lattice_save_text(name, binding, root / name)
-    for name, kind, path in (("inactive", "message", "entity.geo_shape.point"),
-                             ("absent", "f64", "entity.geo_shape.point.position.latitude_degrees")):
+    for name, _, _ in (("inactive", "message", "entity.geo_shape.point"),
+                       ("absent", "f64", "entity.geo_shape.point.position.latitude_degrees")):
         nodes += [
-            lattice_get(name, kind, path),
-            card(name + "-present", "optional.is-present", value=output(name, "value")),
+            card(name + "-present", "optional.is-present", value=output("lattice", name)),
             card(name + "-text", "core.cast", {"type": "text"}, value=output(name + "-present", "value")),
             *lattice_save_text(name, output(name + "-text", "value"), root / name),
         ]
@@ -1431,8 +1452,9 @@ def lattice_power(runner, root, module, server):
     entries = output("entries", "item")
     with bound_udp() as keys, bound_udp() as contexts, bound_udp() as values:
         nodes = [
-            card("lattice", "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 65536,
-                                                       "components": ["aliases", "power_state"]}),
+            lattice_source("lattice", {"snapshot": True,
+                                        "max_message_bytes": 65536},
+                           "aliases", "power_state"),
             card("entries", "lattice.each-item", {"path": map_path}, message=output("lattice", "message")),
             lattice_get("key", "text", "key", entries, map_path),
             lattice_default("key-text", output("key", "value"), "text", "missing"),
@@ -1470,7 +1492,8 @@ def lattice_live(runner, root, module, server, expected_helpers):
         with bound_udp() as reservation:
             port = reservation.getsockname()[1]
         nodes = [
-            card("lattice", "lattice.entity.stream", {"max_message_bytes": 65536}),
+            lattice_source("lattice", {"max_message_bytes": 65536},
+                           "aliases"),
             lattice_get("event-type", "enum", "event_type"),
             lattice_default("event-number", output("event-type", "value"), "i64", -1),
             card("event-text", "core.cast", {"type": "text"}, value=output("event-number", "value")),
@@ -1503,7 +1526,8 @@ def lattice_live(runner, root, module, server, expected_helpers):
 
 
 def lattice_auth(runner, root, module, server):
-    path = flow_file(root, [card("lattice", "lattice.entity.stream", {"max_message_bytes": 65536})], native=True)
+    path = flow_file(root, [lattice_source("lattice", {
+        "max_message_bytes": 65536}, "aliases")], native=True)
     with lattice_server(server, root, "auth") as (_state, environment, _fixture):
         proc = subprocess.run([runner, "--module", module, "run", path], cwd=ROOT,
                               env=environment, capture_output=True, text=True, timeout=TIMEOUT)
@@ -1519,7 +1543,8 @@ def lattice_auth(runner, root, module, server):
 def lattice_oversize(runner, root, module, server):
     target = root / "alias"
     size = 8 * 1024 * 1024 + 1
-    nodes = [card("lattice", "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 2 * size})]
+    nodes = [lattice_source("lattice", {"snapshot": True,
+                            "max_message_bytes": 2 * size}, "aliases")]
     nodes += lattice_name_nodes(target)
     path = flow_file(root, nodes, native=True)
     project = json.loads(path.read_text())
@@ -1540,7 +1565,8 @@ def lattice_oversize(runner, root, module, server):
 
 def lattice_unknown(runner, root, module, server):
     name = root / "name"
-    nodes = [card("lattice", "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 65536})]
+    nodes = [lattice_source("lattice", {"snapshot": True,
+                                "max_message_bytes": 65536}, "aliases")]
     path = flow_file(root, nodes + lattice_name_nodes(name), native=True)
     with lattice_server(server, root, "unknown") as (_state, env, _fixture):
         with running(runner, "--module", module, "run", path, env=env) as proc:
@@ -1550,7 +1576,8 @@ def lattice_unknown(runner, root, module, server):
 
 
 def lattice_dual(runner, root, module, server):
-    nodes = [card(name, "lattice.entity.stream", {"snapshot": True, "max_message_bytes": 65536})
+    nodes = [lattice_source(name, {"snapshot": True,
+                                    "max_message_bytes": 65536}, "aliases")
              for name in ("first", "second")]
     path = flow_file(root, nodes, native=True)
     with lattice_server(server, root, "snapshot") as (_state, env, _fixture):

@@ -120,6 +120,28 @@ static sp_status resolve_fields(const Descriptor *descriptor, const char *path,
 	}
 }
 
+static void select_component(const char *name,
+	const FieldDescriptor **component, bool *all_components)
+{
+	*component = nullptr;
+	*all_components = !strcmp(name, ".");
+	if (*all_components || strncmp(name, "entity", sizeof("entity") - 1) ||
+	    name[sizeof("entity") - 1] && name[sizeof("entity") - 1] != '.')
+		return;
+	const char *next = name + sizeof("entity") - 1;
+	if (!*next) {
+		*all_components = true;
+		return;
+	}
+	++next;
+	const char *dot = strchr(next, '.');
+	size_t length = dot ? static_cast<size_t>(dot - next) : strlen(next);
+	const auto *entity = em::Entity::descriptor();
+	const auto *field = entity->FindFieldByName({next, length});
+	if (field && field->cpp_type() == FieldDescriptor::CPPTYPE_MESSAGE)
+		*component = field;
+}
+
 static sp_status resolve_settings(yyjson_val *settings, bool repeated,
 	const char *type, lattice_path *path, sp_diagnostic *diag)
 {
@@ -155,6 +177,8 @@ static sp_status resolve_settings(yyjson_val *settings, bool repeated,
 	const char *name = sp_string(yyjson_obj_get(settings, "path"));
 	if (!name || !*name)
 		return sp_fail(diag, "Lattice path is required");
+	select_component(scope ? sp_string(scope) : name, &path->component,
+		&path->all_components);
 	const FieldDescriptor *field = path->scalar_scope;
 	if (strcmp(name, ".")) {
 		if (resolve_fields(path->scope, name, false, repeated,
@@ -458,6 +482,40 @@ static const sp_action accessors[] = {
 	ACCESSOR("message", "Submessage", "lattice.message", &message_out, 2)
 };
 #undef ACCESSOR
+
+extern "C" __attribute__((visibility("default")))
+bool lattice_accessor_action(const sp_action *action)
+{
+	for (const auto &accessor : accessors)
+		if (action == &accessor)
+			return true;
+	return false;
+}
+
+extern "C" __attribute__((visibility("default")))
+sp_status lattice_accessor_subscription(const sp_action *action,
+	sp_settings settings, char *component, size_t capacity,
+	bool *all_components, sp_diagnostic *diag)
+{
+	if (!lattice_accessor_action(action) || !component || !capacity ||
+		!all_components)
+		return sp_fail(diag, "unsupported Lattice sub-card action");
+	lattice_path path = {};
+	sp_status status = lattice_resolve_path(settings, false, nullptr, &path,
+		diag);
+	if (status != SP_OK)
+		return status;
+	component[0] = 0;
+	if (path.component) {
+		auto name = path.component->name();
+		if (name.size() >= capacity)
+			return sp_fail(diag, "Lattice component name is too long");
+		memcpy(component, name.data(), name.size());
+		component[name.size()] = 0;
+	}
+	*all_components = path.all_components;
+	return SP_OK;
+}
 
 sp_status lattice_message_register(const sp_host_v5 *host)
 {

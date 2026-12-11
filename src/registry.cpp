@@ -3,6 +3,7 @@
 #include "io_plugin.h"
 #include "json_value.h"
 #include "memory.h"
+#include "plugins/lattice_events/lattice_plugin.h"
 #include "plugins/vmf/vmf_plugin.h"
 
 #include <stream_pipeline/json_plugin.h>
@@ -756,14 +757,19 @@ sp_status sp_registry_load(
 	}
 	auto subcards = reinterpret_cast<sp_register_subcards_fn_v1>(
 		dlsym(module, SP_SUBCARD_MODULE_ENTRY_V1));
+	auto *lattice = static_cast<const sp_lattice_compiler *>(
+		dlsym(module, SP_LATTICE_COMPILER_ENTRY));
 	auto *vmf = static_cast<const sp_vmf_compiler *>(
 		dlsym(module, SP_VMF_COMPILER_ENTRY));
-	if ((vmf && (registry->vmf || !v5 || !subcards)) ||
+	if ((lattice && (registry->lattice || !v5)) ||
+	    (vmf && (registry->vmf || !v5 || !subcards)) ||
 	    register_module(registry, v5, v4, entry, legacy, subcards) !=
 		    SP_OK) {
 		dlclose(module);
 		return sp_fail(diag, "registration failed for %s", path);
 	}
+	if (lattice)
+		registry->lattice = lattice;
 	if (vmf)
 		registry->vmf = vmf;
 	registry->modules[registry->module_count++] = module;
@@ -775,6 +781,7 @@ void sp_registry_destroy(sp_registry *registry)
 	while (registry->backing_lease_count)
 		sp_backing_lease_release(registry->backing_leases[
 			--registry->backing_lease_count]);
+	registry->lattice = nullptr;
 	registry->vmf = nullptr;
 	while (registry->module_count)
 		dlclose(registry->modules[--registry->module_count]);

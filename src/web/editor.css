@@ -278,3 +278,26 @@ button[aria-current="true"] { border-color: var(--accent); color: var(--accent);
 .parameters b, .terminal > span:first-of-type { margin-top: 4px; }
 .clause-result { display: grid; gap: 6px; }
 .clause-result h3 { margin-bottom: 2px; }
+.lattice-cluster { border-color: #517d70; background: #1f2c2b; }
+.lattice-cluster-fields {
+	display: grid;
+	gap: 6px;
+	min-width: 0;
+}
+.lattice-cluster-label {
+	font-size: 11px;
+	color: #acd8ca;
+	margin: 2px 2px 0;
+}
+.lattice-subcard { background: #202f30; }
+.lattice-subcard-heading {
+	display: block;
+	width: 100%;
+	min-width: 0;
+	text-align: left;
+	overflow-wrap: anywhere;
+	border-color: transparent;
+	background: transparent;
+	padding: 2px 0;
+}
+.lattice-subcard-heading small { display: block; font: 11px/1.4 var(--mono); }

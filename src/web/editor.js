@@ -42,6 +42,7 @@ let view = {kind: "entry"};
 let panelMode = "card";
 let selectedVmfElement;
 let selectedVmfMapping;
+let selectedLatticeOutput;
 let selectedForm;
 let dirty = false;
 let lastStatus;
@@ -101,8 +102,9 @@ function matches(expected, actual, bindings = new Map(), lift = true) {
 
 function bindingType(binding, visited, memo) {
 	const source = cardById(binding?.node);
-	const output = source && cardDefinition(source)?.outputs.find(p => p.name === binding.output);
-	return output ? concrete(output.type, source, undefined, visited, memo) :
+	const output = source && outputPorts(source).find(item =>
+		item.port.name === binding.output);
+	return output ? concrete(output.port.type, output.card, undefined, visited, memo) :
 		binding?.type || (binding?.var && variables().get(binding.var)?.type);
 }
 
@@ -228,10 +230,23 @@ function cardDefinition(card) {
 const customName = card => typeof card?.label === "string" ? card.label : "";
 const cardReference = (id, label) => label ? `${label} (${id})` : id;
 const groupOf = name => name.split(".")[0];
-const vmfMappings = card => Array.isArray(card.subcards) ? card.subcards : [];
 const vmfBoardCard = card => card?.action === "vmf.message";
+const latticeBoardCard = card => card?.action === "lattice.entity.stream";
+const vmfMappings = card => vmfBoardCard(card) && Array.isArray(card.subcards) ?
+	card.subcards : [];
+const latticeMappings = card => latticeBoardCard(card) &&
+	Array.isArray(card.subcards) ? card.subcards : [];
 const formSubcards = card => (cardDefinition(card)?.subcards || [])
 	.filter(item => item.editor === "form");
+
+function outputPorts(card) {
+	const ports = (cardDefinition(card)?.outputs || []).map(port => ({port, card}));
+	for (const mapping of latticeMappings(card)) {
+		const port = cardDefinition(mapping)?.outputs?.[0];
+		if (port) ports.push({port: {...port, name: mapping.id}, card: mapping});
+	}
+	return ports;
+}
 const mappingDraftName = (card, owner) => owner ?
 	JSON.stringify([owner.id, card.id]) : card.id;
 
@@ -309,6 +324,7 @@ function addCard(action) {
 		card.settings.max_working_bytes = 65536;
 		card.subcards = [];
 	}
+	if (latticeBoardCard(card)) card.subcards = [];
 	if (groupOf(action.name) === "record")
 		card.settings.type = `record<${Object.keys(records())[0]}>`;
 	if (arithmeticActions.has(action.name) || action.name === integerRoundAction)
@@ -461,13 +477,15 @@ function board() {
 		}
 		cards.set(card.id, anchors);
 		const column = columns.get(depth);
-		if (vmfBoardCard(card) || formTiles.size) {
+		if (vmfBoardCard(card) || latticeBoardCard(card) || formTiles.size) {
 			const cluster = element("section", undefined, vmfBoardCard(card) ?
-				"card-cluster vmf-cluster" : "card-cluster");
+				"card-cluster vmf-cluster" : latticeBoardCard(card) ?
+					"card-cluster lattice-cluster" : "card-cluster");
 			cluster.dataset.owner = card.id;
 			cluster.setAttribute("aria-label", `${name || def?.label || card.id} sub-cards`);
 			cluster.append(tile);
 			if (vmfBoardCard(card)) renderVmfBoard(cluster, card);
+			if (latticeBoardCard(card)) renderLatticeBoard(cluster, card, anchors);
 			cluster.append(...formTiles.values());
 			column.append(cluster);
 		} else column.append(tile);
@@ -497,6 +515,46 @@ function formSubcardTile(card, descriptor) {
 		selectedForm === descriptor.id;
 	tile.append(element("b", descriptor.label));
 	return tile;
+}
+
+function selectLatticeOutput(card, mapping) {
+	selected = card.id;
+	selectedLatticeOutput = mapping;
+	panelMode = "lattice-subcard";
+	render();
+}
+
+function renderLatticeBoard(cluster, card, anchors) {
+	const root = element("div", undefined, "lattice-cluster-fields");
+	root.append(element("div", "Subscribed field outputs", "lattice-cluster-label"));
+	const mappings = latticeMappings(card);
+	if (!mappings.length)
+		root.append(element("small", "Add an output to select a Lattice field."));
+	for (const mapping of mappings) {
+		const def = cardDefinition(mapping);
+		const port = def?.outputs?.[0];
+		const tile = element("section", undefined, "board-subcard lattice-subcard");
+		tile.dataset.latticeOutput = mapping.id;
+		tile.dataset.selected = card.id === selected &&
+			panelMode === "lattice-subcard" &&
+			selectedLatticeOutput === mapping;
+		tile.setAttribute("aria-label", mapping.id || "Lattice field output");
+		const header = button("", () => selectLatticeOutput(card, mapping),
+			`Configure ${mapping.id || "Lattice field output"}`);
+		header.className = "lattice-subcard-heading";
+		header.append(element("b", mapping.id || "Unnamed output"),
+			element("small", def?.label || mapping.action || "Unknown action"));
+		tile.append(header);
+		if (port) {
+			const point = element("span",
+				`${mapping.id} · ${concrete(port.type, mapping)} ∘`,
+				"port output");
+			anchors.output.set(mapping.id, point);
+			tile.append(point);
+		} else tile.append(element("span", "invalid output", "port error"));
+		root.append(tile);
+	}
+	cluster.append(root);
 }
 
 function wires() {
@@ -1190,13 +1248,13 @@ function bindingRow(container, port, binding, change, card, owner) {
 		const def = cardDefinition(source);
 		if (source === card || source === owner ||
 			(card && cardDefinition(card)?.startup && !def?.startup)) continue;
-		for (const output of def?.outputs || []) {
-			const actual = concrete(output.type, source);
+		for (const output of outputPorts(source)) {
+			const actual = concrete(output.port.type, output.card);
 			if (!available(source, actual)) continue;
 			if (!matches(type, actual) && !(port.optional && matches(`optional<${type}>`, actual))) continue;
-			const value = {node: source.id, output: output.name};
+			const value = {node: source.id, output: output.port.name};
 			const name = cardReference(source.id, customName(source));
-			candidates.set(JSON.stringify(value), [`${name} → ${output.name} (${actual})`, value]);
+			candidates.set(JSON.stringify(value), [`${name} → ${output.port.name} (${actual})`, value]);
 		}
 	}
 	if (!card || !cardDefinition(card)?.startup) {
@@ -1974,6 +2032,95 @@ function formSubcardInspector(panel, card, descriptor) {
 	cardInputForm(panel, card, name => descriptor.inputs.includes(name));
 }
 
+function latticeOutputActions() {
+	return [...actions.values()].filter(action =>
+		action.name.startsWith("lattice.get."));
+}
+
+function updateLatticeOutputReferences(card, previous, next) {
+	const update = (inputs, name, binding) => {
+		if (binding?.node !== card.id || binding.output !== previous) return;
+		if (next) binding.output = next;
+		else delete inputs[name];
+	};
+	for (const other of nodes()) {
+		for (const [name, binding] of Object.entries(other.inputs || {}))
+			update(other.inputs, name, binding);
+		for (const mapping of vmfMappings(other))
+			for (const [name, binding] of Object.entries(mapping.inputs || {}))
+				update(mapping.inputs, name, binding);
+	}
+	const clause = clauseHere();
+	if (clause?.return)
+		update(clause, "return", clause.return);
+	for (const [name, binding] of Object.entries(clause?.tailcall?.inputs || {}))
+		update(clause.tailcall.inputs, name, binding);
+}
+
+function addLatticeOutput(card) {
+	const mappings = card.subcards ||= [];
+	let number = 1;
+	while (mappings.some(mapping => mapping.id === `field-${number}`)) ++number;
+	const mapping = {id: `field-${number}`, action: "lattice.get.text",
+		settings: {path: "entity.aliases.name"}};
+	mappings.push(mapping);
+	selectLatticeOutput(card, mapping);
+	edit();
+}
+
+function latticeSubcardInspector(panel, card, mapping) {
+	if (!latticeMappings(card).includes(mapping)) return false;
+	const heading = element("div", undefined, "config-heading");
+	heading.append(element("h2", "Lattice field output"),
+		button("Back to Lattice", () => {
+			panelMode = "card";
+			render();
+		}));
+	panel.append(heading, element("small", cardReference(card.id, customName(card))));
+	const actions = latticeOutputActions();
+	const choices = actions.map(action => [action.name, action.label]);
+	if (!choices.some(([name]) => name === mapping.action))
+		choices.push([mapping.action, `Incompatible action · ${mapping.action}`]);
+	picker(panel, "Field type", choices, mapping.action, next => {
+		mapping.action = next;
+		edit();
+		render();
+	});
+	const draft = draftKey(mappingDraftName(mapping, card) + ".id");
+	const output = field(panel, "Output name", draft, "text", mapping.id,
+		next => {
+			const name = next || "";
+			if (name === mapping.id) return;
+			updateLatticeOutputReferences(card, mapping.id, name);
+			mapping.id = name;
+			board();
+		});
+	output.maxLength = 63;
+	output.pattern = "[^.]+";
+	mapping.settings ||= {};
+	const def = cardDefinition(mapping);
+	if (def?.settings?.length) {
+		panel.append(element("h3", "Field settings"));
+		const settings = element("form");
+		settings.addEventListener("submit", event => event.preventDefault());
+		for (const setting of def.settings) addSetting(settings, mapping,
+			setting, card);
+		panel.append(settings);
+	}
+	panel.append(button("Remove output", () => {
+		updateLatticeOutputReferences(card, mapping.id, undefined);
+		const mappings = latticeMappings(card);
+		mappings.splice(mappings.indexOf(mapping), 1);
+		clearDrafts(draftKey(mappingDraftName(mapping, card) + "."));
+		if (selectedLatticeOutput === mapping)
+			selectedLatticeOutput = undefined;
+		panelMode = "card";
+		edit();
+		render();
+	}));
+	return true;
+}
+
 function cardInputForm(panel, card, include) {
 	const defs = (cardDefinition(card)?.inputs || []).filter(port => include(port.name));
 	if (!defs.length) return;
@@ -2014,6 +2161,8 @@ function inspector() {
 	}
 	if (vmfBoardCard(card) && ["vmf-element", "vmf-orphans"].includes(panelMode) &&
 		vmfSubcardInspector(panel, card)) return;
+	if (latticeBoardCard(card) && panelMode === "lattice-subcard" &&
+		latticeSubcardInspector(panel, card, selectedLatticeOutput)) return;
 	const forms = formSubcards(card);
 	const activeForm = panelMode === "form-subcard" && forms.find(form => form.id === selectedForm);
 	if (activeForm) return formSubcardInspector(panel, card, activeForm);
@@ -2066,6 +2215,12 @@ function inspector() {
 			panel.append(button("Refresh layout", render));
 		} else layoutFields(panel, card, card.settings.elements, draftKey(card.id + ".elements"));
 	}
+	if (latticeBoardCard(card)) {
+		panel.append(element("h3", "Subscribed field outputs"));
+		const add = button("Add output", () => addLatticeOutput(card));
+		add.disabled = latticeMappings(card).length >= 63;
+		panel.append(add);
+	}
 	const childInputs = new Set(forms.flatMap(form => form.inputs));
 	cardInputForm(panel, card, name => !childInputs.has(name));
 }
@@ -2112,13 +2267,21 @@ const validSubcards = list => Array.isArray(list) && list.length <= 63 &&
 	list.every(card => typeof card?.id === "string" && card.id && mappingAction(card.action) &&
 		["settings", "inputs"].every(key => card[key] === undefined || dictionary(card[key]))) &&
 	new Set(list.map(card => card.id)).size === list.length;
+const latticeOutputAction = name => typeof name === "string" &&
+	/^lattice\.get\.(bool|i64|u64|enum|f64|text|bytes|message)$/.test(name);
+const validLatticeSubcards = list => Array.isArray(list) && list.length <= 63 &&
+	list.every(card => typeof card?.id === "string" && card.id &&
+		latticeOutputAction(card.action) && dictionary(card.settings) &&
+		card.inputs === undefined) &&
+	new Set(list.map(card => card.id)).size === list.length;
 const validNodes = (list, project, mapped = false) => Array.isArray(list) && list.length <= 256 &&
 	list.every(card => typeof card?.id === "string" &&
 		(typeof card.action === "string" || (project && typeof card.call === "string")) &&
 		["settings", "inputs"].every(key => card[key] === undefined || dictionary(card[key])) &&
 		(card.action !== "vmf.message" || mapped) &&
 		(card.subcards === undefined || (mapped && card.action === "vmf.message" &&
-			validSubcards(card.subcards))));
+			validSubcards(card.subcards)) || (card.action === "lattice.entity.stream" &&
+			validLatticeSubcards(card.subcards))));
 
 function validProject(value) {
 	const mapped = value.format === "stream-pipeline/3";
@@ -2140,6 +2303,7 @@ function openFlow(value) {
 		throw Error("Expected a stream-pipeline flow or project");
 	flow = value;
 	drafts.clear();
+	selectedVmfElement = selectedVmfMapping = selectedLatticeOutput = undefined;
 	view = {kind: "entry"};
 	panelMode = "card";
 	selected = nodes()[0]?.id;

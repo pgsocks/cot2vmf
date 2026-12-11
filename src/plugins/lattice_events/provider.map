@@ -7,5 +7,7 @@
 		lattice_async_destroy;
 		lattice_message_size;
 		lattice_message_register;
+		lattice_accessor_action;
+		lattice_accessor_subscription;
 	local: *;
 };

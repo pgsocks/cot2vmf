@@ -301,7 +301,7 @@ static bool parse_arguments(int argc, char **argv, bool *snapshot,
 	if (*all_components)
 		return true;
 	if (!components_seen)
-		*components = "aliases";
+		*components = "";
 	return lattice_component_list_valid(*components);
 }
 

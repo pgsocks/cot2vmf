@@ -14,8 +14,10 @@ struct lattice_path {
 	const google::protobuf::Descriptor *scope;
 	const google::protobuf::FieldDescriptor *scalar_scope;
 	const google::protobuf::FieldDescriptor *fields[LATTICE_PATH_LIMIT];
+	const google::protobuf::FieldDescriptor *component;
 	size_t count;
 	size_t max_bytes;
+	bool all_components;
 };
 
 /* Consumes the decoded event, including on failure. On success the source

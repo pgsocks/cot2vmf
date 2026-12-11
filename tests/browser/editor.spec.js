@@ -980,6 +980,57 @@ test("wire VMF field cards on the board and reopen their mappings",
 		}
 	});
 
+test("configure Lattice source field outputs as sub-cards", async ({page}) => {
+	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-lattice-board-"));
+	const target = path.join(dir, "flow.json");
+	await fs.writeFile(target, JSON.stringify({format: "stream-pipeline/3",
+		entry: {name: "main", nodes: []}, records: {}, pipelines: {}}));
+	const port = await freeHttp();
+	const service = spawn(path.resolve(runner), [...moduleOptions("lattice_events"),
+		"serve", target, "--port", String(port)],
+		{cwd: dir, stdio: ["ignore", "ignore", "inherit"]});
+	try {
+		const url = `http://${host}:${port}`;
+		await waitHttp(url, service);
+		await page.goto(url);
+		const palette = page.getByRole("complementary", {name: "Action palette"});
+		const config = page.getByRole("complementary", {name: "Card configuration"});
+		const add = async label => {
+			await palette.getByRole("button", {name: label, exact: true}).click();
+			return config.locator(".config-heading + small").textContent();
+		};
+		const source = await add("Stream Lattice Entities");
+		await config.getByRole("spinbutton", {name: "max_message_bytes", exact: true})
+			.fill("65536");
+		await config.getByRole("button", {name: "Add output", exact: true}).click();
+		await config.getByLabel("Output name", {exact: true}).fill("name");
+		await config.getByLabel("path", {exact: true}).fill("entity.aliases.name");
+		const cluster = page.locator(`.lattice-cluster[data-owner="${source}"]`);
+		await expect(cluster.locator('[data-lattice-output="name"] .port.output'))
+			.toContainText("name · optional<text>");
+		await config.getByRole("button", {name: "Back to Lattice", exact: true}).click();
+		await expect(config.getByLabel("components", {exact: true})).toHaveCount(0);
+		const fallback = await add("Optional Default");
+		await config.getByLabel("value binding", {exact: true})
+			.selectOption(JSON.stringify(ref(source, "name")));
+		await config.getByLabel("fallback binding", {exact: true})
+			.selectOption("literal");
+		await config.getByLabel("fallback literal", {exact: true}).fill("unknown");
+		await page.getByRole("button", {name: "Save flow", exact: true}).click();
+		await expect(page.getByRole("status")).toHaveText("Flow saved");
+		const saved = JSON.parse(await fs.readFile(target, "utf8"));
+		const lattice = saved.entry.nodes.find(node => node.id === source);
+		expect(lattice.subcards).toEqual([{id: "name", action: "lattice.get.text",
+			settings: {path: "entity.aliases.name"}}]);
+		expect(saved.entry.nodes.find(node => node.id === fallback).inputs.value)
+			.toEqual(ref(source, "name"));
+	} finally {
+		await stop(service);
+		await fs.rm(dir, {recursive: true, force: true});
+	}
+});
+
 test("author and run a typed project with a recursive pipeline", async ({page}, testInfo) => {
 	await page.setViewportSize({width: 1440, height: 1230});
 	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();

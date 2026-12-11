@@ -17,13 +17,17 @@ static const char project[] =
 	"{\"format\":\"stream-pipeline/3\",\"records\":{},\"pipelines\":{},"
 	"\"entry\":{\"name\":\"main\",\"nodes\":[{\"id\":\"lattice\","
 	"\"action\":\"lattice.entity.stream\",\"settings\":{"
-	"\"max_message_bytes\":65536}}]}}";
+	"\"max_message_bytes\":65536},\"subcards\":[{\"id\":"
+	"\"component-aliases\",\"action\":\"lattice.get.message\","
+	"\"settings\":{\"path\":\"entity.aliases\"}}]}]}}";
 
 static const char capture_project[] =
 	"{\"format\":\"stream-pipeline/3\",\"records\":{},\"pipelines\":{},"
 	"\"entry\":{\"name\":\"main\",\"nodes\":[{\"id\":\"lattice\","
 	"\"action\":\"lattice.entity.stream\",\"settings\":{"
-	"\"max_message_bytes\":65536}},{\"id\":\"aliases\","
+	"\"max_message_bytes\":65536},\"subcards\":[{\"id\":"
+	"\"component-aliases\",\"action\":\"lattice.get.message\","
+	"\"settings\":{\"path\":\"entity.aliases\"}}]},{\"id\":\"aliases\","
 	"\"action\":\"lattice.get.message\",\"settings\":{"
 	"\"path\":\"entity.aliases\"},\"inputs\":{\"message\":{"
 	"\"node\":\"lattice\",\"output\":\"message\"}}},{\"id\":\"capture\","

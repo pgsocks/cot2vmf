@@ -154,11 +154,18 @@ static std::string flow_document(const lattice_benchmark_case &workload,
 		std::to_string(workload.alias_bytes + 65536u);
 	if (workload.snapshot)
 		nodes += R"(,"snapshot":true)";
+	nodes += R"(},"subcards":[{"id":"component-aliases",)"
+		R"("action":"lattice.get.message",)"
+		R"("settings":{"path":"entity.aliases"}})";
+	if (workload.positions)
+		nodes += R"(,{"id":"component-location",)"
+			R"("action":"lattice.get.message",)"
+			R"("settings":{"path":"entity.location"}})";
 	if (workload.positions > 1)
-		nodes += R"(,"components":["aliases","location","geo_shape"])";
-	else if (workload.positions)
-		nodes += R"(,"components":["aliases","location"])";
-	nodes += "}";
+		nodes += R"(,{"id":"component-geo-shape",)"
+			R"("action":"lattice.get.message",)"
+			R"("settings":{"path":"entity.geo_shape"}})";
+	nodes += "]}";
 	nodes += R"(},{"id":"identity","action":"lattice.get.text",
 		"settings":{"path":"entity.entity_id"},
 		"inputs":{"message":{"node":"lattice","output":"message"}}},
