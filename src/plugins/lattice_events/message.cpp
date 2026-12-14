@@ -420,6 +420,67 @@ static sp_status prepare_path(void **out, sp_settings settings,
 	return lattice_resolve_path(settings, false, type, path, diag);
 }
 
+struct enum_match {
+	int value;
+};
+
+static sp_status prepare_enum_match(void **out, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
+{
+	auto *state = static_cast<enum_match *>(
+		sp_allocate_class(0, sizeof(enum_match)));
+	if (!state)
+		return sp_fail(diag, "could not allocate Lattice enum matcher");
+	yyjson_doc *doc = sp_parse(settings);
+	yyjson_val *root = yyjson_doc_get_root(doc);
+	const char *symbol = sp_string(yyjson_obj_get(root, "symbol"));
+	lattice_path path = {};
+	sp_status status = lattice_resolve_path(settings, false, "enum", &path,
+		diag);
+	if (status != SP_OK) {
+		yyjson_doc_free(doc);
+		sp_deallocate(state);
+		return status;
+	}
+	const FieldDescriptor *field = path.count ? path.fields[path.count - 1] :
+		path.scalar_scope;
+	const auto *value = field && symbol ?
+		field->enum_type()->FindValueByName(symbol) : nullptr;
+	if (!symbol || !*symbol || !value)
+		status = sp_fail(diag, "unknown Lattice enum symbol %s",
+			symbol ? symbol : "(missing)");
+	yyjson_doc_free(doc);
+	if (status != SP_OK) {
+		sp_deallocate(state);
+		return status;
+	}
+	state->value = value->number();
+	*out = state;
+	return SP_OK;
+}
+
+static sp_status match_enum(void *state, uint64_t,
+	const sp_value *const *in, size_t, sp_emit emit, void *context,
+	sp_diagnostic *)
+{
+	const auto *match = static_cast<const enum_match *>(state);
+	return sp_emit_owned(emit, context, 0,
+		sp_make_bool_class(sp_get_i64(in[0]) == match->value, 1));
+}
+
+static sp_status plan_enum_match(sp_settings, const char *const *,
+	const sp_value_bound *, size_t input_count, const char *const *,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *diag)
+{
+	if (input_count != 1 || output_count != 1)
+		return sp_fail(diag, "invalid Lattice enum matcher ports");
+	*memory = {};
+	outputs[0] = {true, 0};
+	return sp_plan_borrowed_input(0) && sp_plan_fresh_output(0, 0) ?
+		SP_OK : SP_ERROR;
+}
+
 static sp_status plan_accessor(sp_settings settings, const char *const *,
 	const sp_value_bound *, size_t, const char *const *outputs,
 	sp_value_bound *bounds, size_t, sp_action_memory *memory,
@@ -455,6 +516,15 @@ static const sp_port message_input[] = {
 	{"message", "lattice.message", SP_OPTIONAL}};
 static const sp_setting path_settings[] = {
 	{"path", "text", 1}, {"scope", "text", 0}, {"max_bytes", "u64", 0}};
+static const sp_port enum_match_input[] = {{"value", "i64", 0}};
+static const sp_port enum_match_output[] = {{"matches", "bool", 0}};
+static const sp_setting enum_match_settings[] = {
+	{"path", "text", 1}, {"scope", "text", 0}, {"symbol", "text", 1}};
+static const sp_action enum_match_action = {
+	"lattice.enum.matches", "Lattice Enum Matches", enum_match_input,
+	SP_COUNT(enum_match_input), enum_match_output, SP_COUNT(enum_match_output),
+	enum_match_settings, SP_COUNT(enum_match_settings), 0, prepare_enum_match,
+	nullptr, match_enum, sp_deallocate};
 
 #define ACCESSOR(id, label, kind, port, settings_count)			\
 	{"lattice.get." id, "Lattice " label, message_input, 1, port, 1, \
@@ -526,8 +596,11 @@ sp_status lattice_message_register(const sp_host_v5 *host)
 	    host->add_backing_destructor(context, destroy_message) != SP_OK)
 		return SP_ERROR;
 
-	static const sp_allocation_class classes[] = {
+	static const sp_allocation_class accessor_classes[] = {
 		{sizeof(lattice_path), 1, 0}, {SP_ALLOCATION_CLASS_OUTPUT, 0, 1}
+	};
+	static const sp_allocation_class enum_match_classes[] = {
+		{sizeof(enum_match), 1, 0}, {SP_ALLOCATION_CLASS_OUTPUT, 0, 1}
 	};
 	const sp_action_memory memory = {};
 	for (const auto &action : accessors) {
@@ -536,11 +609,21 @@ sp_status lattice_message_register(const sp_host_v5 *host)
 			    SP_OK ||
 		    host->add_memory_plan(context, &action, plan_accessor) !=
 			    SP_OK ||
-		    host->add_allocation_classes(context, &action, classes,
-			    SP_COUNT(classes)) != SP_OK ||
+		    host->add_allocation_classes(context, &action, accessor_classes,
+			    SP_COUNT(accessor_classes)) != SP_OK ||
 		    host->require_class_outputs(context, &action) != SP_OK ||
 		    host->require_class_allocations(context, &action) != SP_OK)
 			return SP_ERROR;
 	}
+	if (host->add_action(context, &enum_match_action) != SP_OK ||
+	    host->add_action_memory(context, &enum_match_action, &memory) !=
+		    SP_OK ||
+	    host->add_memory_plan(context, &enum_match_action, plan_enum_match) !=
+		    SP_OK ||
+	    host->add_allocation_classes(context, &enum_match_action,
+		    enum_match_classes, SP_COUNT(enum_match_classes)) != SP_OK ||
+	    host->require_class_outputs(context, &enum_match_action) != SP_OK ||
+	    host->require_class_allocations(context, &enum_match_action) != SP_OK)
+		return SP_ERROR;
 	return lattice_iterator_register(host);
 }

@@ -108,6 +108,43 @@ protected:
 		action->destroy(state);
 		return result;
 	}
+
+	bool matches(const char *path, const char *symbol, int64_t value,
+		const char *scope = nullptr, sp_status expected = SP_OK)
+	{
+		const sp_action *action = nullptr;
+		for (size_t i = 0; i < registry.count; ++i)
+			if (!strcmp(registry.actions[i]->name, "lattice.enum.matches"))
+				action = registry.actions[i];
+		EXPECT_NE(action, nullptr);
+		if (!action)
+			return false;
+		std::string config = std::string("{\"path\":\"") + path +
+			"\",\"symbol\":\"" + symbol + "\"";
+		if (scope)
+			config += std::string(",\"scope\":\"") + scope + "\"";
+		config += "}";
+		void *state = nullptr;
+		diag = {};
+		sp_status status = action->prepare(&state,
+			{config.data(), config.size()}, nullptr, 0, &diag);
+		value_ptr result;
+		const sp_value *input = sp_make_i64(value);
+		auto capture = [](void *context, size_t port,
+			const sp_value *output) {
+			EXPECT_EQ(0u, port);
+			static_cast<value_ptr *>(context)->reset(
+				sp_internal_value_retain(output));
+			return SP_OK;
+		};
+		if (status == SP_OK)
+			status = action->invoke(state, 1, &input, 1, capture, &result,
+				&diag);
+		sp_value_release(input);
+		EXPECT_EQ(expected, status) << diag.text;
+		action->destroy(state);
+		return result && sp_get_bool(result.get());
+	}
 };
 
 TEST(LatticeCompilation, LegacyByteLimitsAndDescriptorPaths)
@@ -186,6 +223,22 @@ TEST_F(LatticeViews, DistinguishesAbsentFromImplicitDefaults)
 		root.get()));
 	EXPECT_FALSE(get("message", "entity.aliases", root.get()));
 	EXPECT_FALSE(get("text", "description", nullptr, "entity"));
+}
+
+TEST_F(LatticeViews, MatchesEnumSymbolsUsingTheProtobufDescriptor)
+{
+	publish(new em::EntityEvent);
+	EXPECT_TRUE(matches("event_type", "EVENT_TYPE_DELETED",
+		static_cast<int64_t>(em::EVENT_TYPE_DELETED)));
+	EXPECT_FALSE(matches("event_type", "EVENT_TYPE_DELETED",
+		static_cast<int64_t>(em::EVENT_TYPE_UPDATE)));
+	EXPECT_TRUE(matches("type", "ALT_ID_TYPE_SERIAL_NUMBER",
+		static_cast<int64_t>(em::ALT_ID_TYPE_SERIAL_NUMBER),
+		"entity.aliases.alternate_ids"));
+	EXPECT_FALSE(matches("event_type", "EVENT_TYPE_MISSING", 0,
+		nullptr, SP_ERROR));
+	EXPECT_NE(nullptr, std::strstr(diag.text, "unknown Lattice enum symbol"))
+		<< diag.text;
 }
 
 TEST_F(LatticeViews, ResolvesPathsAndRejectsIncompatibleFields)

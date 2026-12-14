@@ -78,6 +78,15 @@ TEST(LatticeEvents, CatalogRegistersNativeSourceAndAccessorsOnExplicitLoad)
 			source = action;
 			continue;
 		}
+		if (!strcmp(action->name, "lattice.enum.matches")) {
+			ASSERT_EQ(1u, action->input_count);
+			EXPECT_STREQ("value", action->inputs[0].name);
+			EXPECT_STREQ("i64", action->inputs[0].type);
+			ASSERT_EQ(1u, action->output_count);
+			EXPECT_STREQ("matches", action->outputs[0].name);
+			EXPECT_STREQ("bool", action->outputs[0].type);
+			continue;
+		}
 		ASSERT_GE(action->input_count, 1u);
 		EXPECT_STREQ("message", action->inputs[0].name);
 		EXPECT_STREQ("lattice.message", action->inputs[0].type);
@@ -86,7 +95,8 @@ TEST(LatticeEvents, CatalogRegistersNativeSourceAndAccessorsOnExplicitLoad)
 		"lattice.entity.stream", "lattice.get.bool", "lattice.get.i64",
 		"lattice.get.u64", "lattice.get.enum", "lattice.get.f64",
 		"lattice.get.text", "lattice.get.bytes", "lattice.get.message",
-		"lattice.each-item", "lattice.each-item-with-context",
+		"lattice.enum.matches", "lattice.each-item",
+		"lattice.each-item-with-context",
 	};
 	EXPECT_EQ(expected, cards);
 	ASSERT_NE(nullptr, source);
