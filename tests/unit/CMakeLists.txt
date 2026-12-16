@@ -1,4 +1,4 @@
-add_executable(unit_tests main.cpp pipeline.cpp project.cpp c_header.c
+add_executable(unit_tests main.cpp pipeline.cpp project.cpp wire.cpp c_header.c
 	lattice_events.cpp lattice_fields.cpp lattice_iterator.cpp
 	producers.cpp memory.cpp planner.cpp
 	../../src/plugins/lattice_events/message.cpp

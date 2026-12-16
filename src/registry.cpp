@@ -623,6 +623,7 @@ sp_status sp_registry_init(
 		sp_register_burtle(&planned) != SP_OK ||
 		sp_register_new_core(&planned) != SP_OK ||
 		sp_register_array_each(&planned) != SP_OK ||
+		sp_register_wire(&planned) != SP_OK ||
 		sp_io_register(&planned) != SP_OK ||
 		(json && sp_json_register_v5(&planned) != SP_OK) ||
 		transaction.failed) {
