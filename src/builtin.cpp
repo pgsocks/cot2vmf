@@ -38,6 +38,12 @@ static sp_status fallback(void *, uint64_t, const sp_value *const *in,
 	return SP_OK;
 }
 
+static sp_status comment(void *, uint64_t, const sp_value *const *, size_t,
+	sp_emit, void *, sp_diagnostic *)
+{
+	return SP_OK;
+}
+
 static sp_status type_setting(void **state, sp_settings settings,
 	const sp_value *const *, size_t, sp_diagnostic *diag)
 {
@@ -1043,6 +1049,30 @@ sp_status sp_register_utc(const sp_host_v5 *host)
 		host->add_allocation_classes(host->context, &card, classes,
 			SP_COUNT(classes)) == SP_OK &&
 		host->require_class_outputs(host->context, &card) == SP_OK &&
+		host->require_class_allocations(host->context, &card) == SP_OK ?
+		SP_OK : SP_ERROR;
+}
+
+static const sp_setting comment_settings[] = {{"text", "text", 1}};
+
+static sp_status plan_comment(sp_settings, const char *const *,
+	const sp_value_bound *, size_t input_count, const char *const *,
+	sp_value_bound *, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *diag)
+{
+	if (input_count || output_count)
+		return sp_fail(diag, "Comment has no ports");
+	*memory = {};
+	return SP_OK;
+}
+
+sp_status sp_register_comment(const sp_host_v5 *host)
+{
+	static const sp_action card = {"core.comment", "Comment", nullptr, 0,
+		nullptr, 0, comment_settings, SP_COUNT(comment_settings),
+		SP_STARTUP, nullptr, nullptr, comment, nullptr};
+	return host->add_action(host->context, &card) == SP_OK &&
+		host->add_memory_plan(host->context, &card, plan_comment) == SP_OK &&
 		host->require_class_allocations(host->context, &card) == SP_OK ?
 		SP_OK : SP_ERROR;
 }

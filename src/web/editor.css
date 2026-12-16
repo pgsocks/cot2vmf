@@ -90,6 +90,17 @@ aside { background: var(--panel); padding: 16px; overflow: auto; }
 	border-inline-start: 3px solid #8eb7f1;
 }
 .card[data-group="vmf"] { border-inline-start-color: #e1b1ef; }
+.card.comment {
+	width: 270px;
+	border-inline-start-color: #e8c26e;
+	background: #2a281f;
+}
+.card.comment p {
+	margin-top: 8px;
+	color: #f2dda5;
+	font: 12px/1.45 var(--mono);
+	white-space: pre-wrap;
+}
 .card[data-source="true"] { border-inline-start-color: var(--accent); }
 .card[data-selected="true"] { outline: 2px solid var(--accent); outline-offset: 1px; }
 .card b, .card small { display: block; }

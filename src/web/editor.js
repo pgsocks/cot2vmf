@@ -452,8 +452,13 @@ function board() {
 		tile.dataset.group = card.call ? "call" : groupOf(card.action);
 		tile.dataset.source = Boolean(def?.source);
 		const name = customName(card);
+		const comment = card.action === "core.comment";
+		if (comment) tile.classList.add("comment");
 		if (name) tile.setAttribute("aria-description", name);
-		tile.append(element("b", name || def?.label || cardAction(card)), element("small", card.id));
+		tile.append(element("b", name || def?.label || cardAction(card)),
+			element("small", card.id));
+		if (comment && typeof card.settings?.text === "string")
+			tile.append(element("p", card.settings.text, "comment-text"));
 		const anchors = {input: new Map(), output: new Map()};
 		const forms = formSubcards(card);
 		const formTiles = new Map(forms.map(form => [form, formSubcardTile(card, form)]));
@@ -717,12 +722,14 @@ function booleanField(parent, title, value, change, optional = false) {
 	return input;
 }
 
-function field(parent, title, key, type, value, change, required = false) {
+function field(parent, title, key, type, value, change, required = false,
+	multilineText = false) {
 	if (type === "bool") return booleanField(parent, title, value, change);
 	const form = moduleTypes.get(type);
 	const isText = type === "text" || form === "text";
 	const isNumber = numericType(type);
-	const multiline = form === "json" || type === "bits" || composite(type) || listParts(type);
+	const multiline = multilineText || form === "json" || type === "bits" ||
+		composite(type) || listParts(type);
 	const input = element(multiline ? "textarea" : "input");
 	const bounds = isNumber && integerBounds[type];
 	const updateStepping = () => {
@@ -1055,7 +1062,10 @@ function vmfDependencyChoices(card, consumer) {
 function addSetting(form, card, setting, owner) {
 	const key = setting.name;
 	const value = card.settings[key];
-	const change = next => setEntry(card.settings, key, next);
+	const change = next => {
+		setEntry(card.settings, key, next);
+		if (card.action === "core.comment" && key === "text") board();
+	};
 	if (key === "pipeline" && optionalMapLabels.has(card.action)) {
 		const actual = bindingType(card.inputs?.value);
 		const choices = [["", "Choose a pipeline"]];
@@ -1155,7 +1165,8 @@ function addSetting(form, card, setting, owner) {
 		}, vmfAddressCard(card) ? vmfOccurrenceLevels(card, owner) : []);
 		return;
 	}
-	const input = field(form, key, draft, setting.type, value, change);
+	const input = field(form, key, draft, setting.type, value, change, false,
+		card.action === "core.comment" && key === "text");
 	if (card.action === "multicast.receive" && key === "interface")
 		input.placeholder = "Automatic, IPv4 address, or name";
 	if (card.action === "udp.send" && key === "interface")

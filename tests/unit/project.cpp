@@ -1143,6 +1143,28 @@ TEST(ProjectCompiler, RejectsTailCallOutsideRecursiveGroup)
 	EXPECT_NE(string::npos, string(run.diag.text).find("recursive group"));
 }
 
+TEST(ProjectCompiler, SupportsCommentCardsInReusablePipelines)
+{
+	ProjectRun run;
+	const char *definitions = R"({"noted":{"inputs":{},
+		"result":{"type":"bool"},"clauses":[{"nodes":[
+		{"id":"note","action":"core.comment","settings":{
+		"text":"A reusable pipeline note"}}],"return":{
+		"type":"bool","value":true}}]}})";
+	const char *cards = R"(,{"id":"entry-note","action":"core.comment",
+		"settings":{"text":"An entry pipeline note"}},
+		{"id":"call","call":"noted"})";
+	ASSERT_EQ(SP_OK, run.compile(project(definitions, cards, "{}", true)))
+		<< run.diag.text;
+	EXPECT_EQ(SP_OK, run.run(1)) << run.diag.text;
+
+	ProjectRun missing;
+	EXPECT_EQ(SP_ERROR, missing.compile(project("{}",
+		R"(,{"id":"note","action":"core.comment"})", "{}", true)));
+	EXPECT_NE(string::npos, string(missing.diag.text).find(
+		"missing setting text"));
+}
+
 TEST(ProjectCompiler, RejectsEntryOnlyActionsInReusablePipelines)
 {
 	ProjectRun run;

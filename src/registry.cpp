@@ -617,6 +617,7 @@ sp_status sp_registry_init(
 	if (sp_json_register_type_v4(&bounded) != SP_OK ||
 		sp_json_register_backing(&planned) != SP_OK ||
 		sp_builtin_register(&host) != SP_OK ||
+		sp_register_comment(&planned) != SP_OK ||
 		sp_register_arithmetic(&planned) != SP_OK ||
 		sp_register_utc(&planned) != SP_OK ||
 		sp_register_burtle(&planned) != SP_OK ||
@@ -866,8 +867,8 @@ char *sp_catalog(const sp_registry *registry)
 			registry->producers[i] || (action->flags & SP_SOURCE));
 		yyjson_mut_obj_add_bool(
 			doc, obj, "startup", action->flags & SP_STARTUP);
-		yyjson_mut_obj_add_bool(
-			doc, obj, "callable", sp_callable(action));
+		yyjson_mut_obj_add_bool(doc, obj, "callable",
+			sp_callable(action) || !strcmp(action->name, "core.comment"));
 		catalog_ports(doc, yyjson_mut_obj_add_arr(doc, obj, "inputs"),
 			action->inputs, action->input_count);
 		catalog_ports(doc, yyjson_mut_obj_add_arr(doc, obj, "outputs"),

@@ -882,7 +882,8 @@ static sp_status declare_nodes(const sp_registry *registry, sp_graph *graph,
 			if (graph->project && graph->project->fixed_lists &&
 				!strcmp(name, "array.make"))
 				card->action = sp_fixed_array_action();
-			if (graph->clause && !sp_callable(card->action))
+			if (graph->clause && !sp_callable(card->action) &&
+			    strcmp(name, "core.comment"))
 				return sp_fail(
 					diag, "%s: %s is entry-only", id, name);
 			if (check_settings(registry, card, diag) != SP_OK)

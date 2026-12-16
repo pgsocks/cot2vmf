@@ -711,6 +711,44 @@ test("stream JSON array items through the saved event queue", async ({page}) => 
 	}
 });
 
+test("author multiline core comments", async ({page}) => {
+	expect(runner, "STREAM_PIPELINE must name the executable").toBeTruthy();
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-comment-"));
+	const file = path.join(dir, "flow.json");
+	await fs.writeFile(file, JSON.stringify({format: "stream-pipeline/3",
+		records: {}, pipelines: {}, entry: {name: "main", nodes: [
+			{id: "source", action: "file.read", settings: {path: file,
+				max_bytes: 4096}},
+		]}}));
+	const port = await freeHttp();
+	const service = spawn(runner, ["serve", file, "--port", String(port)],
+		{stdio: "ignore"});
+	try {
+		const url = `http://${host}:${port}`;
+		await waitHttp(url, service);
+		await page.goto(url);
+		const palette = page.getByRole("complementary", {
+			name: "Action palette"});
+		const config = page.getByRole("complementary", {
+			name: "Card configuration"});
+		await palette.getByRole("button", {name: "Comment", exact: true}).click();
+		const text = config.getByRole("textbox", {name: "text", exact: true});
+		expect(await text.evaluate(node => node.tagName)).toBe("TEXTAREA");
+		const note = "Explains this part of the mapping.\nNo wire data changes.";
+		await text.fill(note);
+		await expect(page.getByRole("button", {
+			name: "Configure comment-1", exact: true})).toContainText(note);
+		await page.getByRole("button", {name: "Save flow", exact: true}).click();
+		await expect(page.getByRole("status")).toHaveText("Flow saved");
+		const saved = JSON.parse(await fs.readFile(file, "utf8"));
+		expect(saved.entry.nodes).toContainEqual({id: "comment-1",
+			action: "core.comment", settings: {text: note}, inputs: {}});
+	} finally {
+		await stop(service);
+		await fs.rm(dir, {recursive: true, force: true});
+	}
+});
+
 test("configure and connect numeric arithmetic cards", async ({page}) => {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "stream-arithmetic-"));
 	const file = path.join(dir, "flow.json");
