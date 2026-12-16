@@ -619,6 +619,7 @@ sp_status sp_registry_init(
 		sp_builtin_register(&host) != SP_OK ||
 		sp_register_arithmetic(&planned) != SP_OK ||
 		sp_register_utc(&planned) != SP_OK ||
+		sp_register_burtle(&planned) != SP_OK ||
 		sp_register_new_core(&planned) != SP_OK ||
 		sp_register_array_each(&planned) != SP_OK ||
 		sp_io_register(&planned) != SP_OK ||

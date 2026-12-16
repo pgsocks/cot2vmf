@@ -394,6 +394,47 @@ TEST(Arithmetic, RoundsFiniteValuesToIntegerTypes)
 	}
 }
 
+static string burtle_flow(const char *bits, const char *value)
+{
+	return project("{}", R"(,{"id":"hash","action":"core.burtle-hash",)"
+		R"("settings":{"bits":)" + string(bits) + R"(},"inputs":)"
+		R"({"value":{"type":"text","value":")" + string(value) +
+		R"("}}},{"id":"probe","action":"project.probe","inputs":)"
+		R"({"in":{"node":"hash","output":"value"}}})", "{}", true);
+}
+
+TEST(Arithmetic, HashesTextWithBurtleLookup3)
+{
+	const struct {
+		const char *bits;
+		const char *text;
+		uint64_t expected;
+	} cases[] = {
+		{"32", "alpha", UINT32_C(0x2290c2d9)},
+		{"24", "alpha", UINT32_C(0x90c2d9)},
+		{"32", "Lattice entity 123", UINT32_C(0x6d415272)},
+		{"24", "", UINT32_C(0xadbeef)},
+	};
+	for (const auto &c : cases) {
+		ProjectRun run;
+		ASSERT_EQ(SP_OK, run.compile(burtle_flow(c.bits, c.text)))
+			<< run.diag.text;
+		ASSERT_EQ(SP_OK, run.run()) << run.diag.text;
+		ASSERT_EQ(1u, samples.size());
+		EXPECT_EQ(c.expected, sp_get_u64(samples.front().value));
+	}
+}
+
+TEST(Arithmetic, RejectsInvalidBurtleWidths)
+{
+	for (const char *bits : {"0", "33"}) {
+		ProjectRun run;
+		EXPECT_EQ(SP_ERROR, run.compile(burtle_flow(bits, "alpha")));
+		EXPECT_NE(string::npos, string(run.diag.text).find("Burtle"))
+			<< run.diag.text;
+	}
+}
+
 TEST(Arithmetic, RejectsOutOfRangeRoundedValues)
 {
 	const struct {

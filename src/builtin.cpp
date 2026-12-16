@@ -831,6 +831,194 @@ sp_status sp_register_arithmetic(const sp_host_v5 *host)
 	return SP_OK;
 }
 
+static uint32_t burtle_rotate(uint32_t value, unsigned shift)
+{
+	return (value << shift) | (value >> (32 - shift));
+}
+
+static void burtle_mix(uint32_t *a, uint32_t *b, uint32_t *c)
+{
+	*a -= *c;
+	*a ^= burtle_rotate(*c, 4);
+	*c += *b;
+	*b -= *a;
+	*b ^= burtle_rotate(*a, 6);
+	*a += *c;
+	*c -= *b;
+	*c ^= burtle_rotate(*b, 8);
+	*b += *a;
+	*a -= *c;
+	*a ^= burtle_rotate(*c, 16);
+	*c += *b;
+	*b -= *a;
+	*b ^= burtle_rotate(*a, 19);
+	*a += *c;
+	*c -= *b;
+	*c ^= burtle_rotate(*b, 4);
+	*b += *a;
+}
+
+static void burtle_final(uint32_t *a, uint32_t *b, uint32_t *c)
+{
+	*c ^= *b;
+	*c -= burtle_rotate(*b, 14);
+	*a ^= *c;
+	*a -= burtle_rotate(*c, 11);
+	*b ^= *a;
+	*b -= burtle_rotate(*a, 25);
+	*c ^= *b;
+	*c -= burtle_rotate(*b, 16);
+	*a ^= *c;
+	*a -= burtle_rotate(*c, 4);
+	*b ^= *a;
+	*b -= burtle_rotate(*a, 14);
+	*c ^= *b;
+	*c -= burtle_rotate(*b, 24);
+}
+
+static uint32_t burtle_word(const uint8_t *data)
+{
+	return static_cast<uint32_t>(data[0]) |
+		static_cast<uint32_t>(data[1]) << 8 |
+		static_cast<uint32_t>(data[2]) << 16 |
+		static_cast<uint32_t>(data[3]) << 24;
+}
+
+/* Bob Jenkins' lookup3 hashlittle algorithm, with an initial value of zero. */
+static uint32_t burtle_hash(const uint8_t *data, size_t size)
+{
+	uint32_t a = UINT32_C(0xdeadbeef) + static_cast<uint32_t>(size);
+	uint32_t b = a;
+	uint32_t c = a;
+	while (size > 12) {
+		a += burtle_word(data);
+		b += burtle_word(data + 4);
+		c += burtle_word(data + 8);
+		burtle_mix(&a, &b, &c);
+		size -= 12;
+		data += 12;
+	}
+	switch (size) {
+	case 12:
+		c += static_cast<uint32_t>(data[11]) << 24;
+		[[fallthrough]];
+	case 11:
+		c += static_cast<uint32_t>(data[10]) << 16;
+		[[fallthrough]];
+	case 10:
+		c += static_cast<uint32_t>(data[9]) << 8;
+		[[fallthrough]];
+	case 9:
+		c += data[8];
+		[[fallthrough]];
+	case 8:
+		b += static_cast<uint32_t>(data[7]) << 24;
+		[[fallthrough]];
+	case 7:
+		b += static_cast<uint32_t>(data[6]) << 16;
+		[[fallthrough]];
+	case 6:
+		b += static_cast<uint32_t>(data[5]) << 8;
+		[[fallthrough]];
+	case 5:
+		b += data[4];
+		[[fallthrough]];
+	case 4:
+		a += static_cast<uint32_t>(data[3]) << 24;
+		[[fallthrough]];
+	case 3:
+		a += static_cast<uint32_t>(data[2]) << 16;
+		[[fallthrough]];
+	case 2:
+		a += static_cast<uint32_t>(data[1]) << 8;
+		[[fallthrough]];
+	case 1:
+		a += data[0];
+		break;
+	case 0:
+		return c;
+	}
+	burtle_final(&a, &b, &c);
+	return c;
+}
+
+static bool burtle_bits_setting(sp_settings settings, uint32_t *out)
+{
+	yyjson_doc *doc = sp_parse(settings);
+	yyjson_val *root = yyjson_doc_get_root(doc);
+	yyjson_val *bits = yyjson_obj_get(root, "bits");
+	bool valid = yyjson_is_obj(root) && yyjson_is_uint(bits) &&
+		yyjson_get_uint(bits) > 0 && yyjson_get_uint(bits) <= 32;
+	if (valid)
+		*out = static_cast<uint32_t>(yyjson_get_uint(bits));
+	yyjson_doc_free(doc);
+	return valid;
+}
+
+static sp_status burtle_bits(void **state, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
+{
+	uint32_t value = 0;
+	if (!burtle_bits_setting(settings, &value))
+		return sp_fail(diag, "Burtle hash requires bits between 1 and 32");
+	*state = sp_allocate_class(1, sizeof(value));
+	if (!*state)
+		return sp_fail(diag, "could not allocate Burtle hash state");
+	*static_cast<uint32_t *>(*state) = value;
+	return SP_OK;
+}
+
+static sp_status burtle_hash_value(void *state, uint64_t,
+	const sp_value *const *in, size_t, sp_emit emit, void *context,
+	sp_diagnostic *diag)
+{
+	sp_span text = sp_get_span(in[0]);
+	uint32_t value = burtle_hash(text.data, text.size);
+	uint32_t bits = *static_cast<uint32_t *>(state);
+	if (bits < 32)
+		value &= (UINT32_C(1) << bits) - 1;
+	sp_value *result = sp_make_u64_class(value, 0);
+	return result ? sp_emit_owned(emit, context, 0, result) :
+		sp_fail(diag, "could not publish Burtle hash");
+}
+
+static sp_status plan_burtle(sp_settings settings, const char *const *types,
+	const sp_value_bound *, size_t input_count, const char *const *out_types,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *diag)
+{
+	uint32_t bits = 0;
+	if (!burtle_bits_setting(settings, &bits))
+		return sp_fail(diag, "Burtle hash requires bits between 1 and 32");
+	if (input_count != 1 || output_count != 1 || !outputs || !memory ||
+		strcmp(types[0], "text") || strcmp(out_types[0], "u64"))
+		return sp_fail(diag, "Burtle hash requires text input and u64 output");
+	*memory = {};
+	outputs[0] = {true, 0};
+	return sp_plan_borrowed_input(0) && sp_plan_fresh_output(0, 0) ?
+		SP_OK : SP_ERROR;
+}
+
+sp_status sp_register_burtle(const sp_host_v5 *host)
+{
+	static const sp_port text[] = {{"value", "text", 0}};
+	static const sp_port output[] = {{"value", "u64", 0}};
+	static const sp_setting settings[] = {{"bits", "u64", 1}};
+	static const sp_action card = {"core.burtle-hash", "Burtle Hash", text,
+		SP_COUNT(text), output, SP_COUNT(output), settings,
+		SP_COUNT(settings), 0, burtle_bits, nullptr, burtle_hash_value,
+		sp_deallocate};
+	static const sp_allocation_class classes[] = {
+		{sp_value_allocation_size(0), 0, 1}, {sizeof(uint32_t), 1, 0}};
+	return host->add_action(host->context, &card) == SP_OK &&
+		host->add_memory_plan(host->context, &card, plan_burtle) == SP_OK &&
+		host->add_allocation_classes(host->context, &card, classes,
+			SP_COUNT(classes)) == SP_OK &&
+		host->require_class_outputs(host->context, &card) == SP_OK &&
+		host->require_class_allocations(host->context, &card) == SP_OK ?
+		SP_OK : SP_ERROR;
+}
+
 sp_status sp_register_utc(const sp_host_v5 *host)
 {
 	static const sp_port epoch[] = {{"seconds", "i64", SP_OPTIONAL}};
