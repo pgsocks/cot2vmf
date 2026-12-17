@@ -1053,6 +1053,102 @@ sp_status sp_register_utc(const sp_host_v5 *host)
 		SP_OK : SP_ERROR;
 }
 
+struct timer_state {
+	uint64_t period;
+	uint64_t count;
+	uint64_t emitted;
+	timespec next;
+};
+
+static sp_status prepare_timer(void **state, sp_settings settings,
+	const sp_value *const *, size_t, sp_diagnostic *diag)
+{
+	yyjson_doc *doc = sp_parse(settings);
+	yyjson_val *root = yyjson_doc_get_root(doc);
+	auto *timer = static_cast<timer_state *>(
+		sp_allocate_class(0, sizeof(timer_state)));
+	if (timer) {
+		timer->period = yyjson_get_uint(yyjson_obj_get(root, "period"));
+		timer->count = yyjson_get_uint(yyjson_obj_get(root, "count"));
+		timer->emitted = 0;
+		timer->next = {};
+	}
+	yyjson_doc_free(doc);
+	*state = timer;
+	return timer ? SP_OK : sp_fail(diag, "could not allocate timer state");
+}
+
+static bool timer_due(const timer_state *timer, const timespec *now)
+{
+	return now->tv_sec > timer->next.tv_sec ||
+		(now->tv_sec == timer->next.tv_sec &&
+		 now->tv_nsec >= timer->next.tv_nsec);
+}
+
+static sp_status poll_timer(void *state, uint64_t, bool first,
+	const sp_value *const *, size_t, sp_event_writer *writer,
+	sp_diagnostic *diag)
+{
+	auto *timer = static_cast<timer_state *>(state);
+	timespec now;
+	if (clock_gettime(CLOCK_MONOTONIC, &now))
+		return sp_fail(diag, "could not read monotonic clock");
+	if (!first && timer->period && !timer_due(timer, &now))
+		return SP_IDLE;
+	sp_event_permit permit;
+	if (!sp_event_try_reserve(writer, &permit))
+		return SP_IDLE;
+	const sp_value *event[] = {nullptr};
+	if (sp_event_push(writer, permit, event, SP_COUNT(event)) != SP_OK)
+		return SP_ERROR;
+	++timer->emitted;
+	if ((!timer->period && !timer->count) ||
+	    (timer->count && timer->emitted == timer->count))
+		return SP_END;
+	uint64_t seconds = timer->period / 1000;
+	uint64_t nanoseconds = (timer->period % 1000) * UINT64_C(1000000);
+	timer->next.tv_sec = now.tv_sec + static_cast<time_t>(seconds);
+	timer->next.tv_nsec = now.tv_nsec + static_cast<long>(nanoseconds);
+	if (timer->next.tv_nsec >= 1000000000L) {
+		++timer->next.tv_sec;
+		timer->next.tv_nsec -= 1000000000L;
+	}
+	return SP_OK;
+}
+
+static sp_status plan_timer(sp_settings, const char *const *,
+	const sp_value_bound *, size_t input_count, const char *const *,
+	sp_value_bound *outputs, size_t output_count, sp_action_memory *memory,
+	sp_diagnostic *diag)
+{
+	if (input_count || output_count != 1)
+		return sp_fail(diag, "Timer requires one event output");
+	outputs[0] = {true, 0};
+	*memory = {};
+	return SP_OK;
+}
+
+sp_status sp_register_timer(const sp_host_v5 *host)
+{
+	static const sp_setting settings[] = {
+		{"period", "u64", 0}, {"count", "u64", 0}};
+	static const sp_port output[] = {{"event", "bool", SP_OPTIONAL}};
+	static const sp_producer producer = {
+		{"core.timer", "Timer", nullptr, 0, output, SP_COUNT(output),
+			settings, SP_COUNT(settings), SP_SOURCE, prepare_timer, nullptr,
+			nullptr, sp_deallocate},
+		poll_timer, nullptr};
+	static const sp_allocation_class classes[] = {
+		{sizeof(timer_state), 1, 0}};
+	const sp_action *action = &producer.action;
+	return host->add_producer(host->context, &producer) == SP_OK &&
+		host->add_memory_plan(host->context, action, plan_timer) == SP_OK &&
+		host->add_allocation_classes(host->context, action, classes,
+			SP_COUNT(classes)) == SP_OK &&
+		host->require_class_allocations(host->context, action) == SP_OK ?
+		SP_OK : SP_ERROR;
+}
+
 static const sp_setting comment_settings[] = {{"text", "text", 1}};
 
 static sp_status plan_comment(sp_settings, const char *const *,

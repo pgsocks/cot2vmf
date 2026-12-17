@@ -786,6 +786,73 @@ TEST(Events, PumpAdvancesOneChunkPerTurnUntilCancelled)
 	EXPECT_EQ(2u, chunk_polls);
 }
 
+TEST(Events, TimerProducesNoneEventsAndHonorsCount)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"timer","action":"core.timer","settings":{
+			"period":0,"count":3}},
+		{"id":"probe","action":"test.probe","inputs":{
+			"in":{"node":"timer","output":"event"}}}
+	]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	sp_pump_event event;
+	for (uint64_t id = 1; id <= 3; ++id) {
+		ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph, nullptr,
+				  nullptr, nullptr, &event, &run.diag));
+		EXPECT_EQ(id, event.id);
+		EXPECT_FALSE(event.failed);
+	}
+	EXPECT_EQ(SP_PUMP_END, sp_graph_pump(run.graph, nullptr, nullptr,
+			  nullptr, &event, &run.diag));
+	ASSERT_EQ(3u, samples.size());
+	for (const item &sample : samples)
+		EXPECT_EQ(nullptr, sample.value);
+}
+
+TEST(Events, ZeroPeriodUnlimitedTimerTriggersOnce)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"timer","action":"core.timer","settings":{
+			"period":0,"count":0}}
+	]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	sp_pump_event event;
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph, nullptr, nullptr,
+			  nullptr, &event, &run.diag));
+	EXPECT_EQ(1u, event.id);
+	EXPECT_EQ(SP_PUMP_END, sp_graph_pump(run.graph, nullptr, nullptr,
+			  nullptr, &event, &run.diag));
+}
+
+TEST(Events, TimerWaitsForItsPeriod)
+{
+	Graph run;
+	const char *flow = R"({"format":"stream-pipeline/1","nodes":[
+		{"id":"timer","action":"core.timer","settings":{
+			"period":10,"count":2}}
+	]})";
+	ASSERT_EQ(SP_OK, run.compile(flow)) << run.diag.text;
+	ASSERT_EQ(SP_OK, sp_graph_open(run.graph, &run.diag)) << run.diag.text;
+	sp_pump_event event;
+	ASSERT_EQ(SP_PUMP_EVENT, sp_graph_pump(run.graph, nullptr, nullptr,
+			  nullptr, &event, &run.diag));
+	ASSERT_EQ(SP_PUMP_IDLE, sp_graph_pump(run.graph, nullptr, nullptr,
+			  nullptr, &event, &run.diag));
+	for (unsigned i = 0; i < 20; ++i) {
+		usleep(1000);
+		if (sp_graph_pump(run.graph, nullptr, nullptr, nullptr, &event,
+				  &run.diag) == SP_PUMP_EVENT)
+			break;
+	}
+	EXPECT_EQ(2u, event.id);
+	EXPECT_EQ(SP_PUMP_END, sp_graph_pump(run.graph, nullptr, nullptr,
+			  nullptr, &event, &run.diag));
+}
+
 TEST(Events, BlockingRunContinuesAfterAPumpedFailure)
 {
 	Graph run;

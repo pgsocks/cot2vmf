@@ -618,6 +618,7 @@ sp_status sp_registry_init(
 		sp_json_register_backing(&planned) != SP_OK ||
 		sp_builtin_register(&host) != SP_OK ||
 		sp_register_comment(&planned) != SP_OK ||
+		sp_register_timer(&planned) != SP_OK ||
 		sp_register_arithmetic(&planned) != SP_OK ||
 		sp_register_utc(&planned) != SP_OK ||
 		sp_register_burtle(&planned) != SP_OK ||

@@ -69,6 +69,7 @@ sp_value *sp_from_json(const sp_registry *registry, const char *type,
 
 sp_status sp_register_new_core(const sp_host_v5 *host);
 sp_status sp_register_comment(const sp_host_v5 *host);
+sp_status sp_register_timer(const sp_host_v5 *host);
 sp_status sp_register_arithmetic(const sp_host_v5 *host);
 sp_status sp_register_utc(const sp_host_v5 *host);
 sp_status sp_register_burtle(const sp_host_v5 *host);
